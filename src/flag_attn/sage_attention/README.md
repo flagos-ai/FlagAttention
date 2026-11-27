@@ -47,6 +47,34 @@ Ascend 910B, batch 4, heads 32, kv heads 8, dim 128, causal, single device.
 The dequantisation pass is memory bound, so its relative cost shrinks with
 sequence length. Small sequences are dominated by the extra memory passes.
 
+## AscendC dequantisation kernel (experimental)
+
+```
+src/flag_attn/sage_attention/ascend/
+├── dequant_tle.cpp   AscendC kernel: int8 -> fp16, per-token scales, 128x128 tile
+└── dequant_tle.py    TLE-raw dialect wrapper; include paths come from ASCEND_HOME_PATH
+```
+
+* The kernel is driven through TLE-raw (`@dialect` + `tle_raw.call`), one 128x128
+  tile per program, and is built at run time by the AscendC toolchain.
+* Status: matches the Triton path exactly up to 8192 tiles (4x32x8192x128),
+  which is the largest shape in the benchmark suite, including the per-token
+  scale application and the int8 -> fp16 conversion. An earlier revision that
+  converted 16384 elements per instruction produced NaNs; the current kernel
+  converts 8192 elements at a time and works in two 64-row halves.
+* The default backend remains `backend="triton"`. Opt in with
+  `sage_attention(..., backend="tle")`.
+* Requirements: a Triton build with the TLE extension, `torch_npu`, and the CANN
+  AscendC headers (`ASCEND_HOME_PATH` or `ASCEND_TOOLKIT_HOME`). Without them the
+  module reports itself as unavailable and the tests skip, so CPU and CUDA jobs
+  are unaffected.
+* Device sources ship with the package through
+  `[tool.setuptools.package-data]` in `pyproject.toml`.
+
+```bash
+pytest tests/flag_attn/test_sage_attention_ascend.py -q
+```
+
 ## Reproduce
 
 ```bash
