@@ -28,3 +28,5 @@ from flag_attn.gated_delta_rule import chunk_gated_delta_rule # noqa: F401
 from flag_attn.gdn2 import chunk_gdn2 # noqa: F401
 
 from flag_attn import testing # noqa: F401
+
+from .sage_attention import sage_attention  # noqa: E402,F401
