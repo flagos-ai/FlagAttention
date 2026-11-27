@@ -69,3 +69,6 @@ pythonpath = [
 [tool.ruff]
 ignore = ["E741"]
 line-length = 120
+
+[tool.setuptools.package-data]
+"flag_attn.sage_attention.ascend" = ["*.cpp"]
