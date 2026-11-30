@@ -16,6 +16,10 @@ import torch
 import torch.nn.functional as F
 
 
+QUERY_SCALE_BLOCK = 128
+KEY_SCALE_BLOCK = 64
+
+
 def _quantize(x, block_size, sm_scale):
     batch, heads, seq_len, head_dim = x.shape
     blocks = (seq_len + block_size - 1) // block_size
@@ -29,7 +33,9 @@ def _quantize(x, block_size, sm_scale):
     return x_int8.reshape(batch, heads, padded_len, head_dim)[..., :seq_len, :], scale
 
 
-def quant_per_block_int8(q, k, km=None, BLKQ=128, BLKK=64, sm_scale=None, tensor_layout="HND"):
+def quant_per_block_int8(
+    q, k, km=None, BLKQ=QUERY_SCALE_BLOCK, BLKK=KEY_SCALE_BLOCK, sm_scale=None, tensor_layout="HND"
+):
     if tensor_layout == "HND":
         q_hnd, k_hnd = q, k
         restore = False

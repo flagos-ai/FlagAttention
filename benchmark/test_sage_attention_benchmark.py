@@ -18,6 +18,8 @@ from __future__ import annotations
 
 
 import argparse
+import math
+import statistics
 from dataclasses import dataclass
 from typing import Callable
 
@@ -354,3 +356,81 @@ def benchmark(args: argparse.Namespace) -> None:
         rep=args.rep,
         maxnreg=args.maxnreg,
     )
+
+
+R10_CAUSAL_SEQUENCE_LENGTHS = (1024, 2048, 4096, 8192, 16384, 24576, 32704)
+
+
+def _r10_measure(fn, device):
+    events = torch.npu.Event if device == "npu" else torch.cuda.Event
+    start = events(enable_timing=True)
+    end = events(enable_timing=True)
+    start.record()
+    fn()
+    end.record()
+    end.synchronize()
+    return start.elapsed_time(end)
+
+
+def _r10_time(fn, device, warmup, iters):
+    fn()  # Initialize the kernel cache before measuring the warmup budget.
+    elapsed = 0.0
+    for count in range(max(warmup, 100)):
+        elapsed += _r10_measure(fn, device)
+        if count + 1 >= warmup and elapsed >= 200.0:
+            break
+    return statistics.median(_r10_measure(fn, device) for _ in range(iters))
+
+
+def _r10_inputs(shape, device, dtype):
+    batch, heads, kv_heads, length, dim = shape
+    torch.manual_seed(42)
+    q = torch.randn((batch, heads, length, dim), dtype=dtype, device=device)
+    k = torch.randn((batch, kv_heads, length, dim), dtype=dtype, device=device)
+    return q, k, torch.randn_like(k)
+
+
+def _r10_forward(quantized, v):
+    q, q_scale, k, k_scale = quantized
+    return sage_attention(q, k, v, q_scale, k_scale, is_causal=True, output_dtype=v.dtype)[0]
+
+
+def _r10_check_sample(quantized, value, output):
+    q, q_scale, k, k_scale = quantized
+    batch, heads, length, _ = q.shape
+    groups = heads // k.shape[1]
+    rows = torch.tensor(sorted({0, 63, 64, 127, 128, length // 2, length - 1}))
+    positions = torch.arange(length)
+    masked = positions[None, :] > rows[:, None]
+    for b, h in {(0, 0), (0, heads - 1), (batch - 1, 0), (batch - 1, heads - 1)}:
+        kv_h = h // groups
+        query = q[b, h].cpu()[rows].float() * q_scale[b, h].cpu()[rows // 128, None]
+        key = k[b, kv_h].cpu().float() * k_scale[b, kv_h].cpu()[positions // 64, None]
+        scores = (query @ key.T * math.log(2)).masked_fill(masked, -torch.inf)
+        expected = (scores.softmax(-1) @ value[b, kv_h].cpu().float()).to(value.dtype)
+        torch.testing.assert_close(output[b, h].cpu()[rows], expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.sage_attention
+@pytest.mark.skipif(test_backend.device != "npu", reason="requires Ascend")
+@pytest.mark.parametrize("length", R10_CAUSAL_SEQUENCE_LENGTHS)
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16), ids=("fp16", "bf16"))
+@torch.inference_mode()
+def test_r10_sage_attention(length, dtype):
+    device = test_backend.device
+    shape = (4, 32, 32, length, 64)
+    q, k, v = _r10_inputs(shape, device, dtype)
+    quantized = per_block_int8(q, k)
+    output = _r10_forward(quantized, v)
+    _r10_check_sample(quantized, v, output)
+    from flag_attn.runtime.backend._ascend import sageattention_r10
+
+    path = "r10" if sageattention_r10.is_available(quantized[0]) else "framework"
+
+    del output, quantized
+    if dtype == torch.float16:
+        elapsed = _r10_time(lambda: _r10_forward(per_block_int8(q, k), v), device, warmup=3, iters=9)
+        assert math.isfinite(elapsed) and elapsed > 0
+        print(f"SAGE_E2E device={device} path={path} S={length} dtype=fp16 median_ms={elapsed:.6f}")
+    else:
+        print(f"SAGE_ACCURACY device={device} path={path} S={length} dtype=bf16")
