@@ -12,26 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SageAttention: int8 quantised Q/K with per-token scales and fp16 V.
+"""SageAttention for block- and token-quantized HND tensors."""
 
-The quantised tensors stay in int8 in device memory (half the Q/K traffic), are
-dequantised on the fly by a fused Triton pass, and the attention core is the
-platform implementation. On Ascend the platform implementation is
-aclnnFlashAttention, which is reached through ``scaled_dot_product_attention``
-and is also the reference baseline used in the benchmarks.
-"""
+import math
 
 import torch
 
 from .native.dequant import dequant_per_token_i8, quant_per_token
+from .native.quantization import KEY_SCALE_BLOCK, QUERY_SCALE_BLOCK, dequantize, scale_shape
 
 _BACKENDS = ("auto", "triton", "tle")
 
 __all__ = ["sage_attention", "dequant_per_token_i8", "quant_per_token"]
 
 
-def _sdpa(query, key, value, causal):
-    kwargs = {"is_causal": causal}
+def _sdpa(query, key, value, causal, scale=None):
+    kwargs = {"is_causal": causal, "scale": scale}
     if query.shape[1] != key.shape[1]:
         try:
             return torch.nn.functional.scaled_dot_product_attention(
@@ -44,29 +40,51 @@ def _sdpa(query, key, value, causal):
     return torch.nn.functional.scaled_dot_product_attention(query, key, value, **kwargs)
 
 
-def sage_attention(q, k, v, q_scale, k_scale, *, causal=False, is_causal=None,
-                   output_dtype=None, backend="triton", **_):
-    """Attention over int8 Q/K with per-token scales and fp16 V.
+def _block_attention(q, k, v, q_scale, k_scale, output_dtype, backend):
+    if q.shape[0] != k.shape[0] or q.shape[2:] != k.shape[2:] or k.shape != v.shape:
+        raise ValueError("expected matching batch, sequence, and head dimensions for causal HND tensors")
+    if not k.shape[1] or not q.shape[1] or q.shape[1] % k.shape[1]:
+        raise ValueError("query head count must be a positive multiple of the key head count")
+    if not q.shape[2]:
+        raise ValueError("causal attention requires a nonempty sequence")
+    if q.dtype != torch.int8 or k.dtype != torch.int8:
+        raise TypeError("block-quantized Q and K must be int8")
+    if q_scale.dtype != torch.float32 or k_scale.dtype != torch.float32:
+        raise TypeError("block-quantization scales must be float32")
+    if any(tensor.device != q.device for tensor in (k, v, q_scale, k_scale)):
+        raise ValueError("Q, K, V, and scales must be on the same device")
+    if q.device.type == "npu" and backend != "triton":
+        from .ascend import r10
 
-    Args:
-        q: int8 query tensor of shape (batch, heads, seq, dim).
-        k: int8 key tensor of shape (batch, kv_heads, seq, dim).
-        v: fp16 value tensor of shape (batch, kv_heads, seq, dim).
-        q_scale: fp32 per-token query scales of shape (batch, heads, seq).
-        k_scale: fp32 per-token key scales of shape (batch, kv_heads, seq).
-        causal: apply a causal mask.
-        is_causal: alias of ``causal`` kept for API compatibility.
-        output_dtype: optional cast of the result.
-        backend: ``"triton"`` (default, backend neutral), ``"tle"`` (AscendC
-            kernel driven through TLE-raw, experimental) or ``"auto"``.
+        if r10.is_available(q):
+            return r10.forward(q, k, v, q_scale, k_scale, output_dtype)
+    query = dequantize(q, q_scale, QUERY_SCALE_BLOCK, v.dtype)
+    key = dequantize(k, k_scale, KEY_SCALE_BLOCK, v.dtype)
+    # The block quantizer includes the original attention scale and log2(e).
+    return _sdpa(query, key, v, causal=True, scale=math.log(2)).to(output_dtype)
 
-    Returns:
-        The attention output, fp16 unless ``output_dtype`` is given.
+
+def sage_attention(q, k, v, q_scale, k_scale, *, causal=True, is_causal=None,
+                   output_dtype=None, backend=None, **_):
+    """Return causal attention over quantized Q and K in HND layout.
+
+    Use quant_per_block for the fused Ascend path. If TLE is unavailable, the
+    block path dequantizes into framework SDPA. One scale per token continues
+    to use the existing per-token path.
     """
     if is_causal is not None:
         causal = bool(is_causal)
-    if backend not in _BACKENDS:
+    if backend is not None and backend not in _BACKENDS:
         raise ValueError(f"unknown backend {backend!r}, expected one of {_BACKENDS}")
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError("Q, K, and V must be four-dimensional HND tensors")
+    if q_scale.shape == scale_shape(q, QUERY_SCALE_BLOCK) and k_scale.shape == scale_shape(k, KEY_SCALE_BLOCK):
+        if not causal:
+            raise ValueError("block-quantized SageAttention requires causal attention")
+        return _block_attention(q, k, v, q_scale, k_scale, output_dtype or v.dtype, backend or "auto")
+    if q_scale.shape != q.shape[:-1] or k_scale.shape != k.shape[:-1]:
+        raise ValueError("expected block scales for both Q and K or token scales for both")
+    backend = backend or "triton"
     dequant = dequant_per_token_i8
     if backend in ("auto", "tle"):
         try:

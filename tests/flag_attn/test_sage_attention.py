@@ -14,6 +14,8 @@
 
 """Correctness tests for the sage attention operator."""
 
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -105,3 +107,52 @@ def test_quant_error_bounded():
     out = dequant_per_token_i8(x_i8, scale)
     rel = (out.float() - x.float()).abs().max() / x.float().abs().max()
     assert rel < 1e-2, f"quantisation error too large: {rel}"
+
+
+@pytest.mark.sage_attention
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_block_attention_defaults_to_causal(dtype):
+    from importlib import import_module
+
+    package = import_module("flag_attn.sage_attention")
+    quantize = getattr(package, "quant_per_block", None)
+    assert callable(quantize), "The public block quantizer is required for R10."
+
+    shape = (1, 2, 129, 64)
+    query = torch.zeros(shape, dtype=dtype)
+    key = torch.zeros((1, 1, 129, 64), dtype=dtype)
+    value = (torch.arange(129, dtype=torch.float32) / 128).to(dtype)
+    value = value.view(1, 1, 129, 1).expand(1, 1, 129, 64).contiguous()
+    qi, qs, ki, ks = quantize(query, key)
+
+    out = sage_attention(qi, ki, value, qs, ks)
+    expected = (value.float().cumsum(2) / torch.arange(1, 130)[None, None, :, None]).to(dtype)
+    torch.testing.assert_close(out, expected.expand(shape), atol=ATOL, rtol=RTOL)
+
+
+@pytest.mark.sage_attention
+@pytest.mark.skipif(DEVICE != "npu", reason="requires Ascend")
+def test_block_attention_falls_back_without_tle(monkeypatch):
+    from flag_attn.sage_attention import quant_per_block
+    from flag_attn.sage_attention.ascend import r10
+
+    monkeypatch.setattr(r10, "tle", None)
+
+    def unexpected_launch(*args, **kwargs):
+        pytest.fail("The R10 kernel was selected without TLE.")
+
+    monkeypatch.setattr(r10, "forward", unexpected_launch)
+    torch.manual_seed(42)
+    query = torch.randn((1, 4, 257, 64), dtype=torch.float16, device=DEVICE)
+    key = torch.randn((1, 2, 257, 64), dtype=torch.float16, device=DEVICE)
+    value = torch.randn_like(key)
+    qi, qs, ki, ks = quant_per_block(query, key)
+
+    out = sage_attention(qi, ki, value, qs, ks)
+    q_scales = qs.cpu()[..., torch.arange(257) // 128, None]
+    k_scales = ks.cpu()[..., torch.arange(257) // 64, None]
+    q_ref = (qi.cpu().float() * q_scales).half()
+    k_ref = (ki.cpu().float() * k_scales).half().repeat_interleave(2, dim=1)
+    v_ref = value.cpu().repeat_interleave(2, dim=1)
+    ref = F.scaled_dot_product_attention(q_ref, k_ref, v_ref, is_causal=True, scale=math.log(2))
+    torch.testing.assert_close(out.cpu(), ref, atol=ATOL, rtol=RTOL)

@@ -14,4 +14,6 @@
 
 from .sage_attention import dequant_per_token_i8, quant_per_token, sage_attention
 
-__all__ = ["sage_attention", "dequant_per_token_i8", "quant_per_token"]
+__all__ = ["sage_attention", "dequant_per_token_i8", "quant_per_token", "quant_per_block"]
+
+from .native.quantization import quant_per_block

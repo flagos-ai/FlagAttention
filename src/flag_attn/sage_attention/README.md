@@ -1,36 +1,59 @@
-# SageAttention (Ascend backend)
+# SageAttention on Ascend
 
-Int8 Q/K with per-token scales and fp16 V. Q/K stay quantised in device memory
-(half the traffic) and are dequantised on the fly; the attention core is the
-platform implementation, which on Ascend is `aclnnFlashAttention` (reached
-through `torch.nn.functional.scaled_dot_product_attention`) and is also the
-reference baseline for this backend.
+R10 performs block-quantized INT8 QK, causal online softmax and FP16 PV in
+one Triton TLE kernel. It skips tiles after the diagonal and uses separate
+Q and K scales to keep unnecessary synchronization out of the Cube path.
 
-## Layout
+The existing package entry point selects R10 for block scales on Ascend
+with TLE. When TLE is unavailable, the same inputs are dequantized and
+sent to causal PyTorch SDPA. The per-token quantization API remains available.
 
-```
-src/flag_attn/sage_attention/
-├── __init__.py            public entry points
-├── sage_attention.py      sage_attention() = dequantise + platform attention
-└── native/dequant.py      Triton quantise / dequantise kernels (backend neutral)
-benchmark/sage_attention_benchmark.py
-tests/flag_attn/test_sage_attention.py
-```
-
-## API
+## Usage
 
 ```python
 from flag_attn import sage_attention
-out = sage_attention(q_int8, k_int8, v_fp16, q_scale, k_scale, causal=True)
+from flag_attn.sage_attention import quant_per_block
+
+q_int8, q_scale, k_int8, k_scale = quant_per_block(q, k)
+out = sage_attention(q_int8, k_int8, v, q_scale, k_scale)
 ```
 
-* `q`, `k`: int8 `(batch, heads, seq, dim)` / `(batch, kv_heads, seq, dim)`
-* `q_scale`, `k_scale`: fp32 `(batch, heads, seq)` / `(batch, kv_heads, seq)`,
-  one scale per token (`quant_per_token` produces them)
-* `v`: fp16 `(batch, kv_heads, seq, dim)`, GQA is supported
-* `seq` must be a multiple of 32, `dim` must be a power of two
+Use HND tensors, matching query and key sequence lengths, and a query head
+count that is a multiple of the key head count. The scale block sizes are
+128 tokens for Q and 64 for K. Causal masking is enabled by default.
 
-## Measured performance
+## Verify and benchmark
+
+```bash
+PYTHONPATH=src:$PYTHONPATH python -m pytest -q -s -o markers=sage_attention \
+  -m sage_attention tests/flag_attn/test_sage_attention.py \
+  benchmark/test_sage_attention_benchmark.py
+```
+
+The benchmark uses batch 4, 32 query and key heads, head dimension 64 and
+sequence lengths 1024, 2048, 4096, 8192, 16384, 24576 and 32704. It checks
+both FP16 and BF16 against a sampled causal reference. FP16 timing covers
+both Q/K quantization and attention and reports the median of nine NPU
+event samples after warm-up.
+
+## Measured R10 latency
+
+Single Ascend 910B, causal HND, FP16 input and output. These medians include
+both Q/K block quantization and the R10 attention kernel.
+
+| Sequence length | End-to-end latency (ms) |
+| ---: | ---: |
+| 1024 | 2.658 |
+| 2048 | 8.071 |
+| 4096 | 27.417 |
+| 8192 | 98.450 |
+| 16384 | 370.972 |
+| 24576 | 813.488 |
+| 32704 | 1434.169 |
+
+## Earlier per-token implementation
+
+### Historical measurements
 
 Ascend 910B, batch 4, heads 32, kv heads 8, dim 128, causal, single device.
 `attn` is `sage_attention`, `e2e` additionally includes per-token quantisation.
@@ -47,7 +70,7 @@ Ascend 910B, batch 4, heads 32, kv heads 8, dim 128, causal, single device.
 The dequantisation pass is memory bound, so its relative cost shrinks with
 sequence length. Small sequences are dominated by the extra memory passes.
 
-## AscendC dequantisation kernel (experimental)
+### AscendC dequantisation kernel (experimental)
 
 ```
 src/flag_attn/sage_attention/ascend/
@@ -75,14 +98,13 @@ src/flag_attn/sage_attention/ascend/
 pytest tests/flag_attn/test_sage_attention_ascend.py -q
 ```
 
-## Reproduce
+### Reproduce the earlier per-token tests
 
 ```bash
 pytest tests/flag_attn/test_sage_attention.py -q
-python benchmark/sage_attention_benchmark.py --max-seq 8192
 ```
 
-## Attempts that did not land
+### Earlier experiments
 
 A TLE-raw variant of the dequantisation kernel was implemented with the
 AscendC basic API (`TPipe` / `TBuf` / `DataCopy` / `Cast` / `Muls`) inside a TLE
