@@ -15,7 +15,7 @@
 
 """T-Head PPU Triton backend for DiffKV paged attention."""
 
-from .api import (
+from flag_attn.runtime.backend._thead.diffkv.api import (
     OP_NAME,
     DiffKVBackend,
     DiffKVPath,

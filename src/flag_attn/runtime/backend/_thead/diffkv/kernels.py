@@ -20,7 +20,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from .helpers import (
+from flag_attn.runtime.backend._thead.diffkv.helpers import (
     apply_alibi_to_score,
     apply_softcap,
     cdiv_fn,
