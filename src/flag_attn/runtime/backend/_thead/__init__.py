@@ -19,6 +19,15 @@ from __future__ import annotations
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "chunk_gated_delta_rule": (".FLA.gated_delta_rule", "chunk_gated_delta_rule"),
+    "fused_recurrent_gated_delta_rule_fwd": (
+        ".FLA.gated_delta_rule",
+        "fused_recurrent_gated_delta_rule_fwd",
+    ),
+    "fused_recurrent_gated_delta_rule_packed_decode": (
+        ".FLA.gated_delta_rule",
+        "fused_recurrent_gated_delta_rule_packed_decode",
+    ),
     "parallel_parallax": (".FLA.parallax.parallel", "parallel_parallax"),
     "parallax_decode": (".FLA.parallax.decode", "parallax_decode"),
     "parallax_attn_with_kvcache": (".FLA.parallax.decode", "parallax_attn_with_kvcache"),
