@@ -63,6 +63,9 @@ def diffkv_unified_attention_kernel(
     TILE_SIZE: tl.constexpr,
     HEAD_SIZE_QK: tl.constexpr,
     HEAD_SIZE_QK_PADDED: tl.constexpr,
+    USE_SPLIT_QK: tl.constexpr,
+    HEAD_SIZE_QK_LO: tl.constexpr,
+    HEAD_SIZE_QK_HI: tl.constexpr,
     HEAD_SIZE_V: tl.constexpr,
     HEAD_SIZE_V_PADDED: tl.constexpr,
     USE_ALIBI_SLOPES: tl.constexpr,
@@ -113,30 +116,43 @@ def diffkv_unified_attention_kernel(
         tiles_per_segment = 0
 
     offs_m = tl.arange(0, BLOCK_M)
-    offs_d_qk = tl.arange(0, HEAD_SIZE_QK_PADDED)
     offs_d_v = tl.arange(0, HEAD_SIZE_V_PADDED)
     offs_t = tl.arange(0, TILE_SIZE)
 
     query_pos = q_block_local_idx * BLOCK_Q + offs_m // num_queries_per_kv
     query_offset_0 = cur_batch_start + query_pos
     query_offset_1 = kv_head_idx * num_queries_per_kv + offs_m % num_queries_per_kv
-    query_offset = (
+    query_offset_base = (
         query_offset_0[:, None] * query_stride_0
         + query_offset_1[:, None] * query_stride_1
-        + offs_d_qk[None, :]
     )
 
-    dim_mask_qk = offs_d_qk < HEAD_SIZE_QK
     dim_mask_v = offs_d_v < HEAD_SIZE_V
     query_mask_0 = query_pos < cur_batch_query_len
     query_mask_1 = query_offset_1 < num_query_heads
     query_row_mask = query_mask_0 & query_mask_1
 
-    q = tl.load(
-        query_ptr + query_offset,
-        mask=dim_mask_qk[None, :] & query_row_mask[:, None],
-        other=0.0,
-    )
+    if USE_SPLIT_QK:
+        offs_d_qk_lo = tl.arange(0, HEAD_SIZE_QK_LO)
+        offs_d_qk_hi = HEAD_SIZE_QK_LO + tl.arange(0, HEAD_SIZE_QK_HI)
+        q_lo = tl.load(
+            query_ptr + query_offset_base + offs_d_qk_lo[None, :],
+            mask=query_row_mask[:, None],
+            other=0.0,
+        )
+        q_hi = tl.load(
+            query_ptr + query_offset_base + offs_d_qk_hi[None, :],
+            mask=query_row_mask[:, None],
+            other=0.0,
+        )
+    else:
+        offs_d_qk = tl.arange(0, HEAD_SIZE_QK_PADDED)
+        dim_mask_qk = offs_d_qk < HEAD_SIZE_QK
+        q = tl.load(
+            query_ptr + query_offset_base + offs_d_qk[None, :],
+            mask=dim_mask_qk[None, :] & query_row_mask[:, None],
+            other=0.0,
+        )
 
     if USE_Q_SCALE:
         scale *= tl.load(q_descale_ptr)
@@ -189,11 +205,10 @@ def diffkv_unified_attention_kernel(
         ).to(tl.int64)
         block_offset = seq_offset % BLOCK_SIZE
 
-        k_offset = (
-            physical_block_idx[None, :] * stride_k_cache_0
-            + block_offset[None, :] * stride_k_cache_1
+        k_base = (
+            physical_block_idx[:, None] * stride_k_cache_0
+            + block_offset[:, None] * stride_k_cache_1
             + kv_head_idx * stride_k_cache_2
-            + offs_d_qk[:, None] * stride_k_cache_3
         )
         v_offset = (
             physical_block_idx[:, None] * stride_v_cache_0
@@ -202,21 +217,40 @@ def diffkv_unified_attention_kernel(
             + offs_d_v[None, :] * stride_v_cache_3
         )
 
-        k_tile = tl.load(
-            key_cache_ptr + k_offset,
-            mask=dim_mask_qk[:, None] & tile_mask[None, :],
-            other=0.0,
-        ).to(q.dtype)
-        v_tile = tl.load(
-            value_cache_ptr + v_offset,
-            mask=dim_mask_v[None, :] & tile_mask[:, None],
-            other=0.0,
-        ).to(q.dtype)
+        if USE_SPLIT_QK:
+            k_lo = tl.load(
+                key_cache_ptr + k_base + offs_d_qk_lo[None, :] * stride_k_cache_3,
+                mask=tile_mask[:, None],
+                other=0.0,
+            ).to(q_lo.dtype)
+            k_hi = tl.load(
+                key_cache_ptr + k_base + offs_d_qk_hi[None, :] * stride_k_cache_3,
+                mask=tile_mask[:, None],
+                other=0.0,
+            ).to(q_hi.dtype)
+            v_tile = tl.load(
+                value_cache_ptr + v_offset,
+                mask=dim_mask_v[None, :] & tile_mask[:, None],
+                other=0.0,
+            ).to(q_lo.dtype)
+            scores = tl.dot(q_lo, tl.trans(k_lo), out_dtype=tl.float32)
+            scores = tl.dot(q_hi, tl.trans(k_hi), acc=scores, out_dtype=tl.float32)
+            scores = scale * scores
+        else:
+            k_tile = tl.load(
+                key_cache_ptr + k_base + offs_d_qk[None, :] * stride_k_cache_3,
+                mask=dim_mask_qk[None, :] & tile_mask[:, None],
+                other=0.0,
+            ).to(q.dtype)
+            v_tile = tl.load(
+                value_cache_ptr + v_offset,
+                mask=dim_mask_v[None, :] & tile_mask[:, None],
+                other=0.0,
+            ).to(q.dtype)
+            scores = scale * tl.dot(q, tl.trans(k_tile), out_dtype=tl.float32)
 
         query_abs_pos = context_len + query_pos[:, None]
         seq_mask = compute_kv_seq_mask(query_abs_pos, seq_offset, SLIDING_WINDOW)
-
-        scores = scale * tl.dot(q, k_tile, out_dtype=tl.float32)
         if USE_SOFTCAP:
             scores = apply_softcap(scores, softcap)
 

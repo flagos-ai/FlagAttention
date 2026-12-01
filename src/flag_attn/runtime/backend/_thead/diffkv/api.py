@@ -337,6 +337,14 @@ def unified_attention_diffkv(
 
     head_size_qk_padded = triton.next_power_of_2(head_size_qk)
     head_size_v_padded = triton.next_power_of_2(head_size_v)
+    head_size_qk_lo = 1 << (head_size_qk.bit_length() - 1) if head_size_qk > 0 else 16
+    head_size_qk_hi = head_size_qk - head_size_qk_lo
+    use_split_qk = (
+        head_size_qk_hi >= 16 and (head_size_qk_hi & (head_size_qk_hi - 1)) == 0
+    )
+    if not use_split_qk:
+        head_size_qk_lo = head_size_qk_padded
+        head_size_qk_hi = 16
 
     if use_3d:
         if (
@@ -428,6 +436,9 @@ def unified_attention_diffkv(
             tile_size,
             head_size_qk,
             head_size_qk_padded,
+            use_split_qk,
+            head_size_qk_lo,
+            head_size_qk_hi,
             head_size_v,
             head_size_v_padded,
             use_softcap,
@@ -478,6 +489,9 @@ def unified_attention_diffkv(
                 tile_size,
                 head_size_qk,
                 head_size_qk_padded,
+                use_split_qk,
+                head_size_qk_lo,
+                head_size_qk_hi,
                 head_size_v,
                 head_size_v_padded,
                 False,
@@ -542,6 +556,9 @@ def unified_attention_diffkv(
                 tile_size,
                 head_size_qk,
                 head_size_qk_padded,
+                use_split_qk,
+                head_size_qk_lo,
+                head_size_qk_hi,
                 head_size_v,
                 head_size_v_padded,
                 False,
@@ -664,6 +681,9 @@ def unified_attention_diffkv(
         TILE_SIZE=tile_size,
         HEAD_SIZE_QK=head_size_qk,
         HEAD_SIZE_QK_PADDED=head_size_qk_padded,
+        USE_SPLIT_QK=use_split_qk,
+        HEAD_SIZE_QK_LO=head_size_qk_lo,
+        HEAD_SIZE_QK_HI=head_size_qk_hi,
         HEAD_SIZE_V=head_size_v,
         HEAD_SIZE_V_PADDED=head_size_v_padded,
         USE_ALIBI_SLOPES=use_alibi_slopes,
