@@ -12,14 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SageAttention speedup benchmark against PyTorch SDPA."""
+"""SageAttention benchmarks for the selected backend."""
 
 from __future__ import annotations
 
 
 import argparse
 import math
-import statistics
 from dataclasses import dataclass
 from typing import Callable
 
@@ -94,11 +93,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _make_inputs(shape: tuple[int, int, int, int]):
+def _make_inputs(shape: tuple[int, int, int, int], dtype: torch.dtype = torch.float16):
     torch.manual_seed(42)
-    q = torch.randn(shape, device=test_backend.device, dtype=torch.float16)
-    k = torch.randn(shape, device=test_backend.device, dtype=torch.float16)
-    v = torch.randn(shape, device=test_backend.device, dtype=torch.float16)
+    q = torch.randn(shape, device=test_backend.device, dtype=dtype)
+    k = torch.randn(shape, device=test_backend.device, dtype=dtype)
+    v = torch.randn(shape, device=test_backend.device, dtype=dtype)
     q_int8, q_scale, k_int8, k_scale = per_block_int8(q, k)
     return q, k, v, q_int8, q_scale, k_int8, k_scale
 
@@ -324,6 +323,7 @@ def _run_benchmark_cases(
 
 
 @pytest.mark.sage_attention
+@pytest.mark.skipif(test_backend.device == "npu", reason="Ascend uses the causal benchmark below")
 @pytest.mark.skipif(
     not test_backend.supports_operator("sage_attention"), reason=test_backend.skip_reason("sage_attention")
 )
@@ -361,35 +361,6 @@ def benchmark(args: argparse.Namespace) -> None:
 CAUSAL_SEQUENCE_LENGTHS = (1024, 2048, 4096, 8192, 16384, 24576, 32704)
 
 
-def _measure_causal(fn, device):
-    events = torch.npu.Event if device == "npu" else torch.cuda.Event
-    start = events(enable_timing=True)
-    end = events(enable_timing=True)
-    start.record()
-    fn()
-    end.record()
-    end.synchronize()
-    return start.elapsed_time(end)
-
-
-def _time_causal(fn, device, warmup, iters):
-    fn()  # Initialize the kernel cache before measuring the warmup budget.
-    elapsed = 0.0
-    for count in range(max(warmup, 100)):
-        elapsed += _measure_causal(fn, device)
-        if count + 1 >= warmup and elapsed >= 200.0:
-            break
-    return statistics.median(_measure_causal(fn, device) for _ in range(iters))
-
-
-def _make_causal_inputs(shape, device, dtype):
-    batch, heads, kv_heads, length, dim = shape
-    torch.manual_seed(42)
-    q = torch.randn((batch, heads, length, dim), dtype=dtype, device=device)
-    k = torch.randn((batch, kv_heads, length, dim), dtype=dtype, device=device)
-    return q, k, torch.randn_like(k)
-
-
 def _run_causal(quantized, v):
     q, q_scale, k, k_scale = quantized
     return sage_attention(q, k, v, q_scale, k_scale, is_causal=True, output_dtype=v.dtype)[0]
@@ -413,24 +384,43 @@ def _check_causal_sample(quantized, value, output):
 
 @pytest.mark.sage_attention
 @pytest.mark.skipif(test_backend.device != "npu", reason="requires Ascend")
+@pytest.mark.skipif(
+    not test_backend.supports_operator("sage_attention"), reason=test_backend.skip_reason("sage_attention")
+)
 @pytest.mark.parametrize("length", CAUSAL_SEQUENCE_LENGTHS)
 @pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16), ids=("fp16", "bf16"))
 @torch.inference_mode()
-def test_causal_sage_attention(length, dtype):
-    device = test_backend.device
-    shape = (4, 32, 32, length, 64)
-    q, k, v = _make_causal_inputs(shape, device, dtype)
-    quantized = per_block_int8(q, k)
-    output = _run_causal(quantized, v)
-    _check_causal_sample(quantized, v, output)
+def test_causal_sage_attention(length, dtype, record_property):
     from flag_attn.runtime.backend._ascend import sageattention_causal
 
+    shape = (4, 32, length, 64)
+    q, k, v, *quantized = _make_inputs(shape, dtype=dtype)
+    output = _run_causal(quantized, v)
+    _check_causal_sample(quantized, v, output)
     path = "tle" if sageattention_causal.is_available(quantized[0]) else "framework"
-
     del output, quantized
-    if dtype == torch.float16:
-        elapsed = _time_causal(lambda: _run_causal(per_block_int8(q, k), v), device, warmup=3, iters=9)
-        assert math.isfinite(elapsed) and elapsed > 0
-        print(f"SAGE_E2E device={device} path={path} S={length} dtype=fp16 median_ms={elapsed:.6f}")
-    else:
-        print(f"SAGE_ACCURACY device={device} path={path} S={length} dtype=bf16")
+    if dtype == torch.bfloat16:
+        print(f"SAGE_ACCURACY device={test_backend.device} path={path} S={length} dtype=bf16")
+        return
+
+    def run():
+        return _run_causal(per_block_int8(q, k), v)
+
+    # Scale the measurement budget for long sequences that exceed the default budget.
+    estimate_ms = test_backend.do_bench(run, warmup=200, rep=0, return_mode="median")
+    assert math.isfinite(estimate_ms) and estimate_ms > 0
+    rep = max(DEFAULT_REPETITIONS, math.ceil(10 * estimate_ms))
+    latency = test_backend.do_bench(run, warmup=0, rep=rep, return_mode="median")
+    assert math.isfinite(latency) and latency > 0
+    recorder = BenchmarkRecorder(
+        record_property,
+        op_name="sage_attention_causal",
+        dtype=str(dtype),
+        mode="operator",
+        phase="forward",
+        scope="quantization_and_attention",
+        path=path,
+    )
+    recorder.add(shape_detail=shape, latency=latency)
+    recorder.record()
+    print(f"SAGE_E2E device={test_backend.device} path={path} S={length} dtype=fp16 median_ms={latency:.6f}")
