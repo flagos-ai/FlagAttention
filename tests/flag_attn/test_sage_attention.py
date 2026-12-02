@@ -160,7 +160,7 @@ def test_forward_supports_masks_and_partial_blocks(mask_kind, kv_len):
 @pytest.mark.sage_attention
 @pytest.mark.skipif(test_backend.device != "npu", reason="requires Ascend")
 @pytest.mark.parametrize("tensor_layout", ["HND", "NHD"])
-def test_r10_causal_forward_and_lse(tensor_layout):
+def test_causal_forward_and_lse(tensor_layout):
     torch.manual_seed(42)
     q = torch.randn((1, 4, 129, 64), device=test_backend.device, dtype=torch.float16)
     k = torch.randn((1, 2, 129, 64), device=test_backend.device, dtype=torch.float16)
@@ -181,15 +181,15 @@ def test_r10_causal_forward_and_lse(tensor_layout):
 
 @pytest.mark.sage_attention
 @pytest.mark.skipif(test_backend.device != "npu", reason="requires Ascend")
-def test_r10_causal_falls_back_without_tle(monkeypatch):
-    from flag_attn.runtime.backend._ascend import sageattention_r10
+def test_causal_falls_back_without_tle(monkeypatch):
+    from flag_attn.runtime.backend._ascend import sageattention_causal
 
-    monkeypatch.setattr(sageattention_r10, "tle", None)
+    monkeypatch.setattr(sageattention_causal, "tle", None)
 
     def unexpected_kernel(*args, **kwargs):
         pytest.fail("The TLE kernel was selected without TLE.")
 
-    monkeypatch.setattr(sageattention_r10, "_launch", unexpected_kernel)
+    monkeypatch.setattr(sageattention_causal, "_launch", unexpected_kernel)
     torch.manual_seed(42)
     q = torch.randn((1, 4, 129, 64), device=test_backend.device, dtype=torch.float16)
     k = torch.randn((1, 2, 129, 64), device=test_backend.device, dtype=torch.float16)
