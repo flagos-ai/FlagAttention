@@ -20,10 +20,11 @@ The optional LSE is expressed in log base two.
 
 ```bash
 PYTHONPATH=src:$PYTHONPATH python -m pytest -q -s -m sage_attention \
-  tests/flag_attn/test_sage_attention.py benchmark/test_sage_attention_benchmark.py \
-  -k 'causal or forward'
+  tests/flag_attn/test_sage_attention.py benchmark/test_sage_attention_benchmark.py
 ```
 
 The Ascend causal benchmark covers batch 4, 32 heads, head dimension 64, and
 sequence lengths 1024, 2048, 4096, 8192, 16384, 24576 and 32704. It checks
-FP16 and BF16 outputs. The FP16 timings include Q/K quantization and attention.
+FP16 and BF16 outputs. The shared benchmark timer reports median FP16 latency
+for Q/K quantization and causal attention together. Set
+`FLAG_ATTN_BENCHMARK_LOG_PATH` to write structured results.
