@@ -72,6 +72,28 @@ def _make_inputs(shape: tuple[int, int, int, int, int], dtype: torch.dtype):
 
 
 @torch.inference_mode()
+def _native_forward(inputs):
+    # Import only when measuring the NVIDIA baseline; other vendors keep their
+    # existing public-only benchmark path.
+    from flag_attn.gdn2.native.chunk_fwd import chunk_gdn2_fwd
+
+    q, k, v, g, b, w, initial_state = inputs
+    return chunk_gdn2_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        b=b,
+        w_gate=w,
+        scale=q.shape[-1] ** -0.5,
+        initial_state=initial_state,
+        output_final_state=True,
+        chunk_size=64,
+        disable_recompute=True,
+    )[:2]
+
+
+@torch.inference_mode()
 def _public_forward(inputs):
     q, k, v, g, b, w, initial_state = inputs
     return flag_attn.chunk_gdn2(
@@ -101,28 +123,41 @@ def run_benchmark(
 
     if not test_backend.supports_operator("chunk_gdn2"):
         raise RuntimeError("GDN2 benchmark requires an available accelerator")
+    # Baseline availability is independent of the NVIDIA TLE fast path. The
+    # public API owns vendor dispatch and may fall back to generic Triton.
+    compare_native = test_backend.is_nvidia()
+    baseline_name = "FlagAttention native Triton" if compare_native else None
     dtype = getattr(torch, args.dtype)
     shapes = args.shape or (ALL_SHAPES if args.full else DEFAULT_SHAPES)
     print(f"GPU: {test_backend.get_device_name()} | dtype: {args.dtype}")
-    print("B,T,H,K,V                       public_ms")
-    print("-" * 42)
+    print(f"baseline: {baseline_name or 'unavailable'}")
+    print("B,T,H,K,V                       base_ms   public_ms   base/public")
+    print("-" * 66)
     recorder = BenchmarkRecorder(
         record_property,
         op_name="chunk_gdn2",
         dtype=str(dtype),
+        baseline=baseline_name,
         phase="forward",
     )
     for shape in shapes:
         torch.manual_seed(42)
         inputs = _make_inputs(shape, dtype)
+        if compare_native:
+            _native_forward(inputs)
         _public_forward(inputs)
         test_backend.device_fn.synchronize()
+        native_ms = test_backend.do_bench(
+            lambda: _native_forward(inputs), warmup=args.warmup, rep=args.rep
+        ) if compare_native else None
         public_ms = test_backend.do_bench(
             lambda: _public_forward(inputs), warmup=args.warmup, rep=args.rep
         )
         shape_text = ",".join(str(item) for item in shape)
-        print(f"{shape_text:<28} {public_ms:>12.4f}")
-        recorder.add(shape_detail=shape, latency=public_ms)
+        baseline_text = "N/A" if native_ms is None else f"{native_ms:.4f}"
+        speedup_text = "N/A" if native_ms is None else f"{native_ms / public_ms:.3f}x"
+        print(f"{shape_text:<28} {baseline_text:>10} {public_ms:>11.4f} {speedup_text:>11}")
+        recorder.add(shape_detail=shape, latency_base=native_ms, latency=public_ms)
         del inputs
         test_backend.device_fn.empty_cache()
     recorder.record()
