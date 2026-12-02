@@ -16,6 +16,7 @@ _OPERATOR_EXPORTS = {
     ),
     "chunk_gdn2": (".gdn2", "chunk_gdn2"),
     "parallel_moba": (".FLA.moba.parallel", "parallel_moba"),
+    "parallel_forgetting_attn": (".forgetting_attention", "parallel_forgetting_attn"),
     "chunk_gla": (".FLA.gated_linear_attention.api", "chunk_gla"),
     "parallel_parallax": (".parallax", "parallel_parallax"),
     "parallax_decode": (".parallax", "parallax_decode"),
