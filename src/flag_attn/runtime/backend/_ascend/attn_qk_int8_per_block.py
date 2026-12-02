@@ -18,10 +18,10 @@ import triton.language as tl
 
 from flag_attn.runtime import get_tuned_config
 
-from . import sageattention_r10
+from . import sageattention_causal
 from .ops.quantization import KEY_SCALE_BLOCK, QUERY_SCALE_BLOCK
 
-tle = sageattention_r10.tle
+tle = sageattention_causal.tle
 
 
 
@@ -239,7 +239,7 @@ def forward(q, k, v, q_scale, k_scale, tensor_layout="HND", attn_mask=None,
         raise ValueError("causal SageAttention does not accept an additional attention mask")
     # Dense masks use the framework path to keep mask storage out of Triton UB.
     if is_causal or attn_mask is not None or not callable(getattr(tle, "load", None)):
-        return sageattention_r10.forward(
+        return sageattention_causal.forward(
             q, k, v, q_scale, k_scale, tensor_layout=tensor_layout, attn_mask=attn_mask,
             output_dtype=output_dtype, return_lse=return_lse, is_causal=is_causal,
         )

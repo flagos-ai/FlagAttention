@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""R10 causal SageAttention for Ascend."""
+"""Causal SageAttention for Ascend."""
 
 import math
 
@@ -144,7 +144,7 @@ def _attn_fwd(
 
 
 def _launch(q, k, v, q_scale, k_scale, output_dtype, return_lse):
-    """Launch R10 on equal-length HND tensors and block-quantized Q and K."""
+    """Launch causal SageAttention on equal-length HND tensors and block-quantized Q and K."""
     batch, heads, length, head_dim = q.shape
     kv_groups = heads // k.shape[1]
     q, k = q.contiguous(), k.contiguous()
