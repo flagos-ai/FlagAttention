@@ -400,7 +400,7 @@ FlagAttention/
 │   ├── hpc_ops_attention/          # Hy3 FP8 prefill + six decode variants
 │   ├── sage_attention/             # INT8 Q/K quantization + attention
 │   ├── diffkv_attention/           # Paged DiffKV, Triton and TLE paths
-│   ├── inkling_fa4/                # FA4 relative attention, Triton and TLE paths
+│   ├── inkling_fa4/                # Portable Triton FA4 relative attention
 │   ├── forgetting_attention/       # Forgetting Attention + naive reference
 │   │
 │   │   # Layer 2 -- vendor dispatch

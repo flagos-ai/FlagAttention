@@ -17,6 +17,8 @@
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "inkling_fa4_rel_attention": (".inkling_fa4", "inkling_fa4_rel_attention"),
+    "inkling_fa4_tle_available": (".inkling_fa4", "tle_available"),
     "chunk_gated_delta_rule": (".gated_delta_rule", "chunk_gated_delta_rule"),
     "chunk_gated_delta_rule_fwd": (".gated_delta_rule", "chunk_gated_delta_rule_fwd"),
     "fused_recurrent_gated_delta_rule_fwd": (".gated_delta_rule", "fused_recurrent_gated_delta_rule_fwd"),

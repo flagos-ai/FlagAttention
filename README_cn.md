@@ -416,7 +416,7 @@ FlagAttention/
 │   ├── hpc_ops_attention/          # Hy3 FP8 prefill + 六种 decode 变体
 │   ├── sage_attention/             # INT8 Q/K 量化与注意力
 │   ├── diffkv_attention/           # Paged DiffKV，Triton 与 TLE 路径
-│   ├── inkling_fa4/                # FA4 相对注意力，Triton 与 TLE 路径
+│   ├── inkling_fa4/                # 纯 Triton FA4 相对注意力
 │   ├── forgetting_attention/       # Forgetting Attention 及 naive 参考实现
 │   │
 │   │   # 第 2 层 —— 厂商分发
