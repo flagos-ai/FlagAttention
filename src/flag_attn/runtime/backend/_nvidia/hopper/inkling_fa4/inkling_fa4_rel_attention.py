@@ -26,7 +26,7 @@ import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
 
-from flag_attn.inkling_fa4.relative_attention import (
+from flag_attn.inkling_fa4.inkling_fa4_rel_attention import (
     _combine_split2_rows_kv_kernel,
     _combine_split_kv_kernel,
     _validate_inputs,

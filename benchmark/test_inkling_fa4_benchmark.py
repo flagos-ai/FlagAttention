@@ -51,7 +51,7 @@ pytestmark = pytest.mark.inkling_fa4_rel_attention
 HEAD_DIM = 128
 BLOCK_SIZE = 16
 DTYPE = torch.bfloat16
-BACKEND_NAMES = ("triton", "auto", "tle", "official_cute")
+BACKEND_NAMES = ("triton", "tle", "official_cute")
 
 
 @dataclass(frozen=True)
@@ -254,7 +254,6 @@ def make_runner(backend: Backend, prep: Prepared) -> Callable[[], Any]:
             score_mod=make_relative_score_mod(prep.config.rel_extent),
             aux_tensors=[prep.rel_logits],
             return_lse=False,
-            out=prep.outputs[backend.name],
         )
     return partial(
         backend.fn,
@@ -360,7 +359,11 @@ class InklingFA4Benchmark(Benchmark):
             self.backends["official_cute"].fn
             if "official_cute" in self.backends else None
         )
-        self.set_gems(self.backends["auto"].fn if "auto" in self.backends else None)
+        primary = (
+            "tle" if "tle" in self.backends
+            else ("triton" if "triton" in self.backends else None)
+        )
+        self.set_gems(self.backends[primary].fn if primary is not None else None)
         self.init_user_config()
         prepared = {
             data.config.name: data
@@ -373,11 +376,11 @@ class InklingFA4Benchmark(Benchmark):
             f"| relative logits={self.args.rel}"
         )
         with torch.inference_mode():
+            recorder = BenchmarkRecorder(
+                record_property, op_name=self.op_name, dtype=str(DTYPE),
+                baseline="official_cute" if self.torch_op is not None else None,
+            )
             for splits in dict.fromkeys(self.args.num_splits):
-                recorder = BenchmarkRecorder(
-                    record_property, op_name=self.op_name, dtype=str(DTYPE),
-                    baseline="official_cute" if self.torch_op is not None else None,
-                )
                 rows = []
                 for case in self.cases:
                     data = prepared[case.name]
@@ -390,30 +393,28 @@ class InklingFA4Benchmark(Benchmark):
                         "case": case.name,
                         **{f"{name} (ms)": value for name, value in latencies.items()},
                     })
-                    for name in self.backends:
-                        if name == "official_cute":
-                            continue
+                    if primary is not None:
                         recorder.add(
                             shape_detail={
                                 "case": case.name, "num_splits": splits,
-                                "rel": self.args.rel, "backend": name,
+                                "rel": self.args.rel,
                             },
-                            latency=latencies[name],
+                            latency=latencies[primary],
                             latency_base=latencies.get("official_cute"),
+                            backend=primary,
                         )
                 print(f"inkling_fa4-bf16-splits-{splits}-rel-{self.args.rel}:")
                 _print_results(rows, self.backends)
-                recorder.record()
+            recorder.record()
 
 
 def run_benchmark(args, record_property=None) -> None:
     InklingFA4Benchmark(args).run(record_property)
 
 
-@pytest.mark.parametrize("num_splits", [1, 4])
-def test_inkling_fa4_rel_attention_benchmark(record_property, num_splits):
+def test_inkling_fa4_rel_attention_benchmark(record_property):
     args = argparse.Namespace(
-        cases=None, providers=list(BACKEND_NAMES), num_splits=[num_splits],
+        cases=None, providers=list(BACKEND_NAMES), num_splits=[1, 4],
         warmup=25, rep=100, rel="real", flash_attn_root=os.getenv("FLASH_ATTN_ROOT"),
     )
     run_benchmark(args, record_property)
