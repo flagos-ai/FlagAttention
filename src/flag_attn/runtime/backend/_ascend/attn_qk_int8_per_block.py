@@ -229,12 +229,14 @@ def _attn_fwd(Q, K, V, Q_scale, K_scale, Out, mask, Lse,
         tl.store(lse_ptrs, l_i, mask = (offs_m < qo_len))
 
 def forward(q, k, v, q_scale, k_scale, tensor_layout="HND", attn_mask=None,
-            output_dtype=torch.float16, return_lse=False, maxnreg=None, *, is_causal=False):
+            output_dtype=torch.float16, return_lse=False, maxnreg=None, *, is_causal=None):
     if maxnreg is not None:
         if maxnreg <= 0:
             raise ValueError("maxnreg must be positive")
         raise NotImplementedError("maxnreg is not supported by the Ascend backend")
 
+    if is_causal is None:
+        is_causal = attn_mask is None
     if is_causal and attn_mask is not None:
         raise ValueError("causal SageAttention does not accept an additional attention mask")
     # Dense masks use the framework path to keep mask storage out of Triton UB.

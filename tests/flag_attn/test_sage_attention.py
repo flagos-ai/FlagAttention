@@ -83,6 +83,7 @@ def test_forward_matches_dequantized_reference(tensor_layout, num_kv_heads):
         v = v.transpose(1, 2).contiguous()
 
     q_int8, q_scale, k_int8, k_scale = per_block_int8(q, k, tensor_layout=tensor_layout)
+    options = {"is_causal": False} if test_backend.device == "npu" else {}
     actual, actual_lse = sage_attention(
         q_int8,
         k_int8,
@@ -91,6 +92,7 @@ def test_forward_matches_dequantized_reference(tensor_layout, num_kv_heads):
         k_scale,
         tensor_layout=tensor_layout,
         return_lse=True,
+        **options,
     )
     expected, expected_lse = _reference(
         q_int8,
@@ -160,7 +162,7 @@ def test_forward_supports_masks_and_partial_blocks(mask_kind, kv_len):
 @pytest.mark.sage_attention
 @pytest.mark.skipif(test_backend.device != "npu", reason="requires Ascend")
 @pytest.mark.parametrize("tensor_layout", ["HND", "NHD"])
-def test_causal_forward_and_lse(tensor_layout):
+def test_default_causal_forward_and_lse(tensor_layout):
     torch.manual_seed(42)
     q = torch.randn((1, 4, 129, 64), device=test_backend.device, dtype=torch.float16)
     k = torch.randn((1, 2, 129, 64), device=test_backend.device, dtype=torch.float16)
@@ -170,7 +172,7 @@ def test_causal_forward_and_lse(tensor_layout):
 
     qi, qs, ki, ks = per_block_int8(q, k, tensor_layout=tensor_layout)
     out, lse = sage_attention(
-        qi, ki, v, qs, ks, tensor_layout=tensor_layout, is_causal=True, return_lse=True
+        qi, ki, v, qs, ks, tensor_layout=tensor_layout, return_lse=True
     )
 
     mask = torch.ones((129, 129), dtype=torch.bool, device=q.device).tril()
@@ -196,7 +198,7 @@ def test_causal_falls_back_without_tle(monkeypatch):
     v = torch.randn_like(k)
     qi, qs, ki, ks = per_block_int8(q, k)
 
-    out, lse = sage_attention(qi, ki, v, qs, ks, is_causal=True)
+    out, lse = sage_attention(qi, ki, v, qs, ks)
 
     mask = torch.ones((129, 129), dtype=torch.bool, device=q.device).tril()
     expected, _ = _reference(qi, ki, v, qs, ks, "HND", mask)
