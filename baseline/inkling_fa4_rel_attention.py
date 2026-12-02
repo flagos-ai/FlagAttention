@@ -26,8 +26,7 @@ import torch.nn.functional as F
 
 OP_NAME = "inkling_fa4_rel_attention"
 DTYPES = [torch.bfloat16]
-IS_INPLACE = True
-MUTATED_INPUTS = ("out",)
+IS_INPLACE = False
 
 HEAD_DIM = 128
 BLOCK_SIZE = 16
@@ -65,9 +64,10 @@ def grid():
         {
             "case": name, "seq_lens": seq_lens, "num_heads": heads,
             "num_kv_heads": kv_heads, "rel_extent": extent,
-            "window_left": window_left, "num_splits": 1, "rel": "real",
+            "window_left": window_left, "num_splits": num_splits, "rel": "real",
             "seed": index,
         }
+        for num_splits in (1, 4)
         for index, (name, seq_lens, heads, kv_heads, extent, window_left)
         in enumerate(CASES)
     ]
@@ -142,7 +142,7 @@ def build_inputs(binding, dtype, device):
         "softmax_scale": scale, "causal": True, "window_size": window,
         "num_splits": binding["num_splits"],
         "score_mod": _score_mod(extent), "aux_tensors": [rel_logits],
-        "return_lse": False, "out": torch.empty_like(q),
+        "return_lse": False,
     }
 
 
@@ -179,8 +179,7 @@ def config(binding, dtype):
             "num_splits": {"scalar": binding["num_splits"]},
             "aux_tensors": tensor([total_q, heads, binding["rel_extent"]]),
             "return_lse": {"scalar": False},
-            "out": tensor([total_q, heads, HEAD_DIM]),
         },
         "outputs": {"out": tensor([total_q, heads, HEAD_DIM])},
-        "mutation": "out", "graph": False,
+        "mutation": "none", "graph": False,
     }

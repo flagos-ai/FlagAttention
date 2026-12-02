@@ -254,7 +254,6 @@ def make_runner(backend: Backend, prep: Prepared) -> Callable[[], Any]:
             score_mod=make_relative_score_mod(prep.config.rel_extent),
             aux_tensors=[prep.rel_logits],
             return_lse=False,
-            out=prep.outputs[backend.name],
         )
     return partial(
         backend.fn,
@@ -396,10 +395,11 @@ class InklingFA4Benchmark(Benchmark):
                         recorder.add(
                             shape_detail={
                                 "case": case.name, "num_splits": splits,
-                                "rel": self.args.rel, "backend": name,
+                                "rel": self.args.rel,
                             },
                             latency=latencies[name],
                             latency_base=latencies.get("official_cute"),
+                            backend=name,
                         )
                 print(f"inkling_fa4-bf16-splits-{splits}-rel-{self.args.rel}:")
                 _print_results(rows, self.backends)

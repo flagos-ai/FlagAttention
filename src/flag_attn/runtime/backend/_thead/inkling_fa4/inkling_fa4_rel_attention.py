@@ -31,7 +31,11 @@ from triton.knobs import HookChain
 from triton.runtime.jit import JITFunction
 
 from flag_attn.runtime.backend._thead.inkling_fa4.kernels import _attention, _combine
-from flag_attn.runtime.backend._thead.inkling_fa4.launch_configs import get_config
+
+
+def get_config(head_dim: int, head_dim_v: int, causal: bool, local: bool) -> dict[str, int]:
+    """Return the common PPU preset while keeping the launch-policy signature stable."""
+    return dict(BLOCK_M=16, BLOCK_N=128, num_warps=8, num_stages=1)
 
 # Bound the process-local compiled-launch cache. Entries contain no tensors,
 # tensor addresses, outputs or GPU length contents.

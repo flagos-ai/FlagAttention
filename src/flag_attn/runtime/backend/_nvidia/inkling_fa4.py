@@ -10,7 +10,7 @@ from typing import Any
 
 import torch
 
-from flag_attn.inkling_fa4.relative_attention import (
+from flag_attn.inkling_fa4.inkling_fa4_rel_attention import (
     _TLE_ALIASES,
     _TRITON_ALIASES,
     inkling_fa4_rel_attention_triton,
@@ -87,6 +87,6 @@ def inkling_fa4_rel_attention(
             )
         return inkling_fa4_rel_attention_triton(*args, **kwargs)
 
-    implementation = import_module(".hopper.inkling_fa4.relative_attention", __package__)
+    implementation = import_module(".hopper.inkling_fa4.inkling_fa4_rel_attention", __package__)
     with torch.cuda.device(q.device):
         return implementation.inkling_fa4_rel_attention_tle(*args, **kwargs)
