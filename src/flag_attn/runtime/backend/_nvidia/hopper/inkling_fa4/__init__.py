@@ -12,9 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Measured common PPU preset for all sequence lengths and attention modes."""
-
-
-def get_config(head_dim: int, head_dim_v: int, causal: bool, local: bool) -> dict[str, int]:
-    """Return the common preset while keeping the launch-policy signature stable."""
-    return dict(BLOCK_M=16, BLOCK_N=128, num_warps=8, num_stages=1)
+"""Hopper implementations of Inkling FA4 relative attention."""
