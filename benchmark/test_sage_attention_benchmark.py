@@ -122,6 +122,7 @@ def _run_flagattention(
     output_dtype: torch.dtype,
     maxnreg: int | None,
 ) -> torch.Tensor:
+    options = {"is_causal": False} if test_backend.device == "npu" else {}
     output, _ = sage_attention(
         q_int8,
         k_int8,
@@ -130,6 +131,7 @@ def _run_flagattention(
         k_scale,
         output_dtype=output_dtype,
         maxnreg=maxnreg,
+        **options,
     )
     return output
 
@@ -363,7 +365,7 @@ CAUSAL_SEQUENCE_LENGTHS = (1024, 2048, 4096, 8192, 16384, 24576, 32704)
 
 def _run_causal(quantized, v):
     q, q_scale, k, k_scale = quantized
-    return sage_attention(q, k, v, q_scale, k_scale, is_causal=True, output_dtype=v.dtype)[0]
+    return sage_attention(q, k, v, q_scale, k_scale, output_dtype=v.dtype)[0]
 
 
 def _check_causal_sample(quantized, value, output):
