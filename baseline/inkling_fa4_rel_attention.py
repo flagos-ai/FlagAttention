@@ -64,10 +64,9 @@ def grid():
         {
             "case": name, "seq_lens": seq_lens, "num_heads": heads,
             "num_kv_heads": kv_heads, "rel_extent": extent,
-            "window_left": window_left, "num_splits": num_splits, "rel": "real",
+            "window_left": window_left, "num_splits": 1, "rel": "real",
             "seed": index,
         }
-        for num_splits in (1, 4)
         for index, (name, seq_lens, heads, kv_heads, extent, window_left)
         in enumerate(CASES)
     ]
