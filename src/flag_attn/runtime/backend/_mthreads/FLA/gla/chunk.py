@@ -1,9 +1,38 @@
-# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+# Copyright 2026 FlagOS Contributors
 #
-# This source code is licensed under the MIT license found in the
-# LICENSE file in the root directory of this source tree.
-# For a list of all contributors, visit:
-#   https://github.com/fla-org/flash-linear-attention/graphs/contributors
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Portions derived from Flash Linear Attention are licensed under MIT.
+# Copyright (c) 2023-2026 Songlin Yang, Yu Zhang, Zhiyuan Li
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import os
 
 import torch
@@ -23,12 +52,9 @@ from ..chunk_h import chunk_bwd_dh, chunk_fwd_h
 from ..cumsum import chunk_local_cumsum
 from ..index import prepare_chunk_indices
 from flag_attn.runtime import autotune_cache_kwargs, get_tuned_config
-from ..utils import check_shared_mem, input_guard
+from ..utils import input_guard
 
 RCP_LN2 = 1.4426950216
-
-BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
-BV_LIST = [64, 128] if check_shared_mem("ampere") else [16, 32]
 
 
 @triton.jit
@@ -148,16 +174,9 @@ def chunk_gla_fwd_A_kernel_intra_sub_inter(
     }
 )
 @triton.autotune(
-    configs=[
-        triton.Config(
-            {},
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        for num_warps in [1, 2, 4, 8]
-        for num_stages in [2, 3]
-    ],
+    configs=get_tuned_config("chunk_gla_fwd_A_kernel_intra_sub_intra"),
     key=["BK", "BT"],
+    **autotune_cache_kwargs(),
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gla_fwd_A_kernel_intra_sub_intra(
@@ -224,8 +243,9 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra(
     }
 )
 @triton.autotune(
-    configs=[triton.Config({}, num_warps=num_warps) for num_warps in [1, 2, 4, 8]],
+    configs=get_tuned_config("chunk_gla_fwd_A_kernel_intra_sub_intra_split"),
     key=["BC", "BK"],
+    **autotune_cache_kwargs(),
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gla_fwd_A_kernel_intra_sub_intra_split(
@@ -296,13 +316,9 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_split(
     }
 )
 @triton.autotune(
-    configs=[
-        triton.Config({}, num_warps=1),
-        triton.Config({}, num_warps=2),
-        triton.Config({}, num_warps=4),
-        triton.Config({}, num_warps=8),
-    ],
+    configs=get_tuned_config("chunk_gla_fwd_A_kernel_intra_sub_intra_merge"),
     key=["BC"],
+    **autotune_cache_kwargs(),
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gla_fwd_A_kernel_intra_sub_intra_merge(
@@ -452,6 +468,7 @@ if HAS_TLE:
     @triton.autotune(
         configs=get_tuned_config("chunk_gla_fwd_kernel_o_tle"),
         key=["BT", "HV", "STATE_V_FIRST", "V"],
+        **autotune_cache_kwargs(),
     )
     @triton.jit(do_not_specialize=["T"])
     def chunk_gla_fwd_kernel_o_tle(
@@ -606,16 +623,9 @@ if HAS_TLE:
     }
 )
 @triton.autotune(
-    configs=[
-        triton.Config(
-            {},
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        for num_warps in [1, 2, 4, 8]
-        for num_stages in [2, 3, 4]
-    ],
+    configs=get_tuned_config("chunk_gla_bwd_kernel_intra"),
     key=["BK", "NC", "BT"],
+    **autotune_cache_kwargs(),
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gla_bwd_kernel_intra(
@@ -809,16 +819,9 @@ def chunk_gla_bwd_kernel_intra(
     }
 )
 @triton.autotune(
-    configs=[
-        triton.Config(
-            {},
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        for num_warps in [1, 2, 4]
-        for num_stages in [2, 3, 4]
-    ],
+    configs=get_tuned_config("chunk_gla_bwd_kernel_dA"),
     key=["BV", "BT"],
+    **autotune_cache_kwargs(),
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gla_bwd_kernel_dA(
@@ -879,18 +882,9 @@ def chunk_gla_bwd_kernel_dA(
     }
 )
 @triton.autotune(
-    configs=[
-        triton.Config(
-            {"BK": BK, "BV": BV},
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        for BK in BK_LIST
-        for BV in BV_LIST
-        for num_warps in [2, 4, 8]
-        for num_stages in [2]
-    ],
+    configs=get_tuned_config("chunk_gla_bwd_kernel_dv"),
     key=["BT", "K", "V", "STATE_V_FIRST"],
+    **autotune_cache_kwargs(),
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gla_bwd_kernel_dv(
@@ -1250,7 +1244,12 @@ def chunk_gla_fwd_o_gk(
     def grid_tle(meta):
         return (triton.cdiv(V, meta["BV"] * meta.get("B_VCHUNK", 1)), NT, B * HV)
 
-    _use_tle = HAS_TLE and os.environ.get("FLA_GLA_TLE", "1") != "0"
+    # The S5000 async output kernel can misread FP32 tiles in either state layout.
+    _use_tle = (
+        HAS_TLE
+        and os.environ.get("FLA_GLA_TLE", "1") != "0"
+        and q.dtype in (torch.float16, torch.bfloat16)
+    )
 
     chunk_gla_fwd_o_gk._tle_logged = True
     if _use_tle:
