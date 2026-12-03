@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
@@ -33,6 +35,14 @@ def exp2(x):
 @triton.jit
 def softplus(x):
     return tl.maximum(x, 0.0) + libdevice.log1p(tl.exp(-tl.abs(x)))
+
+
+@lru_cache(maxsize=None)
+def _supports_backend_opt(target):
+    make_backend = getattr(triton.compiler, "make_backend", None)
+    if target is None or make_backend is None:
+        return False
+    return "enable_backend_opt" in vars(make_backend(target).parse_options({}))
 
 
 def _has_full_chunks(args):
@@ -496,9 +506,9 @@ def chunk_gdn2_fwd_h_o_infer(
     final_state = None
     if output_final_state:
         if state_v_first:
-            final_state = kg.new_zeros(N, H, V, K, dtype=torch.float32)
+            final_state = kg.new_empty(N, H, V, K, dtype=torch.float32)
         else:
-            final_state = kg.new_zeros(N, H, K, V, dtype=torch.float32)
+            final_state = kg.new_empty(N, H, K, V, dtype=torch.float32)
 
     h = None
     if return_intermediate_states:
@@ -514,6 +524,10 @@ def chunk_gdn2_fwd_h_o_infer(
     wide_state = K == 256 and V % 128 == 0 and not state_v_first and not return_intermediate_states
     block_v = 128 if wide_state else 64
     grid = (triton.cdiv(V, block_v), N * H)
+    driver = getattr(triton.runtime.driver, "active", None)
+    get_target = getattr(driver, "get_current_target", None)
+    target = get_target() if get_target is not None else None
+    backend_options = {"enable_backend_opt": K <= 128} if _supports_backend_opt(target) else {}
 
     _chunk_gdn2_fwd_h_o_infer_kernel[grid](
         kg=kg,
@@ -537,6 +551,8 @@ def chunk_gdn2_fwd_h_o_infer(
         STATE_V_FIRST=state_v_first,
         BV=block_v,
         num_warps=8 if wide_state else 4,
+        num_stages=1 if K <= 128 else 3,
+        **backend_options,
     )
 
     if return_intermediate_states:
