@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import importlib
 import torch
 import pytest
 
@@ -74,6 +75,87 @@ def test_splitkv_independent_kv_strides(operator):
     expected = flag_attn.testing.flash_attention(q, k, v, False, upcast=True)
     baseline = flag_attn.testing.flash_attention(q, k, v, False, upcast=False)
     assert max_diff(actual, expected) <= 2 * max_diff(baseline, expected) + 1e-5
+
+
+def _splitkv_masked_reference(q, k, v, causal):
+    groups = q.shape[1] // k.shape[1]
+    k = k.double().repeat_interleave(groups, dim=1)
+    v = v.double().repeat_interleave(groups, dim=1)
+    scores = q.double() @ k.transpose(-1, -2) * q.shape[-1]**-0.5
+    m, n = q.shape[-2], k.shape[-2]
+    rows = torch.arange(m, device=q.device)[:, None] + n - m
+    cols = torch.arange(n, device=q.device)[None, :]
+    mask = (rows >= cols) if causal else torch.ones((m, n), device=q.device, dtype=torch.bool)
+    scores = scores.masked_fill(~mask, float("-inf"))
+    # Empty rows have zero probability rather than softmax(-inf, ..., -inf).
+    safe_scores = torch.where(mask.any(-1)[:, None], scores, 0.0)
+    probabilities = safe_scores.softmax(-1).masked_fill(~mask, 0.0)
+    return probabilities @ v, scores.logsumexp(-1)
+
+
+def _force_kv_splits(monkeypatch, splits):
+    for name in ("flag_attn.flash", "flag_attn.split_kv"):
+        monkeypatch.setattr(importlib.import_module(name), "num_splits_herustic", lambda *args: splits)
+
+
+@pytest.mark.parametrize("operator", ["flash_attention", "flash_attention_split_kv"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("head_size", [16, 64], ids=["d16", "d64"])
+@pytest.mark.parametrize("m,n", [(256, 256), (257, 257), (129, 385), (257, 129)])
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "noncausal"])
+def test_splitkv_empty_causal_partitions(monkeypatch, operator, dtype, head_size, m, n, causal):
+    # Force both public launchers onto the split path regardless of GPU SM count.
+    _force_kv_splits(monkeypatch, 2)
+    generator = torch.Generator(device=test_backend.device).manual_seed(145)
+    q = torch.randn((1, 2, m, head_size), device=test_backend.device, dtype=dtype, generator=generator)
+    k = torch.randn((1, 1, n, head_size), device=test_backend.device, dtype=dtype, generator=generator)
+    v = torch.randn(k.shape, device=test_backend.device, dtype=dtype, generator=generator)
+    expected, expected_lse = _splitkv_masked_reference(q, k, v, causal)
+    if operator == "flash_attention":
+        actual, lse, *_ = flag_attn.flash_attention(q, k, v, causal=causal, return_log_normalizer=True)
+        torch.testing.assert_close(lse.double(), expected_lse, atol=2e-3, rtol=2e-3)
+    else:
+        actual = flag_attn.flash_attention_split_kv(q, k, v, causal=causal)
+    assert actual.dtype == dtype and actual.shape == q.shape
+    assert torch.isfinite(actual).all()
+    tolerance = 2e-3 if dtype == torch.float16 else 2e-2
+    torch.testing.assert_close(actual.double(), expected, atol=tolerance, rtol=tolerance)
+    if causal and m > n:
+        assert torch.count_nonzero(actual[:, :, :m-n]) == 0
+
+
+@pytest.mark.parametrize("operator", ["flash_attention", "flash_attention_split_kv"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("splits", [0, 1], ids=["auto", "single"])
+def test_splitkv_empty_causal_dispatch(monkeypatch, operator, dtype, splits):
+    if splits:
+        _force_kv_splits(monkeypatch, splits)
+    generator = torch.Generator(device=test_backend.device).manual_seed(145)
+    q, k, v = [torch.randn((1, 1, 256, 16), device=test_backend.device, dtype=dtype, generator=generator) for _ in range(3)]
+    expected, _ = _splitkv_masked_reference(q, k, v, True)
+    actual = getattr(flag_attn, operator)(q, k, v, causal=True)
+    tolerance = 2e-3 if dtype == torch.float16 else 2e-2
+    torch.testing.assert_close(actual.double(), expected, atol=tolerance, rtol=tolerance)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("m,n", [(256, 256), (257, 129)])
+def test_splitkv_empty_causal_gradients(monkeypatch, dtype, m, n):
+    _force_kv_splits(monkeypatch, 2)
+    generator = torch.Generator(device=test_backend.device).manual_seed(145)
+    q = torch.randn((1, 2, m, 16), device=test_backend.device, dtype=dtype, generator=generator).requires_grad_()
+    k = torch.randn((1, 1, n, 16), device=test_backend.device, dtype=dtype, generator=generator).requires_grad_()
+    v = torch.randn(k.shape, device=test_backend.device, dtype=dtype, generator=generator).requires_grad_()
+    ref_inputs = [x.detach().double().requires_grad_() for x in (q, k, v)]
+    expected, _ = _splitkv_masked_reference(*ref_inputs, True)
+    actual = flag_attn.flash_attention(q, k, v, causal=True)
+    grad = torch.randn(q.shape, device=test_backend.device, dtype=dtype, generator=generator)
+    actual_gradients = torch.autograd.grad(actual, (q, k, v), grad)
+    expected_gradients = torch.autograd.grad(expected, ref_inputs, grad.double())
+    tolerance = 2e-3 if dtype == torch.float16 else 2e-2
+    for actual_grad, expected_grad in zip(actual_gradients, expected_gradients):
+        assert torch.isfinite(actual_grad).all()
+        torch.testing.assert_close(actual_grad.double(), expected_grad, atol=tolerance, rtol=2e-2)
 
 
 @pytest.mark.parametrize('device_id', list(range(test_backend.device_fn.device_count())))
@@ -335,7 +417,6 @@ def test_attention_fwd_dropout(B, H, M, N, D, causal, dropout_p, stride_order, d
     assert triton_max_diff <= 2 * torch_max_diff + 1e-5
 
 
-import random
 # @pytest.mark.parametrize('increment', [random.randint(0, 1000000000) for i in range(100)])
 @pytest.mark.parametrize('device_id', list(range(test_backend.device_fn.device_count())))
 @pytest.mark.parametrize('scale', [1.0, 2.0])
