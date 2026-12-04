@@ -28,6 +28,7 @@ _OPERATOR_EXPORTS = {
         ".FLA.gated_delta_rule",
         "fused_recurrent_gated_delta_rule_packed_decode",
     ),
+    "parallel_forgetting_attn": (".forgetting.parallel", "parallel_forgetting_attn"),
     "parallel_parallax": (".FLA.parallax.parallel", "parallel_parallax"),
     "parallax_decode": (".FLA.parallax.decode", "parallax_decode"),
     "parallax_attn_with_kvcache": (".FLA.parallax.decode", "parallax_attn_with_kvcache"),
