@@ -399,7 +399,8 @@ def _paged_attn_v2_reduce_kernel(
         out_offset = (
             seq_idx * stride_o0
             + kv_head_idx * QUERY_GROUP_SIZE * stride_o1
-            + group_head_offset * stride_o2
+            + tl.arange(0, QUERY_GROUP_SIZE)[:, None] * stride_o1
+            + tl.arange(0, HEAD_SIZE)[None, :] * stride_o2
         )
         tl.store(out_ptr + out_offset, tmp_out)
         return
@@ -444,6 +445,7 @@ def _paged_attn_v2_reduce_kernel(
     out_offset = (
         seq_idx * stride_o0
         + kv_head_idx * QUERY_GROUP_SIZE * stride_o1
-        + group_head_offset * stride_o2
+        + tl.arange(0, QUERY_GROUP_SIZE)[:, None] * stride_o1
+        + tl.arange(0, HEAD_SIZE)[None, :] * stride_o2
     )
     tl.store(out_ptr + out_offset, out)
