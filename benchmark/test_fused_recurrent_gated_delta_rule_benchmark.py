@@ -25,6 +25,16 @@ import triton
 
 from flag_attn import runtime
 from flag_attn.testing import backend as test_backend
+
+from flag_attn.utils import has_triton_tle
+from gdn_utils import (
+    check_close,
+    load_vllm_recurrent,
+    make_case,
+    measure_decode_providers,
+    record_decode_result,
+    reference as gdn_reference,
+)
 def build(case, dtype, device, normalize=True):
     name, lengths, H, HV, K, V, mode, inplace, strided = case
     torch.manual_seed(2701)
@@ -363,7 +373,7 @@ def benchmark_table(request):
         manager.unregister(quiet)
 
 
-@pytest.mark.chunk_gated_delta_rule
+@pytest.mark.fused_recurrent_gated_delta_rule_fwd
 @pytest.mark.parametrize("case", PERF_CASES, ids=[case[0] for case in PERF_CASES])
 @pytest.mark.parametrize("dtype", DTYPES, ids=("fp16", "bf16"))
 @torch.inference_mode()
@@ -439,3 +449,35 @@ def test_fused_recurrent_gated_delta_rule_benchmark(case, dtype, record_property
     row["status"] = "PASS"
     _save(row, record_property)
     benchmark_table(row)
+
+
+RECURRENT_SHAPES = [(1, 1, 4, 8), (4, 4, 4, 8), (128, 1, 4, 12)]
+
+
+@pytest.mark.skipif(not (test_backend.is_nvidia() and has_triton_tle(3, 6, 0)), reason="requires CUDA/TLE")
+@pytest.mark.fused_recurrent_gated_delta_rule_fwd
+@pytest.mark.parametrize("shape", RECURRENT_SHAPES, ids=lambda s: "N{}_L{}_H{}_HV{}".format(*s))
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16], ids=["fp32_state", "bf16_state"])
+@pytest.mark.parametrize("cache", ["cold", "warm"])
+@torch.inference_mode()
+def test_fused_recurrent_gdn_benchmark(shape, state_dtype, cache, record_property):
+    from flag_attn import fused_recurrent_gated_delta_rule_fwd
+
+    n, length, h, hv = shape
+    case = make_case(n, length, h, hv, state_dtype=state_dtype, spec=length > 1, pool_min=1024, seed=2026)
+    original = case["initial_state"].clone()
+    expected = gdn_reference(case)
+    vllm_gdn = load_vllm_recurrent()
+    providers = {}
+    if vllm_gdn is not None:
+        # Prepare contiguous vLLM inputs outside the timed region.
+        baseline_case = {**case, **{key: case[key].contiguous() for key in ("q", "k", "v", "g", "beta")}}
+        providers["vllm"] = lambda: vllm_gdn.fused_recurrent_gated_delta_rule_fwd(**baseline_case)
+    providers["candidate"] = lambda: fused_recurrent_gated_delta_rule_fwd(**case)
+    for fn in providers.values():
+        case["initial_state"].copy_(original)
+        check_close(*fn(), *expected)
+    case["initial_state"].copy_(original)
+    # make_case allocates all accessed slots in [1, N*L]; other pool rows stay untouched.
+    latency, measurement = measure_decode_providers(providers, state=case["initial_state"][: n * length + 1], cache=cache)
+    record_decode_result(record_property, "fused_recurrent_gated_delta_rule_fwd", shape, state_dtype, vllm_gdn, latency, measurement)

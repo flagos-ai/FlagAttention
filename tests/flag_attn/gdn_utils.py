@@ -14,6 +14,13 @@
 
 """Input fixtures and independent FP32 references for GDN tests and benchmarks."""
 
+import hashlib
+import importlib
+import statistics
+import time
+from functools import lru_cache
+from pathlib import Path
+
 import torch
 
 from flag_attn.testing import backend as test_backend
@@ -203,3 +210,126 @@ def unpack_reference_case(case):
 @torch.no_grad()
 def reference_packed(case):
     return reference(unpack_reference_case(case))
+
+
+def measure_decode_providers(providers, *, state=None, cache="warm", warmup_ms=1000, rep_ms=100, rounds=7):
+    """Return GPU milliseconds; state restoration and cache eviction are untimed."""
+    original = state.clone() if state is not None else None
+    eviction = torch.empty(256 * 1024**2, device="cuda", dtype=torch.uint8) if cache == "cold" else None
+    measurements = {}
+
+    def capture(fn):
+        if state is not None:
+            state.copy_(original)
+        fn()
+        torch.cuda.synchronize()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        start = torch.cuda.Event(enable_timing=True, external=True)
+        end = torch.cuda.Event(enable_timing=True, external=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+            start.record()
+            fn()
+            end.record()
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        return graph, start, end
+
+    def samples(name, budget_ms):
+        graph, start, end = measurements[name]
+        stop = time.perf_counter() + budget_ms / 1000
+        values = []
+        while len(values) < 5 or time.perf_counter() < stop:
+            if state is not None:
+                state.copy_(original)
+            if eviction is not None:
+                eviction.zero_()
+            graph.replay()
+            end.synchronize()
+            values.append(start.elapsed_time(end))
+        return values
+
+    try:
+        for name, fn in providers.items():
+            measurements[name] = capture(fn)
+        for name in providers:
+            samples(name, warmup_ms)
+        medians = {name: [] for name in providers}
+        counts = {name: [] for name in providers}
+        names = list(providers)
+        for index in range(rounds):
+            order = names[index % len(names) :] + names[: index % len(names)]
+            for name in order:
+                values = samples(name, rep_ms)
+                medians[name].append(statistics.median(values))
+                counts[name].append(len(values))
+        return {name: statistics.median(values) for name, values in medians.items()}, {
+            "round_medians_ms": medians,
+            "samples_per_round": counts,
+            "warmup_ms": warmup_ms,
+            "rep_ms": rep_ms,
+            "cache": cache,
+            "scope": "one operator call per CUDA Graph; external events; reset/eviction excluded",
+        }
+    finally:
+        if state is not None:
+            state.copy_(original)
+
+
+@lru_cache(maxsize=1)
+def load_vllm_recurrent():
+    try:
+        importlib.import_module("vllm")
+    except ModuleNotFoundError as exc:
+        if exc.name == "vllm":
+            return None
+        raise
+    for name in (
+        "vllm.third_party.flash_linear_attention.ops.fused_recurrent",
+        "vllm.model_executor.layers.fla.ops.fused_recurrent",
+    ):
+        try:
+            return importlib.import_module(name)
+        except ModuleNotFoundError as exc:
+            if not exc.name or not (name == exc.name or name.startswith(exc.name + ".")):
+                raise
+    raise ImportError("installed vLLM does not expose the required FLA recurrent operators")
+
+
+def record_decode_result(record_property, op_name, shape, state_dtype, module, latency, measurement):
+    from benchmark.recording import benchmark_metric, record_benchmark_result
+
+    source = Path(module.__file__) if module is not None else None
+    baseline_ms = latency.get("vllm")
+
+    record_benchmark_result(
+        record_property,
+        op_name=op_name,
+        dtype="bfloat16",
+        mode="operator_gpu_graph_" + measurement["cache"],
+        result=[
+            benchmark_metric(
+                case_id="N{}_L{}_H{}_HV{}_{}_{}".format(
+                    *shape, str(state_dtype).removeprefix("torch."), measurement["cache"]
+                ),
+                shape_detail=dict(
+                    zip(("N", "L", "H", "HV"), shape),
+                    K=128,
+                    V=128,
+                    state_dtype=str(state_dtype),
+                    cache=measurement["cache"],
+                    workload="mtp" if shape[1] > 1 else "decode",
+                ),
+                latency=latency["candidate"],
+                latency_base=baseline_ms,
+                speedup=baseline_ms / latency["candidate"] if baseline_ms is not None and latency["candidate"] > 0 else None,
+                accuracy="passed",
+            )
+        ],
+        baseline_name="vllm" if module is not None else None,
+        baseline_version=importlib.import_module("vllm").__version__ if module is not None else None,
+        baseline_source=str(source) if source is not None else None,
+        baseline_sha256=hashlib.sha256(source.read_bytes()).hexdigest() if source is not None else None,
+        measurement=measurement,
+    )

@@ -23,6 +23,16 @@ import triton
 from flag_attn import runtime
 from flag_attn.testing import backend as test_backend
 
+from flag_attn.utils import has_triton_tle
+from gdn_utils import (
+    check_close,
+    load_vllm_recurrent,
+    make_packed_case,
+    measure_decode_providers,
+    record_decode_result,
+    reference_packed,
+)
+
 try:
     from benchmark.recording import BenchmarkRecorder
 except ModuleNotFoundError:
@@ -246,7 +256,7 @@ def benchmark_table(request):
         manager.unregister(plugin)
 
 
-@pytest.mark.chunk_gated_delta_rule
+@pytest.mark.fused_recurrent_gated_delta_rule_packed_decode
 @pytest.mark.benchmark
 @pytest.mark.parametrize(
     "shape",
@@ -258,3 +268,40 @@ def benchmark_table(request):
 )
 def test_fused_recurrent_packed_decode_benchmark(record_property, shape, benchmark_table):
     benchmark_table(run_benchmark(record_property, shape))
+
+
+PACKED_DECODE_SHAPES = [(1, 1, 4, 8), (24, 1, 4, 8), (512, 1, 2, 8)]
+
+
+@pytest.mark.skipif(not (test_backend.is_nvidia() and has_triton_tle(3, 6, 0)), reason="requires CUDA/TLE")
+@pytest.mark.fused_recurrent_gated_delta_rule_packed_decode
+@pytest.mark.parametrize("shape", PACKED_DECODE_SHAPES, ids=lambda s: "N{}_L{}_H{}_HV{}".format(*s))
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16], ids=["fp32_state", "bf16_state"])
+@pytest.mark.parametrize("cache", ["cold", "warm"])
+@torch.inference_mode()
+def test_packed_gdn_benchmark(shape, state_dtype, cache, record_property):
+    from flag_attn import fused_recurrent_gated_delta_rule_packed_decode
+
+    n, _, h, hv = shape
+    case = make_packed_case(n, h, hv, state_dtype=state_dtype, pool_min=1024, seed=2026)
+    original = case["initial_state"].clone()
+    expected = reference_packed(case)
+    vllm_gdn = load_vllm_recurrent()
+    providers = {}
+    if vllm_gdn is not None:
+        providers["vllm"] = lambda: vllm_gdn.fused_recurrent_gated_delta_rule_packed_decode(**case)
+    providers["candidate"] = lambda: fused_recurrent_gated_delta_rule_packed_decode(**case)
+    for fn in providers.values():
+        case["initial_state"].copy_(original)
+        check_close(*fn(), *expected)
+    case["initial_state"].copy_(original)
+    latency, measurement = measure_decode_providers(providers, state=case["initial_state"][: n + 1], cache=cache)
+    record_decode_result(
+        record_property,
+        "fused_recurrent_gated_delta_rule_packed_decode",
+        shape,
+        state_dtype,
+        vllm_gdn,
+        latency,
+        measurement,
+    )
