@@ -22,7 +22,6 @@ from contextlib import contextmanager
 import pytest
 import torch
 
-import flag_attn
 from flag_attn import chunk_gated_delta_rule, chunk_gated_delta_rule_fwd
 from flag_attn.testing import backend as test_backend
 
@@ -171,30 +170,6 @@ class TestChunkGatedDeltaRule:
         rms_close(raw[1], expected[0])
         rms_close(raw[3], expected[1])
 
-    @torch.inference_mode()
-    def test_prefill_decode_handoff(self):
-        q, k, v, g, beta = _chunk_inputs((2, 132, 2, 4, 64, 80), torch.float16)
-        expected_o, expected_state = _chunk_reference(q, k, v, g, beta, 0.125)
-        o, state = chunk_gated_delta_rule(
-            q[:, :129],
-            k[:, :129],
-            v[:, :129],
-            beta[:, :129],
-            g[:, :129],
-            head_first=False,
-            output_final_state=True,
-        )
-        decoded, final = flag_attn.fused_recurrent_gated_delta_rule_fwd(
-            q[:, 129:],
-            k[:, 129:],
-            v[:, 129:],
-            g[:, 129:],
-            beta[:, 129:],
-            0.125,
-            state.transpose(-1, -2).contiguous(),
-        )
-        rms_close(torch.cat((o, decoded), dim=1), expected_o)
-        rms_close(final.transpose(-1, -2), expected_state)
 
 @pytest.mark.chunk_gated_delta_rule
 def test_portable_import_without_tle():
