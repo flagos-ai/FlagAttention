@@ -101,7 +101,7 @@ ops:
       - tests/flag_attn/test_gated_delta_rule.py
     benchmark: benchmark/test_gated_delta_rule_benchmark.py
   - id: chunk_gdn2
-    description: Compare native and TLE chunked GDN2 implementations and resource controls.
+    description: Verify chunked GDN2 recurrence and state continuation through the public API.
     for:
       - chunk_gdn2
     labels:
@@ -249,7 +249,7 @@ ops:
     stages:
       - alpha: 'unreleased'
     tests:
-      - tests/flag_attn/test_relative_attention.py
+      - tests/flag_attn/test_inkling_fa4.py
     benchmark: benchmark/test_inkling_fa4_benchmark.py
   - id: minimax_m3_sparse_attn
     description: Run MiniMax M3 sparse attention prefill, decode, and top-k selection.

@@ -21,9 +21,6 @@ CuTe is an optional comparison baseline; no vLLM installation is required.
 
 from __future__ import annotations
 
-
-import pytest
-
 import argparse
 import importlib
 import os
@@ -34,7 +31,7 @@ from functools import cache, partial
 from pathlib import Path
 from typing import Any, Callable
 
-import pandas as pd
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -45,9 +42,9 @@ except ModuleNotFoundError:
     from base import Benchmark
     from recording import BenchmarkRecorder
 
+from flag_attn import inkling_fa4_rel_attention
+from flag_attn.inkling_fa4 import tle_available
 from flag_attn.testing import backend as test_backend
-from flag_attn.inkling_fa4 import get_backend, tle_available
-
 
 pytestmark = pytest.mark.inkling_fa4_rel_attention
 
@@ -257,7 +254,6 @@ def make_runner(backend: Backend, prep: Prepared) -> Callable[[], Any]:
             score_mod=make_relative_score_mod(prep.config.rel_extent),
             aux_tensors=[prep.rel_logits],
             return_lse=False,
-            out=prep.outputs[backend.name],
         )
     return partial(
         backend.fn,
@@ -281,19 +277,13 @@ def make_runner(backend: Backend, prep: Prepared) -> Callable[[], Any]:
 def resolve_backends(names: list[str], flash_root: str | None) -> dict[str, Backend]:
     """Skip unavailable optional providers; propagate local implementation bugs."""
     resolved = {}
-    capability = test_backend.cuda_capability()
     for name in dict.fromkeys(names):
         if name == "official_cute":
             fn, reason = _load_official_cute(flash_root) if test_backend.is_nvidia() else (None, "CuTe requires NVIDIA")
         elif name == "tle":
             available, reason = tle_available()
-            if capability[0] != 9:
-                available, reason = False, "Hopper TLE requires SM90"
-            fn = get_backend(name) if available else None
+            fn = partial(inkling_fa4_rel_attention, backend=name) if available else None
         else:
-            from flag_attn import inkling_fa4_rel_attention
-            from functools import partial
-
             fn, reason = partial(inkling_fa4_rel_attention, backend=name), ""
         if fn is None:
             print(f"SKIP {name}: {reason}")
@@ -301,6 +291,24 @@ def resolve_backends(names: list[str], flash_root: str | None) -> dict[str, Back
             resolved[name] = Backend(name, fn)
     return resolved
 
+
+
+def _format_columns(columns: list[tuple[str, int]]) -> str:
+    return "  ".join(f"{value:>{width}s}" for value, width in columns)
+
+
+def _print_results(rows, providers) -> None:
+    columns = ["case", *(f"{name} (ms)" for name in providers)]
+    widths = [max([len("case")] + [len(row["case"]) for row in rows])]
+    widths.extend(max(len(column), 12) for column in columns[1:])
+    header = _format_columns(list(zip(columns, widths)))
+    separator = "-" * len(header)
+    print(separator)
+    print(header)
+    print(separator)
+    for row in rows:
+        values = [row["case"], *(f"{row[column]:.6f}" for column in columns[1:])]
+        print(_format_columns(list(zip(values, widths))), flush=True)
 
 
 class InklingFA4Benchmark(Benchmark):
@@ -351,7 +359,11 @@ class InklingFA4Benchmark(Benchmark):
             self.backends["official_cute"].fn
             if "official_cute" in self.backends else None
         )
-        self.set_gems(self.backends["triton"].fn if "triton" in self.backends else None)
+        primary = (
+            "tle" if "tle" in self.backends
+            else ("triton" if "triton" in self.backends else None)
+        )
+        self.set_gems(self.backends[primary].fn if primary is not None else None)
         self.init_user_config()
         prepared = {
             data.config.name: data
@@ -364,11 +376,11 @@ class InklingFA4Benchmark(Benchmark):
             f"| relative logits={self.args.rel}"
         )
         with torch.inference_mode():
+            recorder = BenchmarkRecorder(
+                record_property, op_name=self.op_name, dtype=str(DTYPE),
+                baseline="official_cute" if self.torch_op is not None else None,
+            )
             for splits in dict.fromkeys(self.args.num_splits):
-                recorder = BenchmarkRecorder(
-                    record_property, op_name=self.op_name, dtype=str(DTYPE),
-                    baseline="official_cute" if self.torch_op is not None else None,
-                )
                 rows = []
                 for case in self.cases:
                     data = prepared[case.name]
@@ -381,21 +393,19 @@ class InklingFA4Benchmark(Benchmark):
                         "case": case.name,
                         **{f"{name} (ms)": value for name, value in latencies.items()},
                     })
-                    if self.gems_op is not None:
+                    if primary is not None:
                         recorder.add(
                             shape_detail={
                                 "case": case.name, "num_splits": splits,
                                 "rel": self.args.rel,
                             },
-                            latency=latencies["triton"],
+                            latency=latencies[primary],
                             latency_base=latencies.get("official_cute"),
+                            backend=primary,
                         )
-                # Match perf_report's table output without its plotting imports.
                 print(f"inkling_fa4-bf16-splits-{splits}-rel-{self.args.rel}:")
-                print(pd.DataFrame(
-                    rows, columns=["case", *(f"{name} (ms)" for name in self.backends)],
-                ).to_string(), flush=True)
-                recorder.record()
+                _print_results(rows, self.backends)
+            recorder.record()
 
 
 def run_benchmark(args, record_property=None) -> None:

@@ -19,16 +19,13 @@ import math
 import pytest
 import torch
 
+import flag_attn
+from flag_attn.testing import backend as test_backend
+
 try:
     from benchmark.recording import BenchmarkRecorder
 except ModuleNotFoundError:
     from recording import BenchmarkRecorder
-
-from flag_attn.testing import backend as test_backend
-from flag_attn import chunk_gdn2, runtime
-from flag_attn.gdn2.chunk import HAS_TLE_GDN2
-from flag_attn.gdn2.native.chunk_fwd import chunk_gdn2_fwd
-
 
 ALL_SHAPES = [
     (2, 512, 8, 64, 64),
@@ -76,6 +73,10 @@ def _make_inputs(shape: tuple[int, int, int, int, int], dtype: torch.dtype):
 
 @torch.inference_mode()
 def _native_forward(inputs):
+    # Import only when measuring the NVIDIA baseline; other vendors keep their
+    # existing public-only benchmark path.
+    from flag_attn.gdn2.native.chunk_fwd import chunk_gdn2_fwd
+
     q, k, v, g, b, w, initial_state = inputs
     return chunk_gdn2_fwd(
         q=q,
@@ -95,7 +96,7 @@ def _native_forward(inputs):
 @torch.inference_mode()
 def _public_forward(inputs):
     q, k, v, g, b, w, initial_state = inputs
-    return chunk_gdn2(
+    return flag_attn.chunk_gdn2(
         q,
         k,
         v,
@@ -105,11 +106,6 @@ def _public_forward(inputs):
         scale=q.shape[-1] ** -0.5,
         initial_state=initial_state,
         output_final_state=True,
-        chunk_size=(
-            16
-            if HAS_TLE_GDN2 or runtime.device.vendor_name in {"mthreads", "metax"}
-            else 64
-        ),
     )
 
 
@@ -127,9 +123,10 @@ def run_benchmark(
 
     if not test_backend.supports_operator("chunk_gdn2"):
         raise RuntimeError("GDN2 benchmark requires an available accelerator")
-    compare_native = HAS_TLE_GDN2
+    # Baseline availability is independent of the NVIDIA TLE fast path. The
+    # public API owns vendor dispatch and may fall back to generic Triton.
+    compare_native = test_backend.is_nvidia()
     baseline_name = "FlagAttention native Triton" if compare_native else None
-
     dtype = getattr(torch, args.dtype)
     shapes = args.shape or (ALL_SHAPES if args.full else DEFAULT_SHAPES)
     print(f"GPU: {test_backend.get_device_name()} | dtype: {args.dtype}")

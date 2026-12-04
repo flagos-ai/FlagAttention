@@ -14,16 +14,34 @@
 
 
 import math
-from pathlib import Path
 
 import pytest
 import torch
 
+import flag_attn
+from flag_attn import chunk_log_linear_attn, log_linear_attn
+from flag_attn.runtime.backend import resolve_operator
 from flag_attn.testing import backend as test_backend
 from flag_attn.testing.log_linear_attn import log_linear_attn_reference
 
 pytestmark = pytest.mark.log_linear_attn
-REPO_ROOT = Path(__file__).resolve().parents[2]
+
+_REFERENCE_CASES = [
+    # Small shapes across two seeds
+    (1, 64, 2, 64, 0),
+    (1, 64, 2, 64, 42),
+    (1, 128, 2, 128, 0),
+    (1, 128, 2, 128, 42),
+    (1, 256, 2, 256, 0),
+    (1, 256, 2, 256, 42),
+    # Benchmark shapes
+    (1, 8192, 96, 128, 0),
+    (2, 16384, 16, 128, 0),
+    (4, 2048, 16, 128, 0),
+    (4, 4096, 64, 128, 0),
+    (8, 2048, 32, 256, 0),
+    (8, 1024, 8, 64, 0),
+]
 
 
 def _make_inputs(batch, sequence, heads, dim):
@@ -46,38 +64,40 @@ def _make_inputs(batch, sequence, heads, dim):
 
 
 def _assert_close(name, expected, actual, ratio=0.004):
-    error = (expected.float() - actual.float()).square().mean().sqrt()
-    reference = expected.float().square().mean().sqrt()
+    assert actual.shape == expected.shape, f"{name}: shape {actual.shape} != {expected.shape}"
+    assert torch.isfinite(actual).all(), f"{name}: NaN/Inf detected"
+    error = (expected - actual.to(expected.dtype)).square().mean().sqrt()
+    reference = expected.square().mean().sqrt()
     error_ratio = (error / (reference + 1e-8)).item()
-    assert not torch.isnan(actual).any(), f"{name}: NaN detected"
-    assert error_ratio < ratio, f"{name}: RMS error ratio {error_ratio:.6f}"
+    assert error_ratio < ratio, (
+        f"{name}: shape={tuple(actual.shape)}, RMS error ratio={error_ratio:.6f}, threshold={ratio}"
+    )
 
 
 def test_chunk_log_linear_attn_public_export():
-    root_init = (REPO_ROOT / "src/flag_attn/__init__.py").read_text()
-    operator_init = (
-        REPO_ROOT / "src/flag_attn/FLA/log_linear_attn/__init__.py"
-    ).read_text()
-    assert '"chunk_log_linear_attn"' in root_init
-    assert "flag_attn.FLA.log_linear_attn" in root_init
-    assert "from flag_attn.FLA.log_linear_attn.chunk_tle import" in operator_init
+    assert "log_linear_attn" in flag_attn.__all__
+    assert "chunk_log_linear_attn" in flag_attn.__all__
+    assert callable(log_linear_attn)
+    assert callable(chunk_log_linear_attn)
+    assert log_linear_attn is resolve_operator(
+        "log_linear_attn", "flag_attn.FLA.log_linear_attn.chunk_tle", "log_linear_attn"
+    )
+    assert chunk_log_linear_attn is resolve_operator(
+        "chunk_log_linear_attn", "flag_attn.FLA.log_linear_attn", "chunk_log_linear_attn"
+    )
 
 
-@pytest.mark.skipif(not test_backend.supports_operator("log_linear_attn", tle=True), reason="selected Log-Linear implementation is unavailable")
-@pytest.mark.parametrize(
-    ("batch", "sequence", "heads", "dim"),
-    [
-        (1, 64, 2, 64),
-        (1, 128, 2, 128),
-        (1, 256, 2, 256),
-    ],
+@pytest.mark.skipif(
+    not test_backend.supports_operator("log_linear_attn", tle=True),
+    reason="selected Log-Linear implementation is unavailable",
 )
+@pytest.mark.parametrize(("batch", "sequence", "heads", "dim", "seed"), _REFERENCE_CASES)
 @torch.inference_mode()
-def test_chunk_log_linear_attn_matches_reference(batch, sequence, heads, dim):
-    torch.manual_seed(42)
+def test_chunk_log_linear_attn_matches_reference(batch, sequence, heads, dim, seed):
+    torch.manual_seed(seed)
     inputs = _make_inputs(batch, sequence, heads, dim)
-    expected = log_linear_attn_reference(*inputs)
-    from flag_attn import log_linear_attn
+    compute_dtype = torch.float64 if test_backend.is_nvidia() else torch.float32
+    expected = log_linear_attn_reference(*inputs, compute_dtype=compute_dtype)
 
     actual = log_linear_attn(*inputs)
     _assert_close("output", expected, actual)
