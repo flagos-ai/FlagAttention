@@ -11,7 +11,7 @@ import triton.language as tl
 
 from .index import prepare_chunk_offsets
 from flag_attn.runtime import autotune_cache_kwargs, get_tuned_config
-from .utils import check_shared_mem
+from .utils import backend_opt_kwargs, check_shared_mem
 
 BKV_LIST = [32, 64] if check_shared_mem() else [16, 32]
 
@@ -36,7 +36,7 @@ def exp2(x):
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=["BT", "USE_G", "USE_GK", "USE_GV", "STATE_V_FIRST"],
+    key=["K", "V", "BT", "USE_G", "USE_GK", "USE_GV", "STATE_V_FIRST"],
     **autotune_cache_kwargs(),
 )
 @triton.jit(do_not_specialize=["T"])
@@ -47,6 +47,7 @@ def chunk_fwd_kernel_h(
     g,
     g_gamma,
     gk,
+    gk_end,
     gv,
     h0,
     ht,
@@ -162,6 +163,11 @@ def chunk_fwd_kernel_h(
             b_h *= exp2(b_g_last)
             b_v = (b_v * exp2(b_g_last - b_g)[:, None]).to(b_v.dtype)
 
+        if gk_end is not None:
+            feature = i_k * BK + tl.arange(0, BK)
+            end = gk_end + ((boh + i_t).to(tl.int64) * H + i_h) * K + feature
+            b_h *= exp2(tl.load(end, mask=feature < K, other=0))[:, None]
+
         # vector decay, h = Diag(gk) @ h
         if USE_GK:
             p_gk = tl.make_block_ptr(
@@ -196,7 +202,7 @@ def chunk_fwd_kernel_h(
             b_h *= exp2(b_gv_last)[None, :]
             b_v = (b_v * exp2(b_gv_last[None, :] - b_gv)).to(b_v.dtype)
 
-        b_h += tl.dot(b_k, b_v)
+        b_h = tl.dot(b_k, b_v, acc=b_h)
 
     if STORE_FINAL_STATE:
         if STATE_V_FIRST:
@@ -236,7 +242,7 @@ def chunk_fwd_kernel_h(
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
-    key=["BT", "USE_G", "USE_GK", "USE_GV", "STATE_V_FIRST"],
+    key=["K", "V", "BT", "USE_G", "USE_GK", "USE_GV", "STATE_V_FIRST"],
     **autotune_cache_kwargs(),
 )
 @triton.jit(do_not_specialize=["T"])
@@ -397,7 +403,7 @@ def chunk_bwd_kernel_dh(
             b_do = b_do * exp2(b_gv)
             b_dh *= exp2(b_gv_last)[None, :]
 
-        b_dh += tl.dot(b_q, b_do.to(b_q.dtype))
+        b_dh = tl.dot(b_q, b_do.to(b_q.dtype), acc=b_dh)
 
     if STORE_INITIAL_STATE_GRADIENT:
         if STATE_V_FIRST:
@@ -436,10 +442,13 @@ def chunk_fwd_h(
     chunk_size: int = 64,
     split_size: int | None = None,
     states_in_fp32: bool = False,
+    gk_end: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size
     BS = BT if split_size is None else split_size
+    if gk_end is not None and (BS != BT or gk is not None):
+        raise ValueError("Pre-gated keys require one end gate per chunk and no token-wise gk.")
     assert BS % BT == 0, f"The `split_size` (got {BS}) must be a multiple of `chunk_size` {BT}"
     # N: the actual number of sequences in the batch with either equal or variable lengths
     if cu_seqlens is None:
@@ -456,6 +465,9 @@ def chunk_fwd_h(
     def grid(meta):
         return (triton.cdiv(K, meta["BK"]), triton.cdiv(V, meta["BV"]), N * H)
 
+    options = {}
+    if not states_in_fp32 and (gk is not None or gk_end is not None) and k.dtype in (torch.float16, torch.bfloat16):
+        options = backend_opt_kwargs()
     chunk_fwd_kernel_h[grid](
         k=k,
         v=v,
@@ -463,6 +475,7 @@ def chunk_fwd_h(
         g=g,
         g_gamma=g_gamma,
         gk=gk,
+        gk_end=gk_end,
         gv=gv,
         h0=h0,
         ht=ht,
@@ -479,6 +492,7 @@ def chunk_fwd_h(
         USE_GK=gk is not None,
         USE_GV=gv is not None,
         STATE_V_FIRST=state_v_first,
+        **options,
     )
     return h, ht
 

@@ -11,14 +11,12 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
-
 import torch
 import triton
 import triton.language as tl
 
 from ..index import prepare_chunk_indices
-from ..utils import input_guard
+from ..utils import backend_opt_kwargs, input_guard
 
 
 @triton.jit
@@ -657,15 +655,6 @@ def parallel_parallax_bwd_kernel_reduce_gqa(
     tl.store(grad_v + offsets, grad_v_acc, mask=mask)
 
 
-@lru_cache(maxsize=None)
-def _dkv_backend_options(target):
-    make_backend = getattr(triton.compiler, "make_backend", None)
-    if target is not None and make_backend is not None:
-        if "enable_backend_opt" in vars(make_backend(target).parse_options({})):
-            return {"enable_backend_opt": True}
-    return {}
-
-
 def _block_t(head_dim: int) -> int:
     # Wider head tiles need fewer rows to fit S5000 shared memory.
     return 32 if head_dim > 128 else 64
@@ -726,10 +715,7 @@ def parallel_parallax_bwd(
         scale, cu_seqlens, chunk_indices, T, **common,
     )
     if cu_seqlens is None and window_size_left < 0 and T >= 1024 and K in (64, 128):
-        driver = getattr(triton.runtime.driver, "active", None)
-        get_target = getattr(driver, "get_current_target", None)
-        if get_target is not None:
-            common.update(_dkv_backend_options(get_target()))
+        common.update(backend_opt_kwargs())
     parallel_parallax_bwd_kernel_dkv[grid](
         q, r, k, v, stats, grad_o, grad_k_buf, grad_v_buf,
         scale, cu_seqlens, chunk_indices, T, **common,
