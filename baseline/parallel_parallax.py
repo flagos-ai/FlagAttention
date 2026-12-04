@@ -14,6 +14,9 @@
 
 """NVIDIA baselines for Parallax forward and decode pytest workloads."""
 
+from functools import lru_cache
+from importlib import import_module
+
 import torch
 
 
@@ -36,34 +39,15 @@ DECODE_CASES = (
 )
 
 
-def _decode_reference(q, r, k, v, scale, window_size_left=-1):
-    """FP32 Q=1 oracle without the degenerate cuBLAS einsum path."""
-    HQ, H = q.shape[2], k.shape[2]
-    repeat = HQ // H
-    qf = q[:, 0].float()
-    rf = r[:, 0].float()
-    kf = k.permute(0, 2, 1, 3).float()
-    vf = v.permute(0, 2, 1, 3).float()
-    if repeat > 1:
-        kf = kf.repeat_interleave(repeat, dim=1)
-        vf = vf.repeat_interleave(repeat, dim=1)
-    s1 = (qf[:, :, None, :] * kf).sum(dim=-1) * scale
-    s2 = (rf[:, :, None, :] * kf).sum(dim=-1)
-    if window_size_left >= 0:
-        first = max(k.shape[1] - window_size_left, 0)
-        valid = torch.arange(k.shape[1], device=k.device) >= first
-        s1 = s1.masked_fill(~valid[None, None, :], float("-inf"))
-    pivot = s1.amax(dim=-1, keepdim=True)
-    pivot_safe = torch.where(torch.isfinite(pivot), pivot, torch.zeros_like(pivot))
-    p1 = torch.exp(s1 - pivot_safe)
-    p2 = p1 * s2
-    d1 = p1.sum(dim=-1, keepdim=True)
-    d2 = p2.sum(dim=-1, keepdim=True)
-    o1 = (p1[..., None] * vf).sum(dim=2)
-    o2 = (p2[..., None] * vf).sum(dim=2)
-    inv_d1 = torch.where(d1 > 0, d1.reciprocal(), torch.zeros_like(d1))
-    result = o1 * inv_d1 * (1.0 + d2 * inv_d1) - o2 * inv_d1
-    return result[:, None].contiguous()
+@lru_cache(maxsize=1)
+def _load_cute_decode():
+    try:
+        op = import_module("parallax.cute.parallax_decode").parallax_decode
+    except Exception as exc:
+        return None, f"Parallax CuTe decode unavailable: {type(exc).__name__}: {exc}"
+    if not callable(op):
+        return None, "Parallax CuTe decode unavailable: parallax_decode is not callable"
+    return op, None
 
 
 def native():
@@ -72,12 +56,22 @@ def native():
     except (ImportError, OSError):
         return None
 
-    def parallax_reference(q, r, k, v, scale, *, variant, window_size_left=-1):
+    def parallax_reference(q, r, k, v, scale, *, variant, window_size_left=-1, out=None):
         if variant == "prefill":
             return parallel_parallax_fwd(q, r, k, v, scale, None, None, window_size_left)
-        return _decode_reference(q, r, k, v, scale, window_size_left)
+        decode_op, reason = _load_cute_decode()
+        if decode_op is None:
+            raise RuntimeError(reason)
+        return decode_op(q, r, k, v, scale, window_size_left=window_size_left, out=out)
 
     return parallax_reference
+
+
+def unsupported_reason(binding, dtype):
+    if binding["variant"] == "decode":
+        _, reason = _load_cute_decode()
+        return reason
+    return None
 
 
 def grid():
@@ -120,9 +114,12 @@ def build_inputs(binding, dtype, device):
         r = r * 0.5
     k = torch.randn(kv_shape, dtype=dtype, device=device, generator=generator)
     v = torch.randn(kv_shape, dtype=dtype, device=device, generator=generator)
-    return (q, r, k, v, d**-0.5), {
+    kwargs = {
         "variant": binding["variant"], "window_size_left": -1,
     }
+    if binding["variant"] == "decode":
+        kwargs["out"] = torch.empty_like(q)
+    return (q, r, k, v, d**-0.5), kwargs
 
 
 def key_shape(binding):
@@ -152,7 +149,7 @@ def config(binding, dtype):
         length = binding["L"]
         q_shape, kv_shape = [b, 1, hq, d], [b, length, h, d]
         dims = {key: binding[key] for key in ("B", "L", "HQ", "H", "D")}
-        outputs = {"output": {"shape": q_shape, "dtype": str(torch.float32)}}
+        outputs = {"out": {"shape": q_shape, "dtype": str(dtype)}}
 
     def tensor(shape):
         return {"shape": shape, "dtype": str(dtype)}
@@ -166,8 +163,9 @@ def config(binding, dtype):
             "k": tensor(kv_shape), "v": tensor(kv_shape),
             "scale": {"scalar": d**-0.5},
             "window_size_left": {"scalar": -1},
+            **({"out": tensor(q_shape)} if variant == "decode" else {}),
         },
         "outputs": outputs,
-        "mutation": "none",
+        "mutation": "out" if variant == "decode" else "none",
         "graph": False,
     }
