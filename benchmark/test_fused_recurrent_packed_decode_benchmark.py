@@ -23,9 +23,10 @@ import triton
 from flag_attn import runtime
 from flag_attn.testing import backend as test_backend
 
-from flag_attn.utils import has_triton_tle
 from gdn_utils import (
-    check_close,
+    benchmark_callable,
+    benchmark_writer,
+    graph_benchmark_enabled,
     load_vllm_recurrent,
     make_packed_case,
     measure_decode_providers,
@@ -180,12 +181,13 @@ def run_benchmark(record_property, shape):
         run_flag()
     test_backend.device_fn.synchronize()
     state.copy_(initial)
-    values, method = _measure(run_flag)
+    values, method = _measure(benchmark_callable(run_flag))
     flag_us = values[0]
 
     recorder = BenchmarkRecorder(
         record_property, op_name="fused_recurrent_gated_delta_rule_packed_decode",
         dtype=str(DTYPE), phase="forward",
+        mode="operator_gpu_graph" if graph_benchmark_enabled() else "kernel",
     )
     recorder.add(
         shape_detail=dict(
@@ -197,7 +199,7 @@ def run_benchmark(record_property, shape):
         latency=flag_us, latency_unit="us",
         initial_warmup=INITIAL_WARMUP, warmup_ms=WARMUP_MS, rep_ms=REP_MS,
         quantiles=list(QUANTILES), quantiles_us=values,
-        execution_kind="eager", timing_method=method,
+        execution_kind="cuda_graph" if graph_benchmark_enabled() else "eager", timing_method=method,
         latency_scope="packed_qkv_gates_recurrence",
         cache_protocol="triton_driver_clear_cache" if method.startswith("triton") else "repeated_no_flush",
         correctness="cpu_fp32_single_step",
@@ -210,25 +212,7 @@ def run_benchmark(record_property, shape):
 
 @pytest.fixture(scope="module")
 def benchmark_table(request):
-    prefix = request.node.nodeid + "::"
-
-    class QuietPassedCases:
-        @pytest.hookimpl(tryfirst=True)
-        def pytest_report_teststatus(self, report, config):
-            if report.nodeid.startswith(prefix) and report.when == "call" and report.passed:
-                return "passed", "", ""
-
-    plugin = QuietPassedCases()
-    manager = request.config.pluginmanager
-    manager.register(plugin)
-    reporter = manager.get_plugin("terminalreporter")
-
-    def write(line):
-        with manager.get_plugin("capturemanager").global_and_fixture_disabled():
-            if reporter is not None:
-                reporter.write(line + "\n", flush=True)
-            else:
-                print(line, flush=True)
+    write = benchmark_writer(request)
 
     emitted_dtype = None
 
@@ -250,10 +234,7 @@ def benchmark_table(request):
             f"{'BF16':>5} {state:>5} {flag_us:>14.3f}"
         )
 
-    try:
-        yield emit
-    finally:
-        manager.unregister(plugin)
+    return emit
 
 
 @pytest.mark.fused_recurrent_gated_delta_rule_packed_decode
@@ -273,7 +254,7 @@ def test_fused_recurrent_packed_decode_benchmark(record_property, shape, benchma
 PACKED_DECODE_SHAPES = [(1, 1, 4, 8), (24, 1, 4, 8), (512, 1, 2, 8)]
 
 
-@pytest.mark.skipif(not (test_backend.is_nvidia() and has_triton_tle(3, 6, 0)), reason="requires CUDA/TLE")
+@pytest.mark.skipif(not test_backend.is_available(), reason="requires an available accelerator")
 @pytest.mark.fused_recurrent_gated_delta_rule_packed_decode
 @pytest.mark.parametrize("shape", PACKED_DECODE_SHAPES, ids=lambda s: "N{}_L{}_H{}_HV{}".format(*s))
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16], ids=["fp32_state", "bf16_state"])
@@ -284,18 +265,15 @@ def test_packed_gdn_benchmark(shape, state_dtype, cache, record_property):
 
     n, _, h, hv = shape
     case = make_packed_case(n, h, hv, state_dtype=state_dtype, pool_min=1024, seed=2026)
-    original = case["initial_state"].clone()
     expected = reference_packed(case)
     vllm_gdn = load_vllm_recurrent()
     providers = {}
     if vllm_gdn is not None:
         providers["vllm"] = lambda: vllm_gdn.fused_recurrent_gated_delta_rule_packed_decode(**case)
     providers["candidate"] = lambda: fused_recurrent_gated_delta_rule_packed_decode(**case)
-    for fn in providers.values():
-        case["initial_state"].copy_(original)
-        check_close(*fn(), *expected)
-    case["initial_state"].copy_(original)
-    latency, measurement = measure_decode_providers(providers, state=case["initial_state"][: n + 1], cache=cache)
+    latency, measurement = measure_decode_providers(
+        providers, expected, case["initial_state"], active_rows=n + 1, cache=cache
+    )
     record_decode_result(
         record_property,
         "fused_recurrent_gated_delta_rule_packed_decode",

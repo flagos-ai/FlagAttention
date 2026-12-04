@@ -16,6 +16,7 @@
 
 import hashlib
 import importlib
+import os
 import statistics
 import time
 from functools import lru_cache
@@ -24,6 +25,32 @@ from pathlib import Path
 import torch
 
 from flag_attn.testing import backend as test_backend
+
+
+def graph_benchmark_enabled():
+    return os.environ.get("FLAG_ATTN_USE_CUDA_GRAPH") == "1" and test_backend.graph_available()
+
+
+def benchmark_callable(fn):
+    """Capture a warmed-up call when graph benchmarking is enabled."""
+    if not graph_benchmark_enabled():
+        return fn
+    device = test_backend.device_fn
+    device.synchronize()
+    graph = device.CUDAGraph()
+    with device.graph(graph):
+        fn()
+    return graph.replay
+
+
+def benchmark_writer(request):
+    capture = request.config.pluginmanager.get_plugin("capturemanager")
+
+    def write(line):
+        with capture.global_and_fixture_disabled():
+            print(line, flush=True)
+
+    return write
 
 
 def make_case(
@@ -212,17 +239,34 @@ def reference_packed(case):
     return reference(unpack_reference_case(case))
 
 
-def measure_decode_providers(providers, *, state=None, cache="warm", warmup_ms=1000, rep_ms=100, rounds=7):
+def measure_decode_providers(providers, expected, state, *, active_rows, cache="warm", warmup_ms=1000, rep_ms=100, rounds=7):
     """Return GPU milliseconds; state restoration and cache eviction are untimed."""
-    original = state.clone() if state is not None else None
-    eviction = torch.empty(256 * 1024**2, device="cuda", dtype=torch.uint8) if cache == "cold" else None
+    use_graph = test_backend.is_nvidia() and graph_benchmark_enabled()
+    original = state.clone()
+    for fn in providers.values():
+        state.copy_(original)
+        check_close(*fn(), *expected)
+    state.copy_(original)
+
+    # Only the indexed prefix of the state pool is accessed during timing.
+    state, original = state[:active_rows], original[:active_rows]
+    eviction = torch.empty(256 * 1024**2, device=test_backend.device, dtype=torch.uint8) if cache == "cold" else None
     measurements = {}
 
     def capture(fn):
-        if state is not None:
-            state.copy_(original)
+        state.copy_(original)
         fn()
-        torch.cuda.synchronize()
+        test_backend.device_fn.synchronize()
+        if not use_graph:
+            def time_call():
+                test_backend.device_fn.synchronize()
+                start_time = time.perf_counter()
+                fn()
+                test_backend.device_fn.synchronize()
+                return (time.perf_counter() - start_time) * 1000
+
+            return time_call
+
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         start = torch.cuda.Event(enable_timing=True, external=True)
@@ -234,20 +278,23 @@ def measure_decode_providers(providers, *, state=None, cache="warm", warmup_ms=1
             end.record()
         torch.cuda.current_stream().wait_stream(stream)
         torch.cuda.synchronize()
-        return graph, start, end
+
+        def time_replay():
+            graph.replay()
+            end.synchronize()
+            return start.elapsed_time(end)
+
+        return time_replay
 
     def samples(name, budget_ms):
-        graph, start, end = measurements[name]
+        measure = measurements[name]
         stop = time.perf_counter() + budget_ms / 1000
         values = []
         while len(values) < 5 or time.perf_counter() < stop:
-            if state is not None:
-                state.copy_(original)
+            state.copy_(original)
             if eviction is not None:
                 eviction.zero_()
-            graph.replay()
-            end.synchronize()
-            values.append(start.elapsed_time(end))
+            values.append(measure())
         return values
 
     try:
@@ -270,11 +317,14 @@ def measure_decode_providers(providers, *, state=None, cache="warm", warmup_ms=1
             "warmup_ms": warmup_ms,
             "rep_ms": rep_ms,
             "cache": cache,
-            "scope": "one operator call per CUDA Graph; external events; reset/eviction excluded",
+            "timer": "gpu_graph" if use_graph else "synchronized_wall",
+            "scope": (
+                "one operator call per CUDA Graph; external events; reset/eviction excluded"
+                if use_graph else "one synchronized operator call including host dispatch; reset/eviction excluded"
+            ),
         }
     finally:
-        if state is not None:
-            state.copy_(original)
+        state.copy_(original)
 
 
 @lru_cache(maxsize=1)
@@ -307,7 +357,7 @@ def record_decode_result(record_property, op_name, shape, state_dtype, module, l
         record_property,
         op_name=op_name,
         dtype="bfloat16",
-        mode="operator_gpu_graph_" + measurement["cache"],
+        mode=f"operator_{measurement['timer']}_{measurement['cache']}",
         result=[
             benchmark_metric(
                 case_id="N{}_L{}_H{}_HV{}_{}_{}".format(
