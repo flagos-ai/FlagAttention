@@ -18,6 +18,7 @@
 import os
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 import torch
@@ -193,4 +194,8 @@ for name in ('chunk_gated_delta_rule', 'chunk_gated_delta_rule_fwd',
     assert fn.__module__.startswith('flag_attn.FLA.gated_delta_rule'), fn.__module__
 assert not any('triton.experimental.tle' in name for name in sys.modules)
 """
-    subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
+    src_dir = str(Path(__file__).resolve().parents[2] / "src")
+    env = os.environ.copy()
+    pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = os.pathsep.join([src_dir, pythonpath]) if pythonpath else src_dir
+    subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=60)
