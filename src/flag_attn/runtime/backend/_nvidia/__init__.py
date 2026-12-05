@@ -17,6 +17,9 @@
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "parallel_forgetting_attn": (".hopper.forgetting.dispatch", "parallel_forgetting_attn"),
+    "prepare_forgetting_attention": (".hopper.forgetting.dispatch", "prepare_forgetting_attention"),
+    "forgetting_attention_fwd_config": (".forgetting.config", "get_fwd_config"),
     "inkling_fa4_rel_attention": (".inkling_fa4", "inkling_fa4_rel_attention"),
     "inkling_fa4_tle_available": (".inkling_fa4", "tle_available"),
     "chunk_gated_delta_rule": (".gated_delta_rule", "chunk_gated_delta_rule"),
