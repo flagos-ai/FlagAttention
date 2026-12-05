@@ -46,8 +46,8 @@ from flag_attn.diffkv.api import OP_NAME, unified_attention_diffkv
 diffkv_impl = importlib.import_module("flag_attn.diffkv.diffkv")
 
 
-CUDA_REQUIRED = pytest.mark.skipif(
-    not test_backend.supports_operator("diffkv_attention"), reason="DiffKV Triton tests require CUDA"
+ACCELERATOR_REQUIRED = pytest.mark.skipif(
+    not test_backend.supports_operator("diffkv_attention"), reason="DiffKV Triton tests require an available accelerator"
 )
 
 
@@ -165,7 +165,7 @@ def _baseline_num_segments(query, key_cache, context_lens):
         True,
         total_num_q_blocks=total_num_q_blocks,
         num_kv_heads=key_cache.shape[2],
-        num_sms=diffkv_impl._device_num_sms(query.device),
+        num_sms=diffkv_impl._device_num_sms(query.device) if query.device.type == "cuda" else None,
         block_size=key_cache.shape[1],
     )
 
@@ -246,7 +246,7 @@ def _run_baseline(query, key_cache, value_cache, context_lens, block_tables,
 )
 @pytest.mark.parametrize("path", ["2d", "3d"])
 @pytest.mark.parametrize("window_size", [-1, 128])
-@CUDA_REQUIRED
+@ACCELERATOR_REQUIRED
 def test_diffkv_attention_matches_reference(batch, seq_len, path, window_size):
     torch.manual_seed(0)
     query, key_cache, value_cache, context_lens, block_tables = _make_case(
@@ -279,7 +279,7 @@ def test_diffkv_attention_matches_reference(batch, seq_len, path, window_size):
     (1, 512, "3d", -1),
     (8, 2048, "3d", 128),
 ])
-@CUDA_REQUIRED
+@ACCELERATOR_REQUIRED
 def test_diffkv_baseline_matches_reference(batch, seq_len, path, window_size):
     """Validate the standard Triton implementation used by benchmark fallback."""
     torch.manual_seed(0)
@@ -305,7 +305,7 @@ def test_diffkv_baseline_matches_reference(batch, seq_len, path, window_size):
         (8, 2049, "3d", 128),
     ],
 )
-@CUDA_REQUIRED
+@ACCELERATOR_REQUIRED
 def test_diffkv_swa_gqa_matches_reference(
     batch, seq_len, path, window_size
 ):
@@ -336,7 +336,18 @@ def test_diffkv_swa_gqa_matches_reference(
     torch.testing.assert_close(actual.float(), expected.float(), atol=3e-2, rtol=3e-2)
 
 
-@CUDA_REQUIRED
+@pytest.mark.skipif(test_backend.device != "musa", reason="MUSA split-KV kernel")
+@ACCELERATOR_REQUIRED
+def test_diffkv_musa_handles_empty_splits():
+    query, key, value, lengths, table = _make_case(3, 513, dtype=torch.float16)
+    query = query[:, ::2]
+    lengths = lengths.new_tensor([0, 65, 513])
+    actual = diffkv_attention(query, key, value, lengths, table, window_size=129, path="3d", num_segments=3)
+    expected = _reference(query, key, value, lengths, table, query.shape[-1] ** -0.5, 129)
+    torch.testing.assert_close(actual, expected, atol=3e-2, rtol=3e-2)
+
+
+@ACCELERATOR_REQUIRED
 def test_public_api_triton_3d_matches_reference():
     """Exercise the public API's explicit non-TLE 3D path."""
     query, key_cache, value_cache, context_lens, block_tables = _make_case(
@@ -366,7 +377,7 @@ def test_public_api_triton_3d_matches_reference():
     torch.testing.assert_close(actual.float(), expected.float(), atol=3e-2, rtol=3e-2)
 
 
-@CUDA_REQUIRED
+@ACCELERATOR_REQUIRED
 def test_make_case_uses_non_identity_physical_pages():
     """Ensure correctness tests do not accidentally use logical page ids."""
     _, _, _, _, block_tables = _make_case(2, 513, seed=4)
@@ -377,7 +388,7 @@ def test_make_case_uses_non_identity_physical_pages():
     assert torch.unique(block_tables).numel() == block_tables.numel()
 
 
-@CUDA_REQUIRED
+@ACCELERATOR_REQUIRED
 def test_public_api_rejects_invalid_paged_cache_inputs():
     """The public API rejects invalid structural launch arguments.
 

@@ -946,6 +946,12 @@ def _assert_close(name, actual, expected, ratio, err_atol=1e-6):
             (2, 1024, 8, 128, 10.0, torch.float16),
             (4, 2048, 8, 64, 1.0, torch.float16),
         ]
+    ] + [
+        pytest.param(
+            1, 63, 1, 64, [0.01, 1.0] * 32, torch.float16,
+            id="strong-decay-fp16",
+            marks=pytest.mark.skipif(test_backend.device != "musa", reason="MUSA diagonal gate regression"),
+        ),
     ],
 )
 def test_chunk(B, T, H, D, dtype, gate_logit_normalizer):
@@ -956,6 +962,8 @@ def test_chunk(B, T, H, D, dtype, gate_logit_normalizer):
     q = torch.rand(B, T, H, D, dtype=dtype, device=device).requires_grad_()
     k = torch.rand(B, T, H, D, dtype=dtype, device=device).requires_grad_()
     v = torch.rand(B, T, H, D, dtype=dtype, device=device).requires_grad_()
+    if isinstance(gate_logit_normalizer, list):
+        gate_logit_normalizer = q.new_tensor(gate_logit_normalizer)
     g = (
         F.logsigmoid(torch.rand(B, T, H, D, dtype=dtype, device=device))
         / gate_logit_normalizer
@@ -1067,6 +1075,12 @@ def test_chunk_state_v_first(B, T, H, D, dtype):
             (4, 64, [0, 256, 500, 1000], torch.float16),
             (4, 100, [0, 15, 100, 300, 1200, 2000], torch.float16),
         ]
+    ] + [
+        pytest.param(
+            4, 128, [0, 15, 81, 159], torch.float16,
+            id="packed-chunk-end-gates",
+            marks=pytest.mark.skipif(test_backend.device != "musa", reason="MUSA pre-gated forward"),
+        ),
     ],
 )
 def test_chunk_varlen(H, D, cu_seqlens, dtype):
