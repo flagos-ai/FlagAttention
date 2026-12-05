@@ -115,15 +115,20 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
                 i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
             else:
                 i_t = 0
-            state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
+            state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok).to(
                 tl.int64
             )
             # NULL_BLOCK_ID is 0 in the vLLM state cache.
             if state_idx <= 0:
+                for t in range(0, T):
+                    tl.store(p_o + t * HV * V, 0, mask=mask_v)
+                    if not INPLACE_FINAL_STATE:
+                        p_ht = ht + (bos + t) * stride_final_state_token + i_hv * V * K
+                        tl.store(p_ht + o_v[:, None] * K + o_k[None, :], 0, mask=mask_h)
                 return
             p_h0 = h0 + state_idx * stride_init_state_token
         else:
-            p_h0 = h0 + bos * HV * V * K
+            p_h0 = h0 + i_n.to(tl.int64) * stride_init_state_token
         p_h0 = p_h0 + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
         b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
@@ -153,10 +158,12 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
         if INPLACE_FINAL_STATE:
-            final_state_idx = tl.load(
-                ssm_state_indices + i_n * stride_indices_seq + i_t
-            ).to(tl.int64)
-            if final_state_idx > 0:
+            final_state_idx = i_n.to(tl.int64)
+            if IS_CONTINUOUS_BATCHING:
+                final_state_idx = tl.load(
+                    ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok
+                ).to(tl.int64)
+            if not IS_CONTINUOUS_BATCHING or final_state_idx > 0:
                 p_ht = ht + final_state_idx * stride_final_state_token
                 p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
                 tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
@@ -263,15 +270,20 @@ def fused_recurrent_gated_delta_rule_gluon_fwd_kernel(
                 i_t = gl.load(num_accepted_tokens + i_n).to(gl.int64) - 1
             else:
                 i_t = 0
-            state_idx = gl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
+            state_idx = gl.load(ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok).to(
                 gl.int64
             )
             # NULL_BLOCK_ID is 0 in the vLLM state cache.
             if state_idx <= 0:
+                for t in range(0, T):
+                    gl.store(p_o + t * HV * V, 0, mask=mask_v)
+                    if not INPLACE_FINAL_STATE:
+                        p_ht = ht + (bos + t) * stride_final_state_token + i_hv * V * K
+                        gl.store(p_ht + o_v[:, None] * K + o_k[None, :], 0, mask=mask_h)
                 return
             p_h0 = h0 + state_idx * stride_init_state_token
         else:
-            p_h0 = h0 + bos * HV * V * K
+            p_h0 = h0 + i_n.to(gl.int64) * stride_init_state_token
         p_h0 = p_h0 + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
         b_h += gl.load(p_h0, mask=mask_h, other=0).to(gl.float32)
 
@@ -301,10 +313,12 @@ def fused_recurrent_gated_delta_rule_gluon_fwd_kernel(
         gl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
         if INPLACE_FINAL_STATE:
-            final_state_idx = gl.load(
-                ssm_state_indices + i_n * stride_indices_seq + i_t
-            ).to(gl.int64)
-            if final_state_idx > 0:
+            final_state_idx = i_n.to(gl.int64)
+            if IS_CONTINUOUS_BATCHING:
+                final_state_idx = gl.load(
+                    ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok
+                ).to(gl.int64)
+            if not IS_CONTINUOUS_BATCHING or final_state_idx > 0:
                 p_ht = ht + final_state_idx * stride_final_state_token
                 p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
                 gl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
@@ -376,7 +390,7 @@ def fused_recurrent_gated_delta_rule_fwd(
     if ssm_state_indices is None:
         stride_indices_seq, stride_indices_tok = 1, 1
     elif ssm_state_indices.ndim == 1:
-        stride_indices_seq, stride_indices_tok = ssm_state_indices.stride(0), 1
+        stride_indices_seq, stride_indices_tok = ssm_state_indices.stride(0), 0
     else:
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
