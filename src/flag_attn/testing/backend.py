@@ -25,7 +25,6 @@ _CUDA_GENERIC_OPERATORS = {
     "parallel_moba",
     "infllmv2_attention",
     "infllmv2_decode",
-    "inkling_fa4_rel_attention",
     "diffkv_attention",
     "hy3_attention",
     "chunk_gated_delta_rule",
@@ -37,6 +36,7 @@ _CUDA_GENERIC_OPERATORS = {
     "minimax_m3_sparse_attn",
     "minimax_m3_sparse_attn_decode",
     "minimax_m3_index_topk",
+    "parallel_forgetting_attn",
 }
 
 

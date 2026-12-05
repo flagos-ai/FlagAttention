@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NVIDIA FA3 baseline for DiffKV Full Attention and SWA decode."""
+"""vLLM Triton baseline for DiffKV Full Attention and SWA decode."""
 
 import importlib.util
 import sys
@@ -62,16 +62,15 @@ def native():
     except (ImportError, OSError) as exc:
         NATIVE_UNAVAILABLE_REASON = str(exc)
         return None
-    available, reason = benchmark._load_fa3_provider()
-    if not available:
-        NATIVE_UNAVAILABLE_REASON = reason
+    if benchmark.vllm_unified_attention_diffkv is None:
+        NATIVE_UNAVAILABLE_REASON = benchmark.VLLM_DIFFKV_IMPORT_ERROR
         return None
     NATIVE_UNAVAILABLE_REASON = None
 
-    def fa3_native(runner):
+    def vllm_triton_native(runner):
         return runner()
 
-    return fa3_native
+    return vllm_triton_native
 
 
 def grid():
@@ -123,7 +122,7 @@ def build_inputs(binding, dtype, device):
         page_table=benchmark.PAGE_TABLE,
         device=device,
     )
-    runner = benchmark.build_fa3_runner(inputs, window)
+    runner = benchmark.build_vllm_triton_runner(inputs, window, path=binding["path"])
     return (runner,), {}
 
 
@@ -161,7 +160,7 @@ def config(binding, dtype):
     return {
         "op": OP_NAME,
         "dtype": str(dtype),
-        "native_api": "torch.ops._vllm_fa3_C.fwd",
+        "native_api": "vllm.v1.attention.ops.triton_unified_attention_diffkv.unified_attention_diffkv",
         "benchmark_scope": "preallocated_forward_kernel",
         "phase": "decode",
         "dims": dims,

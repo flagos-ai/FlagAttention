@@ -12,9 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Measured common PPU preset for all sequence lengths and attention modes."""
+from flag_attn.runtime.backend._metax.FLA.parallax.decode import (
+    parallax_attn_with_kvcache,
+    parallax_decode,
+)
+from flag_attn.runtime.backend._metax.FLA.parallax.parallel import (
+    ParallaxFunction,
+    parallel_parallax,
+    parallel_parallax_bwd,
+    parallel_parallax_fwd,
+)
 
-
-def get_config(head_dim: int, head_dim_v: int, causal: bool, local: bool) -> dict[str, int]:
-    """Return the common preset while keeping the launch-policy signature stable."""
-    return dict(BLOCK_M=16, BLOCK_N=128, num_warps=8, num_stages=1)
+__all__ = [
+    "ParallaxFunction",
+    "parallax_attn_with_kvcache",
+    "parallax_decode",
+    "parallel_parallax",
+    "parallel_parallax_bwd",
+    "parallel_parallax_fwd",
+]
