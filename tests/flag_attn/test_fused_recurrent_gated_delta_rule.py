@@ -1,21 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright 2026 FlagOS Contributors
-"""Recurrent GDN correctness for the public API and the T-Head implementation.
-
-T-Head test source: vllm-project/vllm-sail@95c24b3c21a132a4987f7daba99b69fccf7d6190
-tests/e2e/gdn/test_gdn_pla_decode.py.
-Precompute g/beta for FlagAttention; replace plugin dispatch mocks with an
-independent CPU FP32 recurrence. Retain the existing non-inplace regression.
-The T-Head inputs use the source suite's dense state and contiguous index tables.
-"""
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 import flag_attn
-from flag_attn import runtime
 from flag_attn.testing import backend as test_backend
 from gdn_utils import check_close, make_case, reference
 
@@ -26,12 +17,9 @@ OUTPUT_TOL = {torch.float16: (1e-3, 1e-3), torch.bfloat16: (1e-3, 1.6e-2), torch
 
 @pytest.fixture(scope="module")
 def fwd(cpu_reference_threads):
-    if not test_backend.is_available() or runtime.device.vendor_name != "thead":
-        pytest.skip("requires the T-Head accelerator")
-    from flag_attn.runtime.backend._thead.FLA.gated_delta_rule.fused_recurrent import (
-        fused_recurrent_gated_delta_rule_fwd,
-    )
-    return fused_recurrent_gated_delta_rule_fwd
+    if not test_backend.is_available():
+        pytest.skip("requires an accelerator")
+    return flag_attn.fused_recurrent_gated_delta_rule_fwd
 
 
 @pytest.fixture(scope="module")
@@ -172,19 +160,25 @@ class TestRecurrentGatedDeltaRule:
         expected = reference(case)
         check_close(*flag_attn.fused_recurrent_gated_delta_rule_fwd(**case), *expected)
 
-    def test_recurrent_padding_and_index_strides(self):
+    def test_recurrent_padding(self):
         case = make_case(4, 4, 2, 6, padding=True, spec=True)
         case["ssm_state_indices"][-2] = -1
-        idx = case["ssm_state_indices"]
-        wide = torch.full((4, 8), -99, device=test_backend.device, dtype=idx.dtype)
-        wide[:, ::2] = idx
-        case["ssm_state_indices"] = wide[:, ::2]
-        original = case["initial_state"].clone()
+        original_null_slot = case["initial_state"][0].clone()
         expected = reference(case)
-        out, st = flag_attn.fused_recurrent_gated_delta_rule_fwd(**case)
-        check_close(out, st, *expected)
-        assert torch.equal(st[0], original[0])
-        assert torch.count_nonzero(out[:, -4:]) == 0
+        out, state = flag_attn.fused_recurrent_gated_delta_rule_fwd(**case)
+        # The last two requests have four tokens each and use slots -1 and 0.
+        assert torch.count_nonzero(out[:, -8:]) == 0
+        assert torch.equal(state[0], original_null_slot)
+        check_close(out, state, *expected)
+
+    def test_recurrent_noncontiguous_index_strides(self):
+        case = make_case(4, 4, 2, 6, spec=True)
+        indices = case["ssm_state_indices"]
+        expected = reference(case)
+        wide = torch.full((4, 8), -99, device=indices.device, dtype=indices.dtype)
+        wide[:, ::2] = indices
+        case["ssm_state_indices"] = wide[:, ::2]
+        check_close(*flag_attn.fused_recurrent_gated_delta_rule_fwd(**case), *expected)
 
     def test_recurrent_public_export(self):
         case = make_case(2, 1, 2, 4)

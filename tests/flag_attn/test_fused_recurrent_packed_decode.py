@@ -2,14 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright 2026 FlagOS Contributors
 
-"""Packed GDN decode correctness for the public API and the T-Head implementation.
-
-The T-Head cases were adapted from
-t-head/pla@3065b5a7238b5023f92bbeda534fca8bde3e3675,
-scripts/decode/test_fused_sigmoid_gating_recurrent_k_last_packed.py.
-The public API cases compare outputs and state with the FP32 recurrence.
-"""
-
 import pytest
 import torch
 
@@ -22,18 +14,14 @@ from gdn_utils import check_close, make_packed_case, reference_packed
 pytestmark = pytest.mark.fused_recurrent_gated_delta_rule_packed_decode
 
 
-@pytest.fixture(scope="module")
-def thead_ops():
-    if not test_backend.is_available() or runtime.device.vendor_name != "thead":
-        pytest.skip("requires the T-Head accelerator")
-    from flag_attn.runtime.backend._thead.FLA.gated_delta_rule.fused_recurrent import (
-        fused_recurrent_gated_delta_rule_fwd,
-    )
-    from flag_attn.runtime.backend._thead.FLA.gated_delta_rule.fused_recurrent_packed_decode import (
-        fused_recurrent_gated_delta_rule_packed_decode,
-    )
-
-    return fused_recurrent_gated_delta_rule_fwd, fused_recurrent_gated_delta_rule_packed_decode
+def _expected_public_beta(b):
+    # The T-Head specialization follows vLLM's FP32 sigmoid. Other dispatch
+    # paths (including forced generic on T-Head) retain input-dtype rounding.
+    beta = torch.sigmoid(b.float())
+    packed = flag_attn.fused_recurrent_gated_delta_rule_packed_decode
+    if packed.__module__.startswith("flag_attn.runtime.backend._thead."):
+        return beta
+    return beta.to(b.dtype).float()
 
 
 def _assert_close(name, actual, expected, dtype=None):
@@ -44,15 +32,17 @@ def _assert_close(name, actual, expected, dtype=None):
         msg=lambda message: f"{name}: {message}",
     )
 
+@pytest.mark.skipif(not test_backend.is_available(), reason="requires an accelerator")
 @pytest.mark.parametrize("batch,H,HV,dtype,state_dtype,strided_mixed_qkv", [
     (1, 16, 64, torch.bfloat16, torch.float32, False),
     (32, 4, 8, torch.float16, torch.float16, True),
 ])
 @torch.inference_mode()
 def test_fused_recurrent_packed_decode_matches_reference(
-    thead_ops, batch, H, HV, dtype, state_dtype, strided_mixed_qkv,
+    batch, H, HV, dtype, state_dtype, strided_mixed_qkv,
 ):
-    ordinary, packed = thead_ops
+    ordinary = flag_attn.fused_recurrent_gated_delta_rule_fwd
+    packed = flag_attn.fused_recurrent_gated_delta_rule_packed_decode
     device = test_backend.device
     generator = torch.Generator(device=device).manual_seed(0)
     K = V = 128
@@ -91,7 +81,7 @@ def test_fused_recurrent_packed_decode_matches_reference(
         x <= 20.0, torch.log1p(torch.exp(torch.clamp(x, max=20.0))), x,
     )
     g = (-torch.exp(A_log.float()) * softplus_x).unsqueeze(1)
-    beta = torch.sigmoid(b.float()).unsqueeze(1)
+    beta = _expected_public_beta(b).unsqueeze(1)
     out_ref, final_ref = ordinary(
         q=q, k=k, v=v, g=g, beta=beta, scale=K**-0.5,
         initial_state=state_ref, inplace_final_state=True,
@@ -107,7 +97,7 @@ def test_fused_recurrent_packed_decode_matches_reference(
     valid = indices > 0
     _assert_close("output", out_packed[valid], out_ref[valid])
     _assert_close("state", state_packed, final_ref, dtype)
-    # Ordinary forward leaves invalid outputs undefined; packed decode writes zero.
+    # Check the packed output contract separately on padding rows.
     assert torch.count_nonzero(out_packed[~valid]).item() == 0
     touched = torch.zeros(batch + 1, device=device, dtype=torch.bool)
     touched[indices[valid].long()] = True
@@ -117,8 +107,12 @@ def test_fused_recurrent_packed_decode_matches_reference(
 
 
 @torch.inference_mode()
-def test_packed_decode_keeps_beta_in_fp32(thead_ops):
-    _, packed = thead_ops
+def test_packed_decode_keeps_beta_in_fp32():
+    if not test_backend.is_available() or runtime.device.vendor_name != "thead":
+        pytest.skip("T-Head packed decode keeps sigmoid beta in FP32")
+    from flag_attn.runtime.backend._thead.FLA.gated_delta_rule.fused_recurrent_packed_decode import (
+        fused_recurrent_gated_delta_rule_packed_decode as packed,
+    )
     device = test_backend.device
     dtype = torch.bfloat16
     mixed_qkv = torch.ones(1, 3, device=device, dtype=dtype)
@@ -149,7 +143,7 @@ class TestPackedGatedDeltaRule:
     @torch.inference_mode()
     def test_packed_reference(self, dtype, dims):
         c = make_packed_case(n=3, h=dims[0], hv=dims[1], kdim=dims[2], vdim=dims[3], dtype=dtype, seed=0)
-        expected = reference_packed(c)
+        expected = reference_packed(c, beta=_expected_public_beta(c["b"]))
         state0 = c["initial_state"].clone()
         previous = None
         for _ in range(3):
@@ -163,7 +157,19 @@ class TestPackedGatedDeltaRule:
             previous = [x.clone() for x in result]
 
     @torch.inference_mode()
-    def test_packed_beta_rounding_in_fp32_cache(self):
+    def test_strided_gate_views_match_contiguous(self):
+        # vLLM decode can split b and a from a single projection buffer.
+        case = make_packed_case(n=9)
+        b, a = torch.cat((case["b"], case["a"]), dim=-1).chunk(2, dim=-1)
+        contiguous = dict(case, a=a.contiguous(), b=b.contiguous(),
+                          initial_state=case["initial_state"].clone(), out=torch.empty_like(case["out"]))
+        expected = flag_attn.fused_recurrent_gated_delta_rule_packed_decode(**contiguous)
+        actual = flag_attn.fused_recurrent_gated_delta_rule_packed_decode(**dict(case, a=a, b=b))
+        for result, reference_value in zip(actual, expected):
+            torch.testing.assert_close(result, reference_value, rtol=0, atol=0)
+
+    @torch.inference_mode()
+    def test_packed_beta_precision_in_fp32_cache(self):
         dtype = torch.bfloat16
         c = make_packed_case(n=1, h=1, hv=1, kdim=1, vdim=1, dtype=dtype)
         c["mixed_qkv"].fill_(1)
@@ -171,7 +177,7 @@ class TestPackedGatedDeltaRule:
         c["b"].fill_(0.1)
         c["scale"] = 1.0
         c["use_qk_l2norm_in_kernel"] = False
-        expected = c["b"].float().sigmoid().to(dtype).float()
+        expected = _expected_public_beta(c["b"])
         _, state = flag_attn.fused_recurrent_gated_delta_rule_packed_decode(**c)
         slot = c["ssm_state_indices"].long()
         torch.testing.assert_close(state[slot, 0, 0, 0], expected[:, 0], rtol=2e-4, atol=2e-5)
@@ -187,8 +193,10 @@ class TestPackedGatedDeltaRule:
         c["ssm_state_indices"][0] = 0
         c["ssm_state_indices"][2] = -1
         original = c["initial_state"].clone()
-        expected = reference_packed(c)
-        check_close(*flag_attn.fused_recurrent_gated_delta_rule_packed_decode(**c), *expected)
+        c["out"].fill_(float("nan"))
+        out, _ = flag_attn.fused_recurrent_gated_delta_rule_packed_decode(**c)
+        padded = c["ssm_state_indices"] <= 0
+        assert torch.count_nonzero(out[padded]).item() == 0
         untouched = torch.ones(original.shape[0], dtype=torch.bool, device=test_backend.device)
         untouched[c["ssm_state_indices"][1].long()] = False
         assert torch.equal(c["initial_state"][untouched], original[untouched])

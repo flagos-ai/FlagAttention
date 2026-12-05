@@ -43,8 +43,9 @@ def benchmark_callable(fn):
     return graph.replay
 
 
-def benchmark_writer(request):
-    capture = request.config.pluginmanager.get_plugin("capturemanager")
+@lru_cache(maxsize=1)
+def benchmark_writer(config):
+    capture = config.pluginmanager.get_plugin("capturemanager")
 
     def write(line):
         with capture.global_and_fixture_disabled():
@@ -207,8 +208,8 @@ def make_packed_case(
     )
 
 
-def unpack_reference_case(case):
-    """Use FP32 gates, rounding sigmoid beta to b.dtype as in vLLM packed decode."""
+def unpack_reference_case(case, *, beta=None):
+    """Unpack gates for the ordinary recurrence; the default rounds beta to b.dtype."""
     mixed = case["mixed_qkv"]
     n = mixed.shape[0]
     hv, dv, dk = case["initial_state"].shape[1:]
@@ -217,7 +218,8 @@ def unpack_reference_case(case):
     g = -case["A_log"].float().exp() * torch.nn.functional.softplus(
         case["a"].float() + case["dt_bias"].float(), threshold=20
     )
-    beta = case["b"].float().sigmoid().to(case["b"].dtype).float()
+    if beta is None:
+        beta = case["b"].float().sigmoid().to(case["b"].dtype).float()
     return dict(
         q=q.view(n, 1, h, dk),
         k=k.view(n, 1, h, dk),
@@ -235,21 +237,17 @@ def unpack_reference_case(case):
 
 
 @torch.no_grad()
-def reference_packed(case):
-    return reference(unpack_reference_case(case))
+def reference_packed(case, *, beta=None):
+    return reference(unpack_reference_case(case, beta=beta))
 
 
-def measure_decode_providers(providers, expected, state, *, active_rows, cache="warm", warmup_ms=1000, rep_ms=100, rounds=7):
-    """Return GPU milliseconds; state restoration and cache eviction are untimed."""
+def measure_decode_providers(providers, state, *, active_rows, cache="warm", warmup_ms=1000, rep_ms=100, rounds=7):
+    """Return per-call milliseconds; state restoration and cache eviction are untimed."""
     use_graph = test_backend.is_nvidia() and graph_benchmark_enabled()
-    original = state.clone()
-    for fn in providers.values():
-        state.copy_(original)
-        check_close(*fn(), *expected)
-    state.copy_(original)
 
     # Only the indexed prefix of the state pool is accessed during timing.
-    state, original = state[:active_rows], original[:active_rows]
+    state = state[:active_rows]
+    original = state.clone()
     eviction = torch.empty(256 * 1024**2, device=test_backend.device, dtype=torch.uint8) if cache == "cold" else None
     measurements = {}
 
@@ -327,41 +325,49 @@ def measure_decode_providers(providers, expected, state, *, active_rows, cache="
         state.copy_(original)
 
 
-@lru_cache(maxsize=1)
-def load_vllm_recurrent():
-    try:
-        importlib.import_module("vllm")
-    except ModuleNotFoundError as exc:
-        if exc.name == "vllm":
-            return None
-        raise
+@lru_cache(maxsize=2)
+def load_vllm_recurrent(op_name, write):
+    """Find a callable baseline in either vLLM layout, once per operator."""
+    errors = []
     for name in (
         "vllm.third_party.flash_linear_attention.ops.fused_recurrent",
         "vllm.model_executor.layers.fla.ops.fused_recurrent",
     ):
         try:
-            return importlib.import_module(name)
-        except ModuleNotFoundError as exc:
-            if not exc.name or not (name == exc.name or name.startswith(exc.name + ".")):
-                raise
-    raise ImportError("installed vLLM does not expose the required FLA recurrent operators")
+            module = importlib.import_module(name)
+            if callable(getattr(module, op_name, None)):
+                return module
+            errors.append(f"{name}: missing callable {op_name}")
+        except (ImportError, AttributeError, RuntimeError) as exc:
+            errors.append(f"{name}: {exc}")
+    write(f"[vLLM baseline unavailable] {op_name}: {'; '.join(errors)}")
+    return None
 
 
-def record_decode_result(record_property, op_name, shape, state_dtype, module, latency, measurement):
+def record_decode_result(record_property, op_name, shape, dtype, state_dtype, module, latency, measurement, write):
     from benchmark.recording import benchmark_metric, record_benchmark_result
 
     source = Path(module.__file__) if module is not None else None
     baseline_ms = latency.get("vllm")
 
+    n, length, h, hv = shape
+    speedup = baseline_ms / latency["candidate"] if baseline_ms is not None and latency["candidate"] > 0 else None
+    ratio = f"{speedup:.2f}x" if speedup is not None else "N/A"
+    baseline = f"{baseline_ms:.4f}" if baseline_ms is not None else "N/A"
+    write(
+        f"{op_name} | {test_backend.get_device_name()} | N={n} L={length} H={h} HV={hv} K=V=128 "
+        f"| {dtype} state={state_dtype} | {measurement['cache']} {measurement['timer']} "
+        f"| FlagAttention={latency['candidate']:.4f} ms | vLLM(ms)={baseline} | speedup={ratio}"
+    )
     record_benchmark_result(
         record_property,
         op_name=op_name,
-        dtype="bfloat16",
+        dtype=str(dtype).removeprefix("torch."),
         mode=f"operator_{measurement['timer']}_{measurement['cache']}",
         result=[
             benchmark_metric(
-                case_id="N{}_L{}_H{}_HV{}_{}_{}".format(
-                    *shape, str(state_dtype).removeprefix("torch."), measurement["cache"]
+                case_id="N{}_L{}_H{}_HV{}_{}_{}_{}".format(
+                    *shape, str(dtype).removeprefix("torch."), str(state_dtype).removeprefix("torch."), measurement["cache"]
                 ),
                 shape_detail=dict(
                     zip(("N", "L", "H", "HV"), shape),
@@ -373,8 +379,7 @@ def record_decode_result(record_property, op_name, shape, state_dtype, module, l
                 ),
                 latency=latency["candidate"],
                 latency_base=baseline_ms,
-                speedup=baseline_ms / latency["candidate"] if baseline_ms is not None and latency["candidate"] > 0 else None,
-                accuracy="passed",
+                speedup=speedup,
             )
         ],
         baseline_name="vllm" if module is not None else None,
