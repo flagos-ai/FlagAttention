@@ -336,6 +336,17 @@ def test_diffkv_swa_gqa_matches_reference(
     torch.testing.assert_close(actual.float(), expected.float(), atol=3e-2, rtol=3e-2)
 
 
+@pytest.mark.skipif(test_backend.device != "musa", reason="MUSA split-KV kernel")
+@ACCELERATOR_REQUIRED
+def test_diffkv_musa_handles_empty_splits():
+    query, key, value, lengths, table = _make_case(3, 513, dtype=torch.float16)
+    query = query[:, ::2]
+    lengths = lengths.new_tensor([0, 65, 513])
+    actual = diffkv_attention(query, key, value, lengths, table, window_size=129, path="3d", num_segments=3)
+    expected = _reference(query, key, value, lengths, table, query.shape[-1] ** -0.5, 129)
+    torch.testing.assert_close(actual, expected, atol=3e-2, rtol=3e-2)
+
+
 @ACCELERATOR_REQUIRED
 def test_public_api_triton_3d_matches_reference():
     """Exercise the public API's explicit non-TLE 3D path."""
