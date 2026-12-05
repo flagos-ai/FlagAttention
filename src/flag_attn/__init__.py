@@ -62,6 +62,8 @@ _OPERATOR_EXPORTS = {
     "chunk_log_linear_attn": ("FLA.log_linear_attn",),
     "chunk_gated_delta_rule": ("FLA.gated_delta_rule",),
     "chunk_gla": ("FLA.gated_linear_attention.chunk",),
+    "chunk_gka": ("FLA.gka.chunk",),
+    "fused_recurrent_gka": ("FLA.gka.fused_recurrent",),
     "chunk_gdn2": ("gdn2.chunk",),
     "chunk_kda": ("FLA.chunk_kda", "chunk_kda_fwd_infer", "chunk_kda_fwd_infer"),
     "InfLLMV2Config": ("infllmv2",),

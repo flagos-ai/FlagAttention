@@ -78,3 +78,27 @@ chunk_fwd_kernel_o:
   - META: {BK: 64, BV: 64}
     num_warps: 2
     num_stages: 2
+
+chunk_gka_bwd_kernel_dk_intra:
+  - META: {}
+    num_warps: 4
+    num_stages: 2
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+chunk_gka_bwd_kernel_dk_inter:
+  - META: {}
+    num_warps: 4
+    num_stages: 2
+  - META: {}
+    num_warps: 8
+    num_stages: 2
+
+gka_chunk_bwd_kernel_dh:
+  - META: {BK: 64, BV: 64}
+    num_warps: 4
+    num_stages: 2
+  - META: {BK: 64, BV: 64}
+    num_warps: 8
+    num_stages: 2

@@ -498,3 +498,19 @@ ops:
       - tests/flag_attn/test_infllmv2_attention.py::test_decode_varlen_matches_reference
       - tests/flag_attn/test_infllmv2_attention.py::test_invalid_decode_batch_is_rejected
     benchmark: benchmark/test_infllmv2_attention_benchmark.py
+  - id: chunk_gka
+    description: Run chunked and recurrent Gated KalmaNet (GKA) prefill, backward, and decode.
+    for:
+      - chunk_gka
+      - fused_recurrent_gka
+    labels:
+      - fused
+      - FLA
+      - NoCPU
+    kind:
+      - Attention
+    stages:
+      - alpha: 'unreleased'
+    tests:
+      - tests/flag_attn/test_gka.py
+    benchmark: benchmark/test_gka_benchmark.py
