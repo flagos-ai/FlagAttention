@@ -24,6 +24,7 @@ import torch
 import triton
 
 from flag_attn.runtime.backend._thead.diffkv.kernels import (
+    diffkv_decode_page_kernel,
     diffkv_reduce_segments_kernel,
     diffkv_unified_attention_kernel,
 )
@@ -36,33 +37,33 @@ DiffKVBackend = Literal["auto", "triton"]
 _SUPPORTED_PATHS: Final = frozenset(("2d", "3d"))
 _SUPPORTED_BACKENDS: Final = frozenset(("auto", "triton"))
 
-# Spec-decode verify split-KV grouping (matches vLLM DiffKV 3D spec path).
 _SPEC_3D_MAX_Q: Final = 16
 _SPEC_3D_BLOCK_M: Final = 128
 _SPEC_3D_NUM_WARPS: Final = 8
 _SPEC_3D_TILE: Final = 16
+_LN2: Final = math.log(2.0)
 _DEFAULT_BLOCK_M: Final = 16
 _DEFAULT_2D_TILE: Final = 32
 _DEFAULT_3D_TILE: Final = 16
 _MAX_SEGMENTS: Final = 128
 _TARGET_CTA_WAVES_PER_SM: Final = 2
 
-# Per-device runtime caches for zero-sync / zero-alloc host dispatch.
+# Cache device properties and compiled kernels per device. Sequence metadata and
+# split-KV scratch are allocated per stream on first use and grow on demand.
 _NUM_SMS_CACHE: dict[int, int] = {}
-_CU_SEQLENS_Q_CACHE: dict[int, torch.Tensor] = {}
-_SEGM_OUT_CACHE: dict[tuple[int, torch.dtype], torch.Tensor] = {}
-_SEGM_SCALAR_CACHE: dict[int, torch.Tensor] = {}
+_CU_SEQLENS_Q_CACHE: dict[tuple[int, int], torch.Tensor] = {}
+_SEGM_OUT_CACHE: dict[tuple[int, int, torch.dtype], torch.Tensor] = {}
+_SEGM_SCALAR_CACHE: dict[tuple[int, int, torch.dtype], torch.Tensor] = {}
 _SEGM_VIEW_CACHE: dict[
-    tuple[int, torch.dtype, int, int, int, int],
-    tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    tuple[int, int, torch.dtype],
+    dict[tuple[int, int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
 ] = {}
 _UNIFIED_CK_CACHE: dict[tuple[object, ...], tuple[object, object, object]] = {}
+_DECODE_PAGE_CK_CACHE: dict[tuple[object, ...], tuple[object, object, object]] = {}
 _REDUCE_CK_CACHE: dict[tuple[object, ...], tuple[object, object, object]] = {}
 
 
-def _device_num_sms(device: torch.device, dev_idx: int | None = None) -> int:
-    if dev_idx is None:
-        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+def _device_num_sms(dev_idx: int) -> int:
     sms = _NUM_SMS_CACHE.get(dev_idx)
     if sms is None:
         sms = torch.cuda.get_device_properties(dev_idx).multi_processor_count
@@ -70,12 +71,12 @@ def _device_num_sms(device: torch.device, dev_idx: int | None = None) -> int:
     return sms
 
 
-def _get_cu_seqlens_q(device: torch.device, batch: int, dev_idx: int) -> torch.Tensor:
-    buf = _CU_SEQLENS_Q_CACHE.get(dev_idx)
+def _get_cu_seqlens_q(device: torch.device, batch: int, stream_key: tuple[int, int]) -> torch.Tensor:
+    buf = _CU_SEQLENS_Q_CACHE.get(stream_key)
     need = batch + 1
     if buf is None or buf.numel() < need:
         buf = torch.arange(need, device=device, dtype=torch.int32)
-        _CU_SEQLENS_Q_CACHE[dev_idx] = buf
+        _CU_SEQLENS_Q_CACHE[stream_key] = buf
     return buf[:need]
 
 
@@ -86,42 +87,42 @@ def _get_3d_workspace(
     num_query_heads: int,
     num_segments: int,
     head_size_v_padded: int,
-    dev_idx: int | None = None,
+    stream_key: tuple[int, int],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return cached 3D split-KV workspaces without per-call GPU allocations."""
-    if dev_idx is None:
-        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    view_key = (dev_idx, dtype, batch, num_query_heads, num_segments, head_size_v_padded)
-    cached = _SEGM_VIEW_CACHE.get(view_key)
+    """Reuse scratch only within the stream that writes and reduces it."""
+    owner = (*stream_key, dtype)
+    view_key = (batch, num_query_heads, num_segments, head_size_v_padded)
+    views = _SEGM_VIEW_CACHE.get(owner)
+    if views is None:
+        views = {}
+        _SEGM_VIEW_CACHE[owner] = views
+    cached = views.get(view_key)
     if cached is not None:
         return cached
 
     out_elems = batch * num_query_heads * num_segments * head_size_v_padded
-    out_key = (dev_idx, dtype)
-    out_buf = _SEGM_OUT_CACHE.get(out_key)
+    out_buf = _SEGM_OUT_CACHE.get(owner)
     if out_buf is None or out_buf.numel() < out_elems:
         out_buf = torch.empty(out_elems, device=device, dtype=dtype)
-        _SEGM_OUT_CACHE[out_key] = out_buf
-        for k in [k for k in _SEGM_VIEW_CACHE if k[0] == dev_idx and k[1] == dtype]:
-            del _SEGM_VIEW_CACHE[k]
+        _SEGM_OUT_CACHE[owner] = out_buf
+        views.clear()
     segm_output = out_buf[:out_elems].view(
         batch, num_query_heads, num_segments, head_size_v_padded
     )
 
     sc_elems = batch * num_query_heads * num_segments
-    sc_buf = _SEGM_SCALAR_CACHE.get(dev_idx)
+    sc_buf = _SEGM_SCALAR_CACHE.get(owner)
     if sc_buf is None or sc_buf.numel() < 2 * sc_elems:
         sc_buf = torch.empty(2 * sc_elems, device=device, dtype=torch.float32)
-        _SEGM_SCALAR_CACHE[dev_idx] = sc_buf
-        for k in [k for k in _SEGM_VIEW_CACHE if k[0] == dev_idx]:
-            del _SEGM_VIEW_CACHE[k]
+        _SEGM_SCALAR_CACHE[owner] = sc_buf
+        views.clear()
     segm_max = sc_buf[:sc_elems].view(batch, num_query_heads, num_segments)
     segm_expsum = sc_buf[sc_elems : 2 * sc_elems].view(
         batch, num_query_heads, num_segments
     )
-    views = (segm_output, segm_max, segm_expsum)
-    _SEGM_VIEW_CACHE[view_key] = views
-    return views
+    result = (segm_output, segm_max, segm_expsum)
+    views[view_key] = result
+    return result
 
 
 def _normalize_path(path: DiffKVPath | str) -> DiffKVPath:
@@ -143,6 +144,12 @@ def _validate_backend(backend: DiffKVBackend | str | None) -> None:
         )
 
 
+def _default_block_m(num_queries_per_kv: int) -> int:
+    if num_queries_per_kv <= _DEFAULT_BLOCK_M:
+        return _DEFAULT_BLOCK_M
+    return triton.next_power_of_2(num_queries_per_kv)
+
+
 def _compute_q_block_layout(
     num_tokens: int,
     num_seqs: int,
@@ -151,11 +158,7 @@ def _compute_q_block_layout(
 ) -> tuple[int, int, int]:
     """Derive ``(block_m, block_q, total_num_q_blocks)`` for a batch."""
     if block_m is None:
-        block_m = (
-            _DEFAULT_BLOCK_M
-            if num_queries_per_kv <= _DEFAULT_BLOCK_M
-            else triton.next_power_of_2(num_queries_per_kv)
-        )
+        block_m = _default_block_m(num_queries_per_kv)
     block_q = block_m // num_queries_per_kv
     total_num_q_blocks = num_tokens // block_q + num_seqs
     return block_m, block_q, total_num_q_blocks
@@ -279,7 +282,7 @@ def unified_attention_diffkv(
     head_size_qk = q_shape[2]
     head_size_v = v_shape[3]
 
-    block_m, _, _ = _compute_q_block_layout(q_shape[0], num_seqs, num_queries_per_kv)
+    block_m = _default_block_m(num_queries_per_kv)
     launch_kw: dict[str, int] = {}
     sliding_window_val = 1 + window_size[0] if window_size[0] >= 0 else 0
 
@@ -382,8 +385,7 @@ def unified_attention_diffkv(
     use_q_scale = q_descale is not None
     use_kv_scales = k_descale is not None
 
-    # Direct CompiledKernel.run dispatch for aligned standard invocations
-    # bypasses ~20us/launch of Triton Python binder overhead.
+    # Aligned standard calls can reuse a compiled kernel and skip the Triton argument binder.
     can_direct = (
         not use_alibi_slopes
         and not use_sinks
@@ -790,39 +792,373 @@ def diffkv_attention(
         device=dev,
         dtype=query.dtype,
     )
-    cu_seqlens_q = _get_cu_seqlens_q(dev, batch, dev_idx)
+    stream = torch.cuda.current_stream(dev_idx).cuda_stream
+    stream_key = (dev_idx, stream)
 
+    num_kv_heads = key_cache.shape[2]
+    block_size = key_cache.shape[1]
+    gqa_group = num_query_heads // num_kv_heads
+    ks = key_cache.stride()
+    vs = value_cache.stride()
+    page_tile = block_size >= 16 and (block_size & (block_size - 1)) == 0 and gqa_group <= 16
+    use_page_kernel = page_tile and ks[3] == 1 and vs[3] == 1
     use_3d = normalized_path == "3d"
+    if use_3d or not use_page_kernel:
+        cu_seqlens_q = _get_cu_seqlens_q(dev, batch, stream_key)
     if use_3d:
         if num_segments is None:
-            num_kv_heads = key_cache.shape[2]
-            block_size = key_cache.shape[1]
-            _, _, total_num_q_blocks = _compute_q_block_layout(
-                batch, batch, num_query_heads // num_kv_heads
-            )
-            # Zero-sync upper-bound context length from block_tables shape.
-            est_max_k = block_tables_i32.shape[1] * block_size
-            tile_size = _DEFAULT_3D_TILE if query.element_size() >= 2 else _DEFAULT_2D_TILE
-            num_segments = _select_num_segments(
-                max_seqlen_k=est_max_k,
-                total_num_q_blocks=total_num_q_blocks,
-                num_kv_heads=num_kv_heads,
-                num_sms=_device_num_sms(dev, dev_idx),
-                tile_size=tile_size,
-            )
+            # Use the page-table width to avoid synchronizing for the sequence lengths.
+            num_pages = block_tables_i32.shape[1]
+            num_sms = _device_num_sms(dev_idx)
+            if use_page_kernel and window_size <= 0:
+                # One CTA per (sequence, KV head, segment). Longer contexts
+                # amortize more splits; bound both reduction cost and workspace.
+                waves = min(32, max(4, num_pages // 32))
+                base_ctas = batch * num_kv_heads
+                desired = triton.cdiv(waves * num_sms, max(base_ctas, 1))
+                limit = min(64, max(1, num_pages // 4))
+                num_segments = min(triton.next_power_of_2(desired), 1 << (limit.bit_length() - 1))
+            else:
+                _, _, total_num_q_blocks = _compute_q_block_layout(batch, batch, gqa_group)
+                tile_size = block_size if page_tile else (
+                    _DEFAULT_3D_TILE if query.element_size() >= 2 else _DEFAULT_2D_TILE
+                )
+                num_segments = _select_num_segments(
+                    max_seqlen_k=num_pages * block_size,
+                    total_num_q_blocks=total_num_q_blocks,
+                    num_kv_heads=num_kv_heads,
+                    num_sms=num_sms,
+                    tile_size=tile_size,
+                )
         elif num_segments <= 0 or (num_segments & (num_segments - 1)) != 0:
             raise ValueError(
                 f"num_segments must be a positive power of two, got {num_segments!r}"
             )
         padded_v = triton.next_power_of_2(head_size_v)
-        segm_output, segm_max, segm_expsum = _get_3d_workspace(
-            dev, torch.float32, batch, num_query_heads, num_segments, padded_v, dev_idx
+        chosen_segments = num_segments
+        segm_out_arg, segm_max_arg, segm_exp_arg = _get_3d_workspace(
+            dev, torch.float32, batch, num_query_heads, chosen_segments, padded_v, stream_key
         )
     else:
         num_segments = None
-        segm_output = None
-        segm_max = None
-        segm_expsum = None
+        chosen_segments = 1
+        # The page kernel needs valid pointer arguments even when 2D ignores them.
+        segm_out_arg = segm_max_arg = segm_exp_arg = out if use_page_kernel else None
+
+    # General single-warp paged decode fast path for power-of-2 block_size >= 16,
+    # GQA group <= 16, and contiguous last dim.
+    if use_page_kernel:
+        head_size_qk_padded = triton.next_power_of_2(head_size_qk)
+        head_size_v_padded = triton.next_power_of_2(head_size_v)
+        head_size_qk_lo = 1 << (head_size_qk.bit_length() - 1) if head_size_qk > 0 else 16
+        head_size_qk_hi = head_size_qk - head_size_qk_lo
+        use_split_qk = (
+            head_size_qk_hi >= 16 and (head_size_qk_hi & (head_size_qk_hi - 1)) == 0
+        )
+        if not use_split_qk:
+            head_size_qk_lo = head_size_qk_padded
+            head_size_qk_hi = 16
+
+        sliding_window_val = window_size if window_size > 0 else 0
+        wide_tile = False
+        if (
+            not use_3d and sliding_window_val == 0 and block_size < 128
+            and head_size_qk_padded <= 256 and head_size_v_padded <= 128
+        ):
+            num_sms = _device_num_sms(dev_idx)
+            num_ctas = batch * num_kv_heads
+            capacity_pages = block_tables_i32.shape[1]
+            # Longer scans can amortize a wide tile at higher grid occupancy.
+            # Allow up to half an extra wave in proportion to the page steps saved.
+            wide_tile = num_ctas <= num_sms or (
+                2 * num_ctas <= 3 * num_sms
+                and 256 * (num_ctas - num_sms) <= num_sms * (
+                    capacity_pages - triton.cdiv(capacity_pages, 128 // block_size)
+                )
+            )
+        pages_per_tile = 128 // block_size if wide_tile else 1
+        # With very few CTAs, amortize the serial softmax updates over more tokens.
+        if (
+            wide_tile and head_size_qk == 192 and head_size_v == 128 and block_size == 16
+            and num_ctas * 8 <= num_sms and capacity_pages * block_size >= 2048
+        ):
+            pages_per_tile = 256 // block_size
+        qs = query.stride()
+        os_ = out.stride()
+        bt_s0 = block_tables_i32.stride(0)
+        q_s0, q_s1 = qs[0], qs[1]
+        o_s0, o_s1 = os_[0], os_[1]
+        k_s0, k_s1, k_s2 = ks[0], ks[1], ks[2]
+        v_s0, v_s1, v_s2 = vs[0], vs[1], vs[2]
+        scale_val = float(attn_scale)
+        # Keep the base-2 score multiplier at most one in magnitude.
+        use_log2 = sliding_window_val == 0 and abs(scale_val) <= _LN2
+
+        aligned_fast = (
+            (
+                (
+                    query.data_ptr()
+                    | key_cache.data_ptr()
+                    | value_cache.data_ptr()
+                    | block_tables_i32.data_ptr()
+                    | context_lens_i32.data_ptr()
+                )
+                & 15
+            )
+            == 0
+            and ((q_s0 | q_s1 | o_s0 | o_s1 | k_s0 | k_s1 | k_s2 | v_s0 | v_s1 | v_s2) & 15) == 0
+            and q_s0 > 1
+            and q_s1 > 1
+            and o_s0 > 1
+            and o_s1 > 1
+            and k_s0 > 1
+            and k_s1 > 1
+            and k_s2 > 1
+            and v_s0 > 1
+            and v_s1 > 1
+            and v_s2 > 1
+        )
+        if aligned_fast:
+            d_key = (
+                dev_idx,
+                query.dtype,
+                num_query_heads,
+                gqa_group,
+                block_size,
+                head_size_qk,
+                head_size_qk_padded,
+                use_split_qk,
+                head_size_qk_lo,
+                head_size_qk_hi,
+                head_size_v,
+                head_size_v_padded,
+                sliding_window_val,
+                chosen_segments,
+                use_3d,
+                pages_per_tile,
+                use_log2,
+                bt_s0 == 1,
+                (bt_s0 & 15) == 0,
+            )
+            d_handle = _DECODE_PAGE_CK_CACHE.get(d_key)
+            if d_handle is None:
+                grid_d: tuple[int, ...] = (
+                    (batch, num_kv_heads, chosen_segments) if use_3d else (batch, num_kv_heads)
+                )
+                dck = diffkv_decode_page_kernel[grid_d](
+                    out,
+                    segm_out_arg,
+                    segm_max_arg,
+                    segm_exp_arg,
+                    query,
+                    key_cache,
+                    value_cache,
+                    block_tables_i32,
+                    context_lens_i32,
+                    scale_val,
+                    bt_s0,
+                    q_s0,
+                    q_s1,
+                    o_s0,
+                    o_s1,
+                    k_s0,
+                    k_s1,
+                    k_s2,
+                    v_s0,
+                    v_s1,
+                    v_s2,
+                    num_query_heads,
+                    gqa_group,
+                    block_size,
+                    head_size_qk,
+                    head_size_qk_padded,
+                    use_split_qk,
+                    head_size_qk_lo,
+                    head_size_qk_hi,
+                    head_size_v,
+                    head_size_v_padded,
+                    sliding_window_val,
+                    chosen_segments,
+                    use_3d,
+                    pages_per_tile,
+                    use_log2,
+                    num_warps=8 if wide_tile else 1,
+                )
+                _DECODE_PAGE_CK_CACHE[d_key] = (dck.run, dck.function, dck.packed_metadata)
+            else:
+                d_run, d_fn, d_pm = d_handle
+                d_run(
+                    batch,
+                    num_kv_heads,
+                    chosen_segments if use_3d else 1,
+                    stream,
+                    d_fn,
+                    d_pm,
+                    None,
+                    None,
+                    None,
+                    out,
+                    segm_out_arg,
+                    segm_max_arg,
+                    segm_exp_arg,
+                    query,
+                    key_cache,
+                    value_cache,
+                    block_tables_i32,
+                    context_lens_i32,
+                    scale_val,
+                    bt_s0,
+                    q_s0,
+                    q_s1,
+                    o_s0,
+                    o_s1,
+                    k_s0,
+                    k_s1,
+                    k_s2,
+                    v_s0,
+                    v_s1,
+                    v_s2,
+                    num_query_heads,
+                    gqa_group,
+                    block_size,
+                    head_size_qk,
+                    head_size_qk_padded,
+                    use_split_qk,
+                    head_size_qk_lo,
+                    head_size_qk_hi,
+                    head_size_v,
+                    head_size_v_padded,
+                    sliding_window_val,
+                    chosen_segments,
+                    use_3d,
+                    pages_per_tile,
+                    use_log2,
+                )
+
+            if use_3d:
+                block_q = 16 // gqa_group
+                r_key = (
+                    dev_idx,
+                    out.dtype,
+                    segm_out_arg.dtype,
+                    num_query_heads,
+                    block_size,
+                    head_size_v,
+                    head_size_v_padded,
+                    block_q,
+                    chosen_segments,
+                    batch == 1,
+                    (batch & 15) == 0,
+                )
+                r_handle = _REDUCE_CK_CACHE.get(r_key)
+                if r_handle is None:
+                    rck = diffkv_reduce_segments_kernel[(batch, num_query_heads)](
+                        out,
+                        segm_out_arg,
+                        segm_max_arg,
+                        segm_exp_arg,
+                        context_lens_i32,
+                        batch,
+                        num_query_heads,
+                        o_s0,
+                        o_s1,
+                        block_size,
+                        head_size_v,
+                        head_size_v_padded,
+                        cu_seqlens_q,
+                        block_q,
+                        chosen_segments,
+                    )
+                    _REDUCE_CK_CACHE[r_key] = (rck.run, rck.function, rck.packed_metadata)
+                else:
+                    r_run, r_fn, r_pm = r_handle
+                    r_run(
+                        batch,
+                        num_query_heads,
+                        1,
+                        stream,
+                        r_fn,
+                        r_pm,
+                        None,
+                        None,
+                        None,
+                        out,
+                        segm_out_arg,
+                        segm_max_arg,
+                        segm_exp_arg,
+                        context_lens_i32,
+                        batch,
+                        num_query_heads,
+                        o_s0,
+                        o_s1,
+                        block_size,
+                        head_size_v,
+                        head_size_v_padded,
+                        cu_seqlens_q,
+                        block_q,
+                        chosen_segments,
+                    )
+            return out
+
+        grid_d = (batch, num_kv_heads, chosen_segments) if use_3d else (batch, num_kv_heads)
+        diffkv_decode_page_kernel[grid_d](
+            out,
+            segm_out_arg,
+            segm_max_arg,
+            segm_exp_arg,
+            query,
+            key_cache,
+            value_cache,
+            block_tables_i32,
+            context_lens_i32,
+            scale_val,
+            bt_s0,
+            q_s0,
+            q_s1,
+            o_s0,
+            o_s1,
+            k_s0,
+            k_s1,
+            k_s2,
+            v_s0,
+            v_s1,
+            v_s2,
+            num_query_heads,
+            gqa_group,
+            block_size,
+            head_size_qk,
+            head_size_qk_padded,
+            use_split_qk,
+            head_size_qk_lo,
+            head_size_qk_hi,
+            head_size_v,
+            head_size_v_padded,
+            sliding_window_val,
+            chosen_segments,
+            use_3d,
+            pages_per_tile,
+            use_log2,
+            num_warps=8 if wide_tile else 1,
+        )
+        if use_3d:
+            diffkv_reduce_segments_kernel[(batch, num_query_heads)](
+                out,
+                segm_out_arg,
+                segm_max_arg,
+                segm_exp_arg,
+                context_lens_i32,
+                batch,
+                num_query_heads,
+                o_s0,
+                o_s1,
+                block_size,
+                head_size_v,
+                head_size_v_padded,
+                cu_seqlens_q,
+                16 // gqa_group,
+                chosen_segments,
+            )
+        return out
 
     triton_window = (window_size - 1, 0) if window_size > 0 else (-1, -1)
     unified_attention_diffkv(
@@ -839,9 +1175,9 @@ def diffkv_attention(
         softcap=0.0,
         max_seqlen_q=1,
         num_par_softmax_segments=num_segments,
-        softmax_segm_output=segm_output,
-        softmax_segm_max=segm_max,
-        softmax_segm_expsum=segm_expsum,
+        softmax_segm_output=segm_out_arg,
+        softmax_segm_max=segm_max_arg,
+        softmax_segm_expsum=segm_exp_arg,
         path=normalized_path,
     )
     return out

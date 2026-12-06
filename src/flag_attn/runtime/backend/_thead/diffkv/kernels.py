@@ -390,3 +390,189 @@ def diffkv_reduce_segments_kernel(
         + offs_d_v
     )
     tl.store(output_ptr + output_offset, acc, mask=dim_mask)
+
+
+@triton.jit
+def diffkv_decode_page_kernel(
+    output_ptr,
+    segm_output_ptr,
+    segm_max_ptr,
+    segm_expsum_ptr,
+    query_ptr,
+    key_cache_ptr,
+    value_cache_ptr,
+    block_tables_ptr,
+    seq_lens_ptr,
+    scale,
+    block_table_stride: tl.int64,
+    query_stride_0: tl.int64,
+    query_stride_1: tl.int64,
+    output_stride_0: tl.int64,
+    output_stride_1: tl.int64,
+    stride_k_cache_0: tl.int64,
+    stride_k_cache_1: tl.int64,
+    stride_k_cache_2: tl.int64,
+    stride_v_cache_0: tl.int64,
+    stride_v_cache_1: tl.int64,
+    stride_v_cache_2: tl.int64,
+    NUM_QUERY_HEADS: tl.constexpr,
+    GQA_GROUP: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    HEAD_SIZE_QK: tl.constexpr,
+    HEAD_SIZE_QK_PADDED: tl.constexpr,
+    USE_SPLIT_QK: tl.constexpr,
+    HEAD_SIZE_QK_LO: tl.constexpr,
+    HEAD_SIZE_QK_HI: tl.constexpr,
+    HEAD_SIZE_V: tl.constexpr,
+    HEAD_SIZE_V_PADDED: tl.constexpr,
+    SLIDING_WINDOW: tl.constexpr,
+    NUM_SEGMENTS_PER_SEQ: tl.constexpr,
+    IS_3D: tl.constexpr,
+    PAGES: tl.constexpr,
+    USE_LOG2: tl.constexpr,
+):
+    """Paged decode with optional multi-page tiles for direct full attention."""
+    seq_idx = tl.program_id(0)
+    kv_head_idx = tl.program_id(1)
+    segm_idx = tl.program_id(2) if IS_3D else 0
+
+    seq_len = tl.load(seq_lens_ptr + seq_idx)
+    num_pages = cdiv_fn(seq_len, BLOCK_SIZE)
+    if SLIDING_WINDOW > 0:
+        first_allowed = tl.maximum(0, seq_len - SLIDING_WINDOW)
+        page_start = first_allowed // BLOCK_SIZE
+    else:
+        first_allowed = 0
+        page_start = 0
+
+    if IS_3D:
+        pages_per_seg = cdiv_fn(num_pages, NUM_SEGMENTS_PER_SEQ)
+        seg_lo = segm_idx * pages_per_seg
+        if seg_lo >= num_pages:
+            return
+        p_hi = tl.minimum(seg_lo + pages_per_seg, num_pages)
+        p_lo = tl.maximum(seg_lo, page_start)
+    else:
+        p_lo = page_start
+        p_hi = num_pages
+
+    offs_m = tl.arange(0, 16)
+    offs_v = tl.arange(0, HEAD_SIZE_V_PADDED)
+    offs_t = tl.arange(0, BLOCK_SIZE * PAGES)
+    dim_mask_v = offs_v < HEAD_SIZE_V
+
+    q_head_idx = kv_head_idx * GQA_GROUP + offs_m
+    q_mask = offs_m < GQA_GROUP
+    q_base = seq_idx.to(tl.int64) * query_stride_0 + q_head_idx[:, None] * query_stride_1
+
+    if USE_SPLIT_QK:
+        offs_lo = tl.arange(0, HEAD_SIZE_QK_LO)
+        offs_hi = HEAD_SIZE_QK_LO + tl.arange(0, HEAD_SIZE_QK_HI)
+        q_lo = tl.load(query_ptr + q_base + offs_lo[None, :], mask=q_mask[:, None], other=0.0)
+        q_hi = tl.load(query_ptr + q_base + offs_hi[None, :], mask=q_mask[:, None], other=0.0)
+    else:
+        offs_qk = tl.arange(0, HEAD_SIZE_QK_PADDED)
+        dim_mask_qk = offs_qk < HEAD_SIZE_QK
+        q = tl.load(
+            query_ptr + q_base + offs_qk[None, :],
+            mask=q_mask[:, None] & dim_mask_qk[None, :],
+            other=0.0,
+        )
+
+    row_max = tl.full([16], float("-inf"), dtype=tl.float32)
+    row_expsum = tl.zeros([16], dtype=tl.float32)
+    acc = tl.zeros([16, HEAD_SIZE_V_PADDED], dtype=tl.float32)
+
+    bt_base = block_tables_ptr + seq_idx.to(tl.int64) * block_table_stride
+    k_head = key_cache_ptr + kv_head_idx.to(tl.int64) * stride_k_cache_2
+    v_head = value_cache_ptr + kv_head_idx.to(tl.int64) * stride_v_cache_2
+
+    if USE_LOG2:
+        scale = scale * 1.4426950408889634
+    for p in range(p_lo, p_hi, PAGES):
+        if PAGES == 1:
+            pid = tl.load(bt_base + p).to(tl.int64)
+            k_p = k_head + pid * stride_k_cache_0 + offs_t[:, None] * stride_k_cache_1
+            v_p = v_head + pid * stride_v_cache_0 + offs_t[:, None] * stride_v_cache_1
+        else:
+            page = tl.minimum(p + offs_t // BLOCK_SIZE, p_hi - 1)
+            pid = tl.load(bt_base + page).to(tl.int64)
+            offset = (offs_t % BLOCK_SIZE)[:, None]
+            k_p = k_head + pid[:, None] * stride_k_cache_0 + offset * stride_k_cache_1
+            v_p = v_head + pid[:, None] * stride_v_cache_0 + offset * stride_v_cache_1
+
+        if USE_SPLIT_QK:
+            k_lo = tl.load(k_p + offs_lo[None, :]).to(q_lo.dtype)
+            k_hi = tl.load(k_p + offs_hi[None, :]).to(q_hi.dtype)
+        else:
+            k_tile = tl.load(
+                k_p + offs_qk[None, :],
+                mask=dim_mask_qk[None, :],
+                other=0.0,
+            ).to(q.dtype)
+
+        if HEAD_SIZE_V == HEAD_SIZE_V_PADDED:
+            v_t = tl.load(v_p + offs_v[None, :]).to(query_ptr.dtype.element_ty)
+        else:
+            v_t = tl.load(
+                v_p + offs_v[None, :], mask=dim_mask_v[None, :], other=0.0
+            ).to(query_ptr.dtype.element_ty)
+
+        if USE_SPLIT_QK:
+            scores = tl.dot(q_lo, tl.trans(k_lo), out_dtype=tl.float32)
+            scores = tl.dot(q_hi, tl.trans(k_hi), acc=scores, out_dtype=tl.float32)
+            scores = scale * scores
+        else:
+            scores = scale * tl.dot(q, tl.trans(k_tile), out_dtype=tl.float32)
+
+        seq_off = p * BLOCK_SIZE + offs_t
+        if SLIDING_WINDOW > 0:
+            valid = (seq_off < seq_len) & (seq_off >= first_allowed)
+        else:
+            valid = seq_off < seq_len
+        scores = tl.where(valid[None, :], scores, float("-inf"))
+
+        new_max = tl.maximum(row_max, tl.max(scores, axis=1))
+        safe_max = tl.where(new_max > float("-inf"), new_max, 0.0)
+        if USE_LOG2:
+            probs = tl.exp2(scores - safe_max[:, None])
+            alpha = tl.exp2(row_max - safe_max)
+        else:
+            probs = tl.exp(scores - safe_max[:, None])
+            alpha = tl.exp(row_max - safe_max)
+        row_expsum = row_expsum * alpha + tl.sum(probs, axis=1)
+
+        acc = acc * alpha[:, None] + tl.dot(probs.to(v_t.dtype), v_t, out_dtype=tl.float32)
+        row_max = new_max
+
+    if IS_3D:
+        so_off = (
+            seq_idx.to(tl.int64) * (NUM_QUERY_HEADS * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_V_PADDED)
+            + q_head_idx[:, None].to(tl.int64) * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_V_PADDED)
+            + segm_idx * HEAD_SIZE_V_PADDED
+            + offs_v[None, :]
+        )
+        tl.store(
+            segm_output_ptr + so_off,
+            acc,
+            mask=q_mask[:, None] & dim_mask_v[None, :],
+        )
+        row_max = tl.where(row_expsum > 0.0, row_max, float("-inf"))
+        sc_off = (
+            seq_idx.to(tl.int64) * (NUM_QUERY_HEADS * NUM_SEGMENTS_PER_SEQ)
+            + q_head_idx.to(tl.int64) * NUM_SEGMENTS_PER_SEQ
+            + segm_idx
+        )
+        # The shared reduction kernel expects segment maxima in natural-log units.
+        if USE_LOG2:
+            row_max = row_max * 0.6931471805599453
+        tl.store(segm_max_ptr + sc_off, row_max, mask=q_mask)
+        tl.store(segm_expsum_ptr + sc_off, row_expsum, mask=q_mask)
+    else:
+        acc = tl.where(row_expsum[:, None] > 0.0, acc / row_expsum[:, None], 0.0)
+        o_base = seq_idx.to(tl.int64) * output_stride_0 + q_head_idx[:, None] * output_stride_1
+        tl.store(
+            output_ptr + o_base + offs_v[None, :],
+            acc.to(output_ptr.dtype.element_ty),
+            mask=q_mask[:, None] & dim_mask_v[None, :],
+        )
