@@ -23,6 +23,8 @@ _OPERATOR_EXPORTS = {
     "chunk_gdn2": (".FLA.gdn2", "chunk_gdn2"),
     "chunk_gla": (".FLA.gla", "chunk_gla"),
     "chunk_kda": (".FLA.kda", "chunk_kda"),
+    "chunk_kda_fwd_infer": (".FLA.kda.chunk_kda", "chunk_kda_fwd_infer"),
+    "fused_attnres": (".FLA.attnres", "fused_attnres"),
     "chunk_kda_fwd_infer": (".FLA.kda.chunk", "chunk_kda_fwd_infer"),
     "diffkv_attention": (".diffkv", "diffkv_attention"),
     "minimax_m3_index_decode": (".minimax_sparse_attention", "minimax_m3_index_decode"),
