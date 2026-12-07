@@ -21,6 +21,23 @@ FLA_GDN_FIX_BT = os.getenv("FLA_GDN_FIX_BT", "0") == "1"
 use_cuda_graph = os.environ.get("FLA_USE_CUDA_GRAPH", "0") == "1"
 
 
+def backend_opt_kwargs():
+    driver = getattr(triton.runtime.driver, "active", None)
+    get_target = getattr(driver, "get_current_target", None)
+    return _backend_opt_for_target(get_target()) if get_target is not None else {}
+
+
+@functools.lru_cache(maxsize=None)
+def _backend_opt_for_target(target):
+    make_backend = getattr(triton.compiler, "make_backend", None)
+    if target is not None and make_backend is not None:
+        backend = make_backend(target)
+        parse = getattr(backend, "parse_options", None)
+        if parse is not None and hasattr(parse({}), "enable_backend_opt"):
+            return {"enable_backend_opt": True}
+    return {}
+
+
 def _detect_nvidia_hopper() -> bool:
     """Return whether the active CUDA device is Hopper or newer."""
     if not torch.cuda.is_available():
