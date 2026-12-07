@@ -23,10 +23,12 @@ FLAGGEMS_METRIC_FIELDS = {
     "gbps_base",
     "gbps",
     "speedup",
+    "speedup_source",
     "accuracy",
     "tflops",
     "utilization",
     "compared_speedup",
+    "base_miss_reason",
     "error_msg",
 }
 UPLOAD_SUMMARY_FIELDS = {"timestamp", "env", "result"}
@@ -339,6 +341,7 @@ def test_skipped():
     assert detail["result"][0]["latency_base"] == 2.5
     assert detail["result"][0]["latency"] == 1.25
     assert detail["result"][0]["speedup"] == 2.0
+    assert detail["result"][0]["speedup_source"] == "origin"
     assert detail["result"][0]["case_id"] == (
         "benchmark/test_perf.py::test_perf::comprehensive::float16::0"
     )
@@ -656,6 +659,9 @@ def test_no_baseline(record_property):
     raw = _load_strict_json(output)
     _assert_flaggems_raw(raw)
     assert raw["no_baseline"]["result"] == "passed"
+    metric = raw["no_baseline"]["details"][0]["result"][0]
+    assert metric["speedup"] is None
+    assert metric["speedup_source"] is None
     operator = _load_summary(output)["result"]["no_baseline"]
     accuracy = operator["accuracy"]
     assert accuracy["status"] != "Passed"

@@ -1,21 +1,15 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""DiffKV Full Attention and SWA decode benchmarks, organized like chunk GLA.
-
-Run with pytest -v -s -m diffkv_attention from the repository root. There is
-currently no imported comparison baseline; all measured results are printed
-to the terminal. This module neither reads nor writes CSVs or loads extensions.
-
-Generic 2D/3D paths retain preallocated buffers and the original timing
+"""Generic 2D/3D paths retain preallocated buffers and the original timing
 protocol. Registered vendor implementations use their public API and report
 full-call latency separately. FLAG_ATTN_DIFFKV_BACKEND selects the generic
 TLE/standard Triton implementation; runtime selects the device vendor.
 """
 
-from collections.abc import Callable
 import math
 import statistics
+from collections.abc import Callable
 
 import pytest
 import torch
@@ -27,8 +21,20 @@ except ModuleNotFoundError:  # Execution from the benchmark directory.
     from recording import BenchmarkRecorder
 
 from flag_attn.testing import backend as test_backend
-from flag_attn.diffkv_attention import api as diffkv_impl
-from flag_attn.diffkv_attention.api import DEFAULT_LAYOUT, LAUNCH, OP_NAME, SUPPORTED_PATHS
+from flag_attn.diffkv import api as diffkv_impl
+from flag_attn.diffkv.api import DEFAULT_LAYOUT, LAUNCH, OP_NAME, SUPPORTED_PATHS
+
+vllm_unified_attention_diffkv = None
+VLLM_DIFFKV_IMPORT_ERROR: str | None = None
+if test_backend.is_nvidia():
+    try:
+        from vllm.v1.attention.ops.triton_unified_attention_diffkv import (
+            unified_attention_diffkv as vllm_unified_attention_diffkv,
+        )
+    except (ImportError, OSError) as exc:
+        VLLM_DIFFKV_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
+else:
+    VLLM_DIFFKV_IMPORT_ERROR = "vLLM Triton DiffKV baseline is only enabled on NVIDIA"
 
 
 DEFAULT_WARMUP = 100
@@ -38,7 +44,9 @@ STABILITY_CV_THRESHOLD_PCT = 5.0
 DEFAULT_SEED = 0
 PAGE_TABLE = "random"
 WINDOW_SIZE = 128
-TABLE_WIDTH = 105
+TABLE_WIDTH = 130
+# Default 3D split count in vllm.v1.attention.backends.triton_attn.
+VLLM_NUM_PAR_SOFTMAX_SEGMENTS = 16
 
 # Preserve the original Full Attention/SWA matrix and production head layout.
 _SHAPES = [(batch, length) for batch in (1, 8, 16, 32) for length in (512, 2048, 8192, 32768)]
@@ -205,6 +213,63 @@ def build_runner(inputs, path: str, window_size: int, diffkv_impl):
     return run, impl_name
 
 
+def build_vllm_triton_runner(inputs, window_size: int, path: str = "3d"):
+    """Build the vLLM Triton DiffKV call with preallocated buffers."""
+    if vllm_unified_attention_diffkv is None:
+        raise RuntimeError(
+            f"vLLM Triton DiffKV baseline unavailable: {VLLM_DIFFKV_IMPORT_ERROR}"
+        )
+    if path not in SUPPORTED_PATHS:
+        raise ValueError(f"unsupported path: {path}")
+    query, key_cache, value_cache, context_lens, block_tables = inputs
+    batch, hq, dqk = query.shape
+    dv = value_cache.shape[-1]
+    cu_seqlens_q = torch.arange(batch + 1, device=query.device, dtype=torch.int32)
+    out = torch.empty(batch, hq, dv, device=query.device, dtype=query.dtype)
+    scale = dqk**-0.5
+    triton_window = (window_size - 1, 0) if window_size > 0 else (-1, -1)
+
+    if path == "3d":
+        num_segments = VLLM_NUM_PAR_SOFTMAX_SEGMENTS
+        padded_v = triton.next_power_of_2(dv)
+        segm_output = torch.empty(
+            batch, hq, num_segments, padded_v, device=query.device, dtype=torch.float32
+        )
+        segm_max = torch.empty(
+            batch, hq, num_segments, device=query.device, dtype=torch.float32
+        )
+        segm_expsum = torch.empty_like(segm_max)
+        threshold = batch
+    else:
+        num_segments = None
+        segm_output = segm_max = segm_expsum = None
+        threshold = None
+
+    def run():
+        vllm_unified_attention_diffkv(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=out,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_k=context_lens,
+            softmax_scale=scale,
+            causal=True,
+            window_size=triton_window,
+            block_table=block_tables,
+            softcap=0.0,
+            max_seqlen_q=1,
+            seq_threshold_3D=threshold,
+            num_par_softmax_segments=num_segments,
+            softmax_segm_output=segm_output,
+            softmax_segm_max=segm_max,
+            softmax_segm_expsum=segm_expsum,
+        )
+        return out
+
+    return run
+
+
 def _bench_ms(fn, warmup_ms: int, rep_ms: int, samples: int):
     """Measure a callable with the selected device timing helper.
 
@@ -231,27 +296,39 @@ def _bench_ms(fn, warmup_ms: int, rep_ms: int, samples: int):
     return median, min(values), max(values), cv_pct
 
 
-def _print_header(mode: str, scope: str, warmup: int, rep: int, samples: int) -> None:
+def _print_header(
+    mode: str, scope: str, warmup: int, rep: int, samples: int, vllm_available: bool
+) -> None:
     title = "Full Attention" if mode == "full" else "SWA"
     print(f"\n{'=' * TABLE_WIDTH}")
     print(f"  diffkv_attention benchmark - {title}")
     print(f"  device={test_backend.get_device_name()} scope={scope}")
-    print(f"  warmup={warmup}ms rep={rep}ms samples={samples}; baseline: none")
+    baseline = "vllm_triton" if vllm_available else "none"
+    print(f"  warmup={warmup}ms rep={rep}ms samples={samples}; baseline: {baseline}")
     print(f"{'=' * TABLE_WIDTH}")
     print(
         f"{'B':>3} {'KV':>6} {'HQ':>4} {'HKV':>4} {'DQK':>4} {'DV':>4} "
         f"{'dtype':>8} {'path':>5} {'impl':>13} "
-        f"{'flag_attn(ms)':>14} {'min(ms)':>10} {'max(ms)':>10} {'CV(%)':>8}"
+        f"{'flag_attn(ms)':>14} {'min(ms)':>10} {'max(ms)':>10} {'CV(%)':>8} "
+        f"{'vLLM(ms)':>10} {'vLLM/flag':>10}"
     )
 
 
-def _print_row(batch, length, kv_heads, dtype, path, implementation, measurement) -> None:
+def _print_row(
+    batch, length, kv_heads, dtype, path, implementation, measurement, vllm_latency
+) -> None:
     latency, minimum, maximum, cv_pct = measurement
+    vllm_text = f"{vllm_latency:>10.6f}" if vllm_latency is not None else f"{'n/a':>10}"
+    speedup_text = (
+        f"{vllm_latency / latency:>10.3f}"
+        if vllm_latency is not None else f"{'n/a':>10}"
+    )
     print(
         f"{batch:>3} {length:>6} {DEFAULT_LAYOUT.num_query_heads:>4} {kv_heads:>4} "
         f"{DEFAULT_LAYOUT.head_size_qk:>4} {DEFAULT_LAYOUT.head_size_v:>4} "
         f"{str(dtype).removeprefix('torch.'):>8} {path.upper():>5} {implementation:>13} "
-        f"{latency:>14.6f} {minimum:>10.6f} {maximum:>10.6f} {cv_pct:>8.3f}",
+        f"{latency:>14.6f} {minimum:>10.6f} {maximum:>10.6f} {cv_pct:>8.3f} "
+        f"{vllm_text} {speedup_text}",
         flush=True,
     )
     if cv_pct > STABILITY_CV_THRESHOLD_PCT:
@@ -280,6 +357,12 @@ def run_benchmark(
         implementation_name = diffkv_impl.SELECTED_BACKEND
         print(f"DiffKV implementation: {implementation_name}")
 
+    vllm_available = vllm_unified_attention_diffkv is not None
+    if vllm_available:
+        print("vLLM Triton DiffKV baseline provider: vllm.v1.attention.ops.triton_unified_attention_diffkv")
+    else:
+        print(f"vLLM Triton DiffKV baseline unavailable: {VLLM_DIFFKV_IMPORT_ERROR}")
+
     # Full and SWA are both decode workloads. Submit one record per dtype so
     # summary readers that group by op_name/dtype retain every measured row.
     recorders = {
@@ -288,7 +371,7 @@ def run_benchmark(
             op_name=OP_NAME,
             dtype=str(dtype),
             mode=mode_name,
-            baseline=None,
+            baseline="vllm_triton" if vllm_available else None,
             phase="decode",
             benchmark_scope=scope,
             vendor=test_backend.runtime.device.vendor_name,
@@ -299,7 +382,7 @@ def run_benchmark(
     for mode in _MODES:
         window = -1 if mode == "full" else WINDOW_SIZE
         kv_heads = diffkv_impl.num_kv_heads_for_mode(mode)
-        _print_header(mode, scope, warmup, rep, samples)
+        _print_header(mode, scope, warmup, rep, samples, vllm_available)
         for dtype in _DTYPES:
             recorder = recorders[dtype]
             for batch, length in _SHAPES:
@@ -317,12 +400,27 @@ def run_benchmark(
                     device=test_backend.device,
                 )
                 for path in _PATHS:
+                    vllm_latency = None
+                    if vllm_available:
+                        vllm_latency = _bench_ms(
+                            build_vllm_triton_runner(inputs, window, path=path),
+                            warmup,
+                            rep,
+                            samples,
+                        )[0]
+                        if not math.isfinite(vllm_latency) or vllm_latency <= 0:
+                            raise RuntimeError(
+                                f"Invalid vLLM Triton latency for {mode} B={batch} KV={length} {path}"
+                            )
                     runner, _ = build_runner(inputs, path, window, diffkv_impl)
                     measurement = _bench_ms(runner, warmup, rep, samples)
                     latency, minimum, maximum, cv_pct = measurement
                     if not math.isfinite(latency) or latency <= 0:
                         raise RuntimeError(f"Invalid DiffKV latency for {mode} B={batch} KV={length} {path}")
-                    _print_row(batch, length, kv_heads, dtype, path, implementation_name, measurement)
+                    _print_row(
+                        batch, length, kv_heads, dtype, path,
+                        implementation_name, measurement, vllm_latency,
+                    )
                     recorder.add(
                         shape_detail={
                             "mode": mode,
@@ -336,7 +434,7 @@ def run_benchmark(
                             "path": path,
                         },
                         latency=latency,
-                        latency_base=None,
+                        latency_base=vllm_latency,
                         min_ms=minimum,
                         max_ms=maximum,
                         sample_cv_pct=cv_pct,
