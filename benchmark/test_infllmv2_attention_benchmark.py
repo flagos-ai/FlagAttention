@@ -306,7 +306,8 @@ def _report(
         record_property,
         op_name=operator,
         dtype="torch.bfloat16",
-        mode=mode,
+        # optest aggregates by dtype; both forward stages must share one detail.
+        mode="forward" if mode in ("prefill", "decode") else mode,
         result=[
             benchmark_metric(
                 shape_detail={
