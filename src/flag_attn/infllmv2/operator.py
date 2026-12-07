@@ -104,9 +104,11 @@ def _run_sparse_pipeline(
     with torch.no_grad():
         k1, cu_k1 = compress_k(k, cu_seqlens_k, config.k1_kernel_size, config.k1_stride)
         k2, cu_k2 = compress_k(k, cu_seqlens_k, config.k2_kernel_size, config.k2_stride)
+        # A single suffix query can see every compressed key in its KV history.
+        score_causal = config.causal and max_seqlen_q > 1
         token_score = stage1(
             q, k1, k2, cu_seqlens_q, cu_k1, cu_k2, max_seqlen_q,
-            config.k1_stride, config.k2_stride, softmax_scale, config.causal, cu_seqlens_k,
+            config.k1_stride, config.k2_stride, softmax_scale, score_causal, cu_seqlens_k,
         )
         block_score = pool_scores(
             token_score, cu_seqlens_q, cu_k1, max_seqlen_q,

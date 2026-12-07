@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import math
 
 import pytest
 import torch
@@ -109,7 +110,7 @@ def _reference_attention(
             cu_k2,
             config.k1_stride,
             config.k2_stride,
-            causal=config.causal,
+            causal=config.causal and max_q > 1,
             cu_seqlens_k=cu_k,
         )
         pooled = pool_scores_ref(
@@ -271,6 +272,23 @@ def test_decode_varlen_matches_reference(d: int, dense: bool) -> None:
         q, k, v, cu_q, cu_k, 1, max(kv_lengths), config
     )
     torch.testing.assert_close(actual, expected, atol=4e-2, rtol=4e-2)
+
+
+@pytest.mark.infllmv2_attention
+@pytest.mark.skipif(not test_backend.supports_operator("infllmv2_decode"), reason=test_backend.skip_reason("infllmv2_decode"))
+def test_decode_scores_all_compressed_history() -> None:
+    # 160 tokens yield one coarse key. The last block is local; the middle
+    # block must win the remaining slot because its keys match the query.
+    q = torch.ones((1, 32, 64), device=test_backend.device, dtype=torch.bfloat16)
+    k = q.new_zeros((160, 2, 64))
+    k[64:128] = 1
+    v = k.clone()
+    cu_k = _cu((160,))
+    config = InfLLMV2Config(dense_len=0, init_blocks=0, local_blocks=0, topk=2)
+    output = infllmv2_attention(q, k, v, cu_k, 160, stage="decode", config=config)
+    # The selected tokens are 64 matching keys (logit 8) and 32 zero keys.
+    expected = 64 / (64 + 32 * math.exp(-8))
+    torch.testing.assert_close(output, torch.full_like(output, expected), atol=2e-2, rtol=0)
 
 
 @pytest.mark.infllmv2_attention
