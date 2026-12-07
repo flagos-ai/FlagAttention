@@ -19,7 +19,6 @@ from __future__ import annotations
 import importlib
 
 _OPERATOR_EXPORTS = {
-    "parallel_moba": (".FLA.moba", "parallel_moba"),
     "SPARSE_BLOCK_SIZE": (".minimax_sparse_attention.index_topk", "SPARSE_BLOCK_SIZE"),
     "minimax_m3_index_decode": (".minimax_sparse_attention.index_topk", "minimax_m3_index_decode"),
     "minimax_m3_index_decode_score": (
@@ -33,6 +32,7 @@ _OPERATOR_EXPORTS = {
         ".minimax_sparse_attention.sparse_attn",
         "minimax_m3_sparse_attn_decode",
     ),
+    "parallel_moba": (".FLA.moba", "parallel_moba"),
     "parallel_wall_attn": (
         ".FLA.wall_attn.parallel",
         "parallel_wall_attn",

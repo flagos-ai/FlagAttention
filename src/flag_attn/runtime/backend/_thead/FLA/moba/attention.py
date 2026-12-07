@@ -471,8 +471,6 @@ def _fused_merge_softmax_kernel(
     stride_final_lse_head,
     stride_final_lse_token,
     num_heads: tl.constexpr,
-    ROW_BUCKET: tl.constexpr,
-    GPU_ARCH: tl.constexpr,
     BLOCK_D: tl.constexpr,
     TOPK: tl.constexpr,
     NUM_ROUTES: tl.constexpr,
@@ -552,10 +550,7 @@ def _fused_merge_softmax_kernel(
         tl.store(out_ptrs, acc, mask=mask_d)
 
 
-def _attention_launch_config(
-    head_dim: int,
-    device: torch.device,
-) -> tuple[int, int, int, int, int]:
+def _attention_launch_config(head_dim: int) -> tuple[int, int, int, int, int]:
     # tl.dot requires a reduction dimension of at least 16. Padding also lets
     # the same kernels support every head dimension up to FlashMoBA's D=256.
     block_d = max(16, triton.next_power_of_2(head_dim))
@@ -581,7 +576,7 @@ def _triton_varlen_forward(
     num_sequences = cu_seqlens_q.numel() - 1
     out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
     lse = torch.empty((num_heads, total_q), device=q.device, dtype=torch.float32)
-    block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim, q.device)
+    block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim)
     num_blocks = cdiv(max_seqlen_q, block_m)
     grid = (num_blocks * num_sequences * num_heads,)
     _varlen_attn_fwd_kernel[grid](
@@ -641,7 +636,7 @@ def _triton_varlen_backward(
 ):
     _, num_heads, head_dim = q.shape
     num_sequences = cu_seqlens_q.numel() - 1
-    block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim, q.device)
+    block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim)
     # Keep both backward kernels within the 64x64 attention tile policy.
     block_m = min(block_m, 64)
     block_n = min(block_n, 64)
@@ -786,7 +781,7 @@ def _routed_sparse_attention_triton(
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
     head_dim = q.shape[2]
-    block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim, q.device)
+    block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim)
     route_out = torch.empty((query_indices.numel(), head_dim), device=q.device, dtype=q.dtype)
     route_lse = torch.empty((query_indices.numel(),), device=q.device, dtype=torch.float32)
     _routed_gqa_attn_fwd_kernel[(descriptor_experts.numel(),)](
@@ -873,8 +868,6 @@ def _fused_merge_softmax_triton(
         num_heads=self_lse.shape[0],
         TOPK=block_topk,
         NUM_ROUTES=topk,
-        ROW_BUCKET=0,
-        GPU_ARCH=0,
         BLOCK_D=64,
         num_warps=4,
         num_stages=1,

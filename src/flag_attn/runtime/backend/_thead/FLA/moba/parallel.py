@@ -267,11 +267,12 @@ def _moba_attn_varlen_inference(
     not checked here because reading CUDA metadata on the host would synchronize
     the inference hot path and break CUDA Graph capture.
     """
+    # The inference metadata kernels index sequence boundaries with unit stride.
+    cu_seqlens = cu_seqlens.contiguous()
     seqlen, num_q_heads, head_dim = q.shape
     (
         cu_chunk,
         chunk_end,
-        _,
         valid_historical,
         max_chunks_per_sequence,
     ) = _build_dense_chunk_metadata_triton(
@@ -313,7 +314,7 @@ def _moba_attn_varlen_inference(
         max_chunks_per_sequence,
         historical_topk,
     )
-    block_m = _attention_launch_config(head_dim, q.device)[0]
+    block_m = _attention_launch_config(head_dim)[0]
     bytes_per_rank = seqlen * num_q_heads * head_dim * q.element_size()
     ranks_per_pass = max(
         1,
@@ -324,7 +325,7 @@ def _moba_attn_varlen_inference(
     )
     current_out = local_out
     current_lse = local_lse
-    next_out = torch.empty_like(q)
+    next_out = torch.empty_like(local_out)
     next_lse = torch.empty_like(local_lse)
     for rank_start in range(0, historical_topk, ranks_per_pass):
         rank_end = min(rank_start + ranks_per_pass, historical_topk)
@@ -451,11 +452,9 @@ def parallel_moba(
         if num_q_heads != num_kv_heads:
             k, v = _expand_kv_heads_triton(k, v, num_q_heads)
 
-        """ some basic variables """
         # qkv shape = [ S, H, D ]
         seqlen, num_head, head_dim = q.shape
 
-        """ prepare chunk meta """
         actual_max_seqlen, chunk_metadata = _validated_chunk_metadata(
             cu_seqlens,
             cu_seqlens._version,
@@ -523,7 +522,6 @@ def parallel_moba(
         (
             moba_q_sh_indices,
             route_positions,
-            _,
             expert_offsets,
             moba_max_seqlen_q,
         ) = _build_sparse_routes_triton(

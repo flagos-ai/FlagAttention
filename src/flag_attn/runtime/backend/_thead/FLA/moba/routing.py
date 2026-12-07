@@ -493,15 +493,6 @@ def _chunk_metadata_from_host(
     )
 
 
-def calc_chunks(cu_seqlen, moba_chunk_size):
-    """Prepare packed MoBA chunk metadata without CUDA-side PyTorch ops."""
-    return _chunk_metadata_from_host(
-        cu_seqlen.detach().cpu(),
-        cu_seqlen.device,
-        moba_chunk_size,
-    )
-
-
 @lru_cache(maxsize=16)
 def _validated_chunk_metadata(
     cu_seqlens: torch.Tensor,
@@ -510,7 +501,6 @@ def _validated_chunk_metadata(
     chunk_size: int,
 ):
     """Validate immutable packed metadata once and cache its chunk mapping."""
-    del tensor_version
     cu_seqlens_host = cu_seqlens.detach().cpu()
     if cu_seqlens_host[0].item() != 0:
         raise ValueError("cu_seqlens must start at 0")
@@ -607,7 +597,6 @@ def _build_dense_chunk_metadata_triton(
     return (
         cu_chunk,
         chunk_end,
-        None,
         valid_historical,
         max_chunks_per_sequence,
     )
@@ -1510,7 +1499,6 @@ def _build_sparse_routes_triton(
     return (
         query_indices[:num_routes],
         route_positions,
-        expert_counts,
         expert_offsets,
         max_count,
     )
@@ -1823,7 +1811,7 @@ class _GatherMobaKV(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dmoba_kv):
         cu_chunk, filtered_chunk_indices = ctx.saved_tensors
-        total_tokens, num_heads, head_dim = ctx.input_shape
+        _, num_heads, head_dim = ctx.input_shape
         dk = torch.empty(ctx.input_shape, device=dmoba_kv.device, dtype=dmoba_kv.dtype)
         dv = torch.empty_like(dk)
         _fill_triton(dk, 0.0)
