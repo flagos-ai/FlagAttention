@@ -45,6 +45,7 @@ test = [
 ]
 
 nvidia = [
+    "infllm-v2 @ git+https://github.com/OpenBMB/infllmv2_cuda_impl.git@93cf2ec28e5a7acebe3f0bb7329b6c73a1be91f6",  # InfLLM-V2 attention
     "flash-linear-attention[cuda]",  # GLA, AttnRes, Parallax prefill, Wall, Log-Linear
     "hpc-ops @ git+https://github.com/Tencent/hpc-ops.git@cf749c826bba95decaf5519620892469a2334569",  # HY3
     # Use the shared CuTe stack below, not Parallax's cutedsl extra with old pins.
@@ -60,7 +61,7 @@ exclude-dependencies = [
     "torch",
     "triton",
 ]
-no-build-isolation-package = ["flash-moba", "hpc-ops"]
+no-build-isolation-package = ["flash-moba", "hpc-ops", "infllm-v2"]
 
 [project.urls]
 homepage = "https://github.com/FlagOpen/FlagAttention"

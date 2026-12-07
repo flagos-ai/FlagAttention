@@ -1,30 +1,13 @@
 # Copyright 2026 FlagOS Contributors
 # Licensed under the Apache License, Version 2.0.
 
-"""Pytest-native InfLLM-V2 performance suite.
-
-The suite owns its data generation, timing and reporting; it does not import
-``infllmv2_attention_benchmark.py`` or either correctness-test module.
-
-Environment controls:
-    INFLLMV2_BENCH_WARMUP_MS (default: 20)
-    INFLLMV2_BENCH_REP_MS    (default: 100)
-
-Examples:
-    pytest benchmark/test_infllmv2_attention_benchmark.py -m infllmv2_attention -q
-    pytest benchmark/test_infllmv2_attention_benchmark.py -m infllmv2_decode -q
-"""
-
 from __future__ import annotations
 
-
-from dataclasses import dataclass
 import os
 from typing import Callable
 
 import pytest
 import torch
-import triton
 
 try:
     from benchmark.recording import benchmark_metric, record_benchmark_result
@@ -35,6 +18,21 @@ from flag_attn.testing import backend as test_backend
 from flag_attn import InfLLMV2Config, infllmv2_attention
 
 
+infllmv2_attn_varlen_func = None
+INFLLMV2_IMPORT_ERROR = None
+if test_backend.is_nvidia():
+    try:
+        from infllm_v2 import (
+            infllmv2_attn_stage1,
+            infllmv2_attn_varlen_func,
+            max_pooling_1d_varlen,
+        )
+    except (ImportError, OSError) as exc:
+        infllmv2_attn_varlen_func = None
+        INFLLMV2_IMPORT_ERROR = repr(exc)
+
+
+OP_NAME = "infllmv2_attention"
 pytestmark = [
     pytest.mark.skipif(
         not test_backend.is_available(), reason="requires an available accelerator"
@@ -55,6 +53,8 @@ _COLUMNS = (
     ("warmup_ms", "warmup_ms"),
     ("rep_ms", "rep_ms"),
     ("median_ms", "median_ms"),
+    ("latency_base", "official_ms"),
+    ("speedup", "speedup"),
 )
 _RIGHT_ALIGNED = {
     "batch",
@@ -64,11 +64,15 @@ _RIGHT_ALIGNED = {
     "warmup_ms",
     "rep_ms",
     "median_ms",
+    "latency_base",
+    "speedup",
 }
 
 
 def _display_value(key: str, value: object) -> str:
-    if key == "median_ms":
+    if value is None:
+        return "-"
+    if key in {"median_ms", "latency_base", "speedup"}:
         return f"{float(value):.4f}"
     return str(value)
 
@@ -118,89 +122,77 @@ def _register_benchmark_summary(request):
     plugin_name = "infllmv2-benchmark-summary"
     if not request.config.pluginmanager.hasplugin(plugin_name):
         request.config.pluginmanager.register(_BenchmarkSummaryPlugin(), plugin_name)
-    yield
 
 
-@dataclass(frozen=True)
-class AttentionCase:
-    name: str
-    batch: int
-    q_length: int
-    kv_length: int
-    head_dim: int
-    dense: bool = False
+def _case(name, batch, q_length, kv_length, head_dim):
+    return dict(case=name, batch=batch, q_length=q_length, kv_length=kv_length, head_dim=head_dim)
 
 
-@dataclass(frozen=True)
-class DecodeCase:
-    name: str
-    batch: int
-    kv_length: int
-    head_dim: int
+PREFILL_CASES = [
+    _case("dense-1x1024-d64", 1, 1024, 1024, 64),
+    *[_case(f"full-1x{length}-d{dim}", 1, length, length, dim)
+      for length in (8192, 32768, 65536) for dim in (64, 128)],
+    _case("chunk-1x128x16384-d64", 1, 128, 16384, 64),
+    _case("chunk-1x128x65536-d128", 1, 128, 65536, 128),
+]
+DECODE_CASES = [
+    _case(f"decode-{batch}x{length}-d{dim}", batch, 1, length, dim)
+    for batch, length in ((1, 8192), (1, 65536), (8, 32768))
+    for dim in (64, 128)
+]
 
 
-PREFILL_CASES = (
-    AttentionCase("dense-1x1024-d64", 1, 1024, 1024, 64, True),
-    AttentionCase("full-1x8192-d64", 1, 8192, 8192, 64),
-    AttentionCase("full-1x8192-d128", 1, 8192, 8192, 128),
-    AttentionCase("full-1x32768-d64", 1, 32768, 32768, 64),
-    AttentionCase("full-1x32768-d128", 1, 32768, 32768, 128),
-    AttentionCase("full-1x65536-d64", 1, 65536, 65536, 64),
-    AttentionCase("full-1x65536-d128", 1, 65536, 65536, 128),
-    AttentionCase("chunk-1x128x16384-d64", 1, 128, 16384, 64),
-    AttentionCase("chunk-1x128x65536-d128", 1, 128, 65536, 128),
-)
+def _packed_inputs(case):
+    device = test_backend.device
+    generator = torch.Generator(device=device).manual_seed(31)
+    batch, dim = case["batch"], case["head_dim"]
+    q_length, kv_length = case["q_length"], case["kv_length"]
 
-BACKWARD_CASES = (
-    AttentionCase("backward-1x128x8192-d64", 1, 128, 8192, 64),
-    AttentionCase("backward-1x128x8192-d128", 1, 128, 8192, 128),
-)
+    def tensor(length, heads):
+        return torch.randn((batch * length, heads, dim), generator=generator,
+                           dtype=torch.bfloat16, device=device)
 
-DECODE_CASES = (
-    DecodeCase("decode-1x8192-d64", 1, 8192, 64),
-    DecodeCase("decode-1x8192-d128", 1, 8192, 128),
-    DecodeCase("decode-1x65536-d64", 1, 65536, 64),
-    DecodeCase("decode-1x65536-d128", 1, 65536, 128),
-    DecodeCase("decode-8x32768-d64", 8, 32768, 64),
-    DecodeCase("decode-8x32768-d128", 8, 32768, 128),
-)
+    offsets = torch.arange(batch + 1, dtype=torch.int32, device=device)
+    return (tensor(q_length, 32), tensor(kv_length, 2), tensor(kv_length, 2),
+            offsets * q_length, offsets * kv_length, q_length, kv_length)
 
 
-def _packed_data(
-    batch: int,
-    q_length: int,
-    kv_length: int,
-    head_dim: int,
-    *,
-    requires_grad: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    generator = torch.Generator(device=test_backend.device)
-    generator.manual_seed(31)
-    q = torch.randn(
-        (batch * q_length, 32, head_dim),
-        generator=generator,
-        device=test_backend.device,
-        dtype=torch.bfloat16,
-    ).requires_grad_(requires_grad)
-    k = torch.randn(
-        (batch * kv_length, 2, head_dim),
-        generator=generator,
-        device=test_backend.device,
-        dtype=torch.bfloat16,
-    ).requires_grad_(requires_grad)
-    v = torch.randn(
-        (batch * kv_length, 2, head_dim),
-        generator=generator,
-        device=test_backend.device,
-        dtype=torch.bfloat16,
-    ).requires_grad_(requires_grad)
-    cu_q = torch.arange(batch + 1, device=test_backend.device, dtype=torch.int32) * q_length
-    cu_k = torch.arange(batch + 1, device=test_backend.device, dtype=torch.int32) * kv_length
-    return q, k, v, cu_q, cu_k
+def _official_forward(attention, stage1, pool, q, k, v, cu_q, cu_k, q_length, kv_length, *, dense_len):
+    """Raw packed Q/K/V to output for the equal-length sequences in each benchmark case."""
+    if kv_length < dense_len:
+        return attention(q, k, v, cu_q, cu_k, q_length, kv_length, causal=True)
+
+    batch = cu_k.numel() - 1
+    keys = k.reshape(batch, kv_length, *k.shape[1:])
+    offsets = torch.arange(batch + 1, dtype=torch.int32, device=k.device)
+
+    def compress(window, stride):
+        # Sliding means stay within each sequence, including in batched decode.
+        pooled = keys.unfold(1, window, stride).mean(dim=-1)
+        length = pooled.size(1)
+        return pooled.flatten(0, 1).contiguous(), offsets * length, length
+
+    k1, cu_k1, len_k1 = compress(32, 16)
+    k2, cu_k2, _ = compress(128, 64)
+    causal = q_length > 1
+    scores = stage1(q, k1, k2, cu_q, cu_k1, cu_k2, q_length, len_k1, causal=causal)
+    # Stage 1 right-aligns causal Q against compressed K. Pooling and the
+    # block mask need the same suffix offset, expressed in raw KV tokens.
+    prefix = cu_k.diff() - cu_q.diff()
+    block_scores = pool(
+        scores[:, :q.size(0), :].contiguous(), cu_q, cu_k1, prefix, q_length, len_k1,
+        local_blocks=32, init_blocks=1, block_size=64, stride=16,
+    )
+    q_pos = prefix[:, None] + torch.arange(q_length, dtype=torch.int32, device=q.device)
+    last_block = q_pos.flatten() // 64
+    indices = block_scores.topk(min(64, block_scores.size(-1)), dim=-1).indices
+    indices = indices.sort(dim=-1).values
+    topk_idx = indices.masked_fill(indices > last_block[None, :, None], -1).to(torch.int32)
+    return attention(q, k, v, cu_q, cu_k, q_length, kv_length, causal=causal, topk_idx=topk_idx)
 
 
 def _measure(fn: Callable[[], object]) -> float:
-    return float(
+    latency = float(
         test_backend.do_bench(
             fn,
             warmup=WARMUP_MS,
@@ -208,6 +200,8 @@ def _measure(fn: Callable[[], object]) -> float:
             return_mode="median",
         )
     )
+    assert latency > 0
+    return latency
 
 
 def _check_output(output: torch.Tensor, expected_shape: tuple[int, ...]) -> None:
@@ -220,174 +214,116 @@ def _check_output(output: torch.Tensor, expected_shape: tuple[int, ...]) -> None
 def _report(
     record_property,
     *,
-    operator: str,
-    case: str,
+    case: dict,
     mode: str,
-    batch: int,
-    q_length: int,
-    kv_length: int,
-    head_dim: int,
     median_ms: float,
+    latency_base: float | None = None,
 ) -> None:
+    speedup = latency_base / median_ms if latency_base is not None else None
     fields = {
-        "operator": operator,
-        "case": case,
+        **case,
+        "operator": OP_NAME,
         "mode": mode,
-        "batch": batch,
-        "q_length": q_length,
-        "kv_length": kv_length,
-        "head_dim": head_dim,
         "dtype": "bfloat16",
         "warmup_ms": WARMUP_MS,
         "rep_ms": REP_MS,
         "median_ms": median_ms,
+        "latency_base": latency_base,
+        "speedup": speedup,
     }
     _RESULTS.append(fields)
     record_benchmark_result(
         record_property,
-        op_name=operator,
+        op_name=OP_NAME,
         dtype="torch.bfloat16",
         mode=mode,
         result=[
             benchmark_metric(
-                shape_detail={
-                    "case": case,
-                    "batch": batch,
-                    "q_length": q_length,
-                    "kv_length": kv_length,
-                    "head_dim": head_dim,
-                },
+                shape_detail={**case, "measurement_scope": "end_to_end"} if mode != "forward_backward" else case,
                 latency=median_ms,
+                latency_base=latency_base,
+                speedup=speedup,
             )
         ],
-        baseline="none",
+        baseline="infllm_v2" if latency_base is not None else None,
+        measurement_scope="end_to_end" if mode != "forward_backward" else mode,
         warmup_ms=WARMUP_MS,
         rep_ms=REP_MS,
+        **({"native_baseline_skip_reason": INFLLMV2_IMPORT_ERROR}
+           if mode != "forward_backward" and INFLLMV2_IMPORT_ERROR else {}),
+    )
+
+
+def _run_forward_case(case, mode, record_property):
+    args = _packed_inputs(case)
+    q, k, v, cu_q, cu_k, q_length, kv_length = args
+    # The dense control case is the only KV length below this threshold.
+    config = InfLLMV2Config(topk=64, dense_len=kv_length + 1 if kv_length == 1024 else 8192)
+
+    def forward():
+        if mode == "decode":
+            return infllmv2_attention(q, k, v, cu_k, kv_length, stage="decode", config=config)
+        return infllmv2_attention(*args, config=config)
+
+    output = forward()
+    _check_output(output, q.shape)
+    latency = _measure(forward)
+
+    latency_base = None
+    if infllmv2_attn_varlen_func is not None:
+        def reference():
+            return _official_forward(
+                infllmv2_attn_varlen_func, infllmv2_attn_stage1, max_pooling_1d_varlen,
+                *args, dense_len=config.dense_len,
+            )
+
+        torch.testing.assert_close(output, reference(), atol=4e-2, rtol=4e-2)
+        latency_base = _measure(reference)
+
+    _report(
+        record_property,
+        case=case,
+        mode=mode,
+        median_ms=latency,
+        latency_base=latency_base,
     )
 
 
 @pytest.mark.infllmv2_attention
-@pytest.mark.parametrize("case", PREFILL_CASES, ids=lambda case: case.name)
+@pytest.mark.parametrize("case", PREFILL_CASES, ids=lambda case: case["case"])
 @pytest.mark.skipif(not test_backend.supports_operator("infllmv2_attention"), reason=test_backend.skip_reason("infllmv2_attention"))
-def test_infllmv2_attention_benchmark(
-    case: AttentionCase, record_property
-) -> None:
-    q, k, v, cu_q, cu_k = _packed_data(
-        case.batch, case.q_length, case.kv_length, case.head_dim
-    )
-    config = InfLLMV2Config(
-        topk=64,
-        dense_len=case.kv_length + 1 if case.dense else 8192,
-    )
-
-    def forward() -> torch.Tensor:
-        return infllmv2_attention(
-            q,
-            k,
-            v,
-            cu_q,
-            cu_k,
-            case.q_length,
-            case.kv_length,
-            config=config,
-        )
-
-    output = forward()
-    _check_output(output, q.shape)
-    median_ms = _measure(forward)
-    assert median_ms > 0
-    _report(
-        record_property,
-        operator="infllmv2_attention",
-        case=case.name,
-        mode="prefill",
-        batch=case.batch,
-        q_length=case.q_length,
-        kv_length=case.kv_length,
-        head_dim=case.head_dim,
-        median_ms=median_ms,
-    )
+def test_infllmv2_attention_benchmark(case, record_property):
+    _run_forward_case(case, "prefill", record_property)
 
 
-@pytest.mark.parametrize("case", BACKWARD_CASES, ids=lambda case: case.name)
+@pytest.mark.parametrize("head_dim", [64, 128], ids=lambda d: f"backward-1x128x8192-d{d}")
 @pytest.mark.skipif(not test_backend.supports_operator("infllmv2_attention"), reason=test_backend.skip_reason("infllmv2_attention"))
-def test_infllmv2_attention_backward_benchmark(
-    case: AttentionCase, record_property
-) -> None:
-    q, k, v, cu_q, cu_k = _packed_data(
-        case.batch,
-        case.q_length,
-        case.kv_length,
-        case.head_dim,
-        requires_grad=True,
-    )
+def test_infllmv2_attention_backward_benchmark(head_dim, record_property) -> None:
+    case = _case(f"backward-1x128x8192-d{head_dim}", 1, 128, 8192, head_dim)
+    args = _packed_inputs(case)
+    q, k, v = args[:3]
+    for tensor in (q, k, v):
+        tensor.requires_grad_()
     grad = torch.randn_like(q)
     config = InfLLMV2Config(topk=64, dense_len=8192)
 
     def forward_backward():
-        output = infllmv2_attention(
-            q,
-            k,
-            v,
-            cu_q,
-            cu_k,
-            case.q_length,
-            case.kv_length,
-            config=config,
-        )
+        output = infllmv2_attention(*args, config=config)
         return torch.autograd.grad(output, (q, k, v), grad)
 
     grads = forward_backward()
     assert all(torch.isfinite(tensor.reshape(-1)[:: max(1, tensor.numel() // 1024)]).all() for tensor in grads)
     median_ms = _measure(forward_backward)
-    assert median_ms > 0
     _report(
         record_property,
-        operator="infllmv2_attention",
-        case=case.name,
+        case=case,
         mode="forward_backward",
-        batch=case.batch,
-        q_length=case.q_length,
-        kv_length=case.kv_length,
-        head_dim=case.head_dim,
         median_ms=median_ms,
     )
 
 
 @pytest.mark.infllmv2_attention
-@pytest.mark.parametrize("case", DECODE_CASES, ids=lambda case: case.name)
+@pytest.mark.parametrize("case", DECODE_CASES, ids=lambda case: case["case"])
 @pytest.mark.skipif(not test_backend.supports_operator("infllmv2_decode"), reason=test_backend.skip_reason("infllmv2_decode"))
-def test_infllmv2_decode_benchmark(
-    case: DecodeCase, record_property
-) -> None:
-    q, k, v, _, cu_k = _packed_data(
-        case.batch, 1, case.kv_length, case.head_dim
-    )
-    config = InfLLMV2Config(topk=64, dense_len=8192)
-
-    def forward() -> torch.Tensor:
-        return infllmv2_attention(
-            q,
-            k,
-            v,
-            cu_k,
-            case.kv_length,
-            stage="decode",
-            config=config,
-        )
-
-    output = forward()
-    _check_output(output, q.shape)
-    median_ms = _measure(forward)
-    assert median_ms > 0
-    _report(
-        record_property,
-        operator="infllmv2_attention",
-        case=case.name,
-        mode="decode",
-        batch=case.batch,
-        q_length=1,
-        kv_length=case.kv_length,
-        head_dim=case.head_dim,
-        median_ms=median_ms,
-    )
+def test_infllmv2_decode_benchmark(case, record_property):
+    _run_forward_case(case, "decode", record_property)
