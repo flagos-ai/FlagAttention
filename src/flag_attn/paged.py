@@ -390,6 +390,11 @@ def _paged_attn_v2_reduce_kernel(
         tl.arange(0, QUERY_GROUP_SIZE)[:, None] * HEAD_SIZE
         + tl.arange(0, HEAD_SIZE)[None, :]
     )
+    # Use the reduction tile's coordinates for both temp reads and output writes.
+    out_group_offset = (
+        (group_head_offset // HEAD_SIZE) * stride_o1
+        + (group_head_offset % HEAD_SIZE) * stride_o2
+    )
     if num_partitions == 1:
         tmp_out_offset = (
             seq_idx * NUM_KV_HEADS + kv_head_idx
@@ -399,8 +404,7 @@ def _paged_attn_v2_reduce_kernel(
         out_offset = (
             seq_idx * stride_o0
             + kv_head_idx * QUERY_GROUP_SIZE * stride_o1
-            + tl.arange(0, QUERY_GROUP_SIZE)[:, None] * stride_o1
-            + tl.arange(0, HEAD_SIZE)[None, :] * stride_o2
+            + out_group_offset
         )
         tl.store(out_ptr + out_offset, tmp_out)
         return
@@ -445,7 +449,6 @@ def _paged_attn_v2_reduce_kernel(
     out_offset = (
         seq_idx * stride_o0
         + kv_head_idx * QUERY_GROUP_SIZE * stride_o1
-        + tl.arange(0, QUERY_GROUP_SIZE)[:, None] * stride_o1
-        + tl.arange(0, HEAD_SIZE)[None, :] * stride_o2
+        + out_group_offset
     )
     tl.store(out_ptr + out_offset, out)
