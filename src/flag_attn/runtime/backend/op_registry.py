@@ -57,6 +57,8 @@ def resolve_operator(
     facades resolve each primitive separately, preserving their controls.
     Unknown symbols and dependency errors in declared overrides propagate.
     """
+    if os.environ.get("FLAG_ATTN_FORCE_GENERIC", "0") == "1":
+        vendor = "generic"
     # Set before importing public operators; useful for validating portable
     # implementations on a device that also has optimized kernels.
     if os.environ.get("FLAG_ATTN_FORCE_GENERIC", "0").lower() in {"1", "true", "yes", "on"}:

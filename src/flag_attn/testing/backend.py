@@ -33,6 +33,9 @@ _CUDA_GENERIC_OPERATORS = {
     "parallax_attn_with_kvcache",
     "parallel_wall_attn",
     "log_linear_attn",
+    "minimax_m3_sparse_attn",
+    "minimax_m3_sparse_attn_decode",
+    "minimax_m3_index_topk",
     "parallel_forgetting_attn",
 }
 

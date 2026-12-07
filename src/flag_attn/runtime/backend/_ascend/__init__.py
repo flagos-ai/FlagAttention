@@ -16,6 +16,7 @@ _OPERATOR_EXPORTS = {
     ),
     "chunk_gdn2": (".gdn2", "chunk_gdn2"),
     "diffkv_attention": (".diffkv.api", "diffkv_attention"),
+    "inkling_fa4_rel_attention": (".inkling_fa4.api", "inkling_fa4_rel_attention"),
     "parallel_moba": (".FLA.moba.parallel", "parallel_moba"),
     "chunk_gla": (".FLA.gated_linear_attention.api", "chunk_gla"),
     "parallel_parallax": (".parallax", "parallel_parallax"),
@@ -37,6 +38,7 @@ _OPERATOR_EXPORTS = {
     "sage_attention": (".attn_qk_int8_per_block", "forward"),
     "sage_attention_forward": (".attn_qk_int8_per_block", "forward"),
     "sage_attention_per_block_int8": (".ops", "quant_per_block_int8"),
+    "parallel_wall_attn": (".FLA.wall_attn.api", "parallel_wall_attn"),
 }
 
 __all__ = sorted(_OPERATOR_EXPORTS)

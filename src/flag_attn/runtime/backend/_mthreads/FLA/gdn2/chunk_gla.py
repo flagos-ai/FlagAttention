@@ -461,26 +461,14 @@ def chunk_gla_fwd_kernel_o(
 
 if HAS_TLE:
     _fwd_configs = [
-        # ======================================================================
-        # 第一梯队：轻量级 (BK=32, B_VCHUNK=1)
-        # SRAM 占用极小 (约 88KB 以内)，流水线可以开到 3 或 4，榨干计算单元
-        # ======================================================================
         triton.Config({"BK": 32, "BV": 64, "B_VCHUNK": 1}, num_warps=4, num_stages=3),
         triton.Config({"BK": 32, "BV": 64, "B_VCHUNK": 1}, num_warps=8, num_stages=3),
         triton.Config({"BK": 32, "BV": 64, "B_VCHUNK": 1}, num_warps=4, num_stages=4),
         triton.Config({"BK": 32, "BV": 64, "B_VCHUNK": 1}, num_warps=8, num_stages=4),
-        # ======================================================================
-        # 第二梯队：中量级 (BK=64, BV=64, B_VCHUNK=1)
-        # 读写带宽与计算量最均衡，SRAM 占用适中，最高开到 stage=3
-        # ======================================================================
         triton.Config({"BK": 64, "BV": 64, "B_VCHUNK": 1}, num_warps=4, num_stages=2),
         triton.Config({"BK": 64, "BV": 64, "B_VCHUNK": 1}, num_warps=8, num_stages=2),
         triton.Config({"BK": 64, "BV": 64, "B_VCHUNK": 1}, num_warps=8, num_stages=3),
         triton.Config({"BK": 64, "BV": 64, "B_VCHUNK": 1}, num_warps=8, num_stages=4),
-        # ======================================================================
-        # 第三梯队：重装激进级 (BV=128 或 B_VCHUNK=2)
-        # 大步幅吞吐！SRAM 逼近 140KB。为了防止溢出和内核 if 崩溃，强制 num_stages=2
-        # ======================================================================
         triton.Config({"BK": 32, "BV": 32, "B_VCHUNK": 4}, num_warps=8, num_stages=2),
         triton.Config({"BK": 32, "BV": 64, "B_VCHUNK": 2}, num_warps=4, num_stages=2),
         triton.Config({"BK": 32, "BV": 64, "B_VCHUNK": 2}, num_warps=8, num_stages=2),

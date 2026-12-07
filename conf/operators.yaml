@@ -114,7 +114,7 @@ ops:
       - alpha: 'unreleased'
     tests:
       - tests/flag_attn/test_gdn2.py
-    benchmark: benchmark/test_gdn2_benchmark.py
+    benchmark: benchmark/test_gdn2.py
   - id: chunk_gla
     description: Run fixed-length, state-v-first, and variable-length chunked gated linear attention.
     for:
