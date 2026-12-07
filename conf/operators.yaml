@@ -26,8 +26,8 @@ ops:
     stages:
       - alpha: 'unreleased'
     tests:
-      - tests/flag_attn/test_gated_delta_rule.py
-    benchmark: benchmark/test_gated_delta_rule_benchmark.py
+      - tests/flag_attn/test_fused_recurrent_packed_decode.py
+    benchmark: benchmark/test_fused_recurrent_packed_decode_benchmark.py
   - id: fused_recurrent_gated_delta_rule_fwd
     description: TLE scalar GDN inference recurrence with indexed state snapshots on NVIDIA GPUs.
     for:
@@ -41,8 +41,8 @@ ops:
     stages:
       - alpha: 'unreleased'
     tests:
-      - tests/flag_attn/test_gated_delta_rule.py
-    benchmark: benchmark/test_gated_delta_rule_benchmark.py
+      - tests/flag_attn/test_fused_recurrent_gated_delta_rule.py
+    benchmark: benchmark/test_fused_recurrent_gated_delta_rule_benchmark.py
   - id: parallel_wall_attn
     description: Run Wall-Attention correctness and performance tests on the selected backend.
     for:
