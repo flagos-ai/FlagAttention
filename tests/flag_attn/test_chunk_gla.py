@@ -25,7 +25,6 @@ import functools
 import inspect
 import inspect as _inspect
 import os
-import os as _os
 
 import pytest
 import torch
@@ -49,7 +48,7 @@ def exp(x):
 # --- From fla/utils.py: autotune_cache_kwargs ---
 if "cache_results" in _inspect.signature(triton.autotune).parameters:
     _autotune_cache_kwargs = {
-        "cache_results": _os.getenv("FLA_CACHE_RESULTS", "1") == "1"
+        "cache_results": os.getenv("FLA_CACHE_RESULTS", "1") == "1"
     }
 else:
     _autotune_cache_kwargs = {}
@@ -897,6 +896,11 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _ieee_dot_precision(monkeypatch):
+    monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _compat_prepare_chunk_indices_kwarg():
     sig = inspect.signature(_prepare_chunk_indices)
@@ -956,7 +960,6 @@ def _assert_close(name, actual, expected, ratio, err_atol=1e-6):
 )
 def test_chunk(B, T, H, D, dtype, gate_logit_normalizer):
     torch.manual_seed(42)
-    os.environ["TRITON_F32_DEFAULT"] = "ieee"
     device = torch.device(test_backend.device)
 
     q = torch.rand(B, T, H, D, dtype=dtype, device=device).requires_grad_()
@@ -1021,7 +1024,6 @@ def test_chunk(B, T, H, D, dtype, gate_logit_normalizer):
 )
 def test_chunk_state_v_first(B, T, H, D, dtype):
     torch.manual_seed(42)
-    os.environ["TRITON_F32_DEFAULT"] = "ieee"
     device = torch.device(test_backend.device)
 
     q = torch.rand(B, T, H, D, dtype=dtype, device=device)
@@ -1085,7 +1087,6 @@ def test_chunk_state_v_first(B, T, H, D, dtype):
 )
 def test_chunk_varlen(H, D, cu_seqlens, dtype):
     torch.manual_seed(42)
-    os.environ["TRITON_F32_DEFAULT"] = "ieee"
     device = torch.device(test_backend.device)
 
     N = len(cu_seqlens) - 1
