@@ -173,5 +173,7 @@ def test_gka_benchmark(record_property) -> None:
     run_benchmark(["--mode", "prefill"], record_property)
 
 
-if __name__ == "__main__":
-    run_benchmark()
+@pytest.mark.chunk_gka
+@pytest.mark.skipif(not test_backend.supports_operator("chunk_gka"), reason=test_backend.skip_reason("chunk_gka"))
+def test_gka_decode_benchmark(record_property) -> None:
+    run_benchmark(["--mode", "decode"], record_property)
