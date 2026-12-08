@@ -18,6 +18,7 @@ _OPERATOR_EXPORTS = {
     "diffkv_attention": (".diffkv.api", "diffkv_attention"),
     "inkling_fa4_rel_attention": (".inkling_fa4.api", "inkling_fa4_rel_attention"),
     "parallel_moba": (".FLA.moba.parallel", "parallel_moba"),
+    "parallel_path_attn": (".FLA.path_attn.parallel", "parallel_path_attn"),
     "chunk_gla": (".FLA.gated_linear_attention.api", "chunk_gla"),
     "parallel_parallax": (".parallax", "parallel_parallax"),
     "parallax_decode": (".parallax", "parallax_decode"),

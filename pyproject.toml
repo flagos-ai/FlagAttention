@@ -117,6 +117,7 @@ markers = [
     "parallel_moba: parallel MoBA tests and benchmarks",
     "parallel_nsa: native sparse attention selection, compression, and full pipeline",
     "parallel_wall_attn: Wall-Attention correctness and performance tests",
+    "parallel_path_attn: PaTH Attention correctness and performance tests",
     "sage_attention: SageAttention tests and benchmarks",
     "gpu: requires CUDA GPU",
     "performance: performance benchmark",
