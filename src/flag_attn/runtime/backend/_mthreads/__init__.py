@@ -20,6 +20,8 @@ import importlib
 
 _OPERATOR_EXPORTS = {
     "SPARSE_BLOCK_SIZE": (".minimax_sparse_attention.index_topk", "SPARSE_BLOCK_SIZE"),
+    "chunk_gated_delta_rule": (".FLA.gated_delta_rule", "chunk_gated_delta_rule"),
+    "chunk_gated_delta_rule_fwd": (".FLA.gated_delta_rule", "chunk_gated_delta_rule_fwd"),
     "chunk_gdn2": (".FLA.gdn2", "chunk_gdn2"),
     "chunk_gla": (".FLA.gla", "chunk_gla"),
     "chunk_kda": (".FLA.kda", "chunk_kda"),
