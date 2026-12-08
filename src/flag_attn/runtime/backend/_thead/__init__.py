@@ -19,6 +19,7 @@ from __future__ import annotations
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "fused_attnres": (".FLA.attnres", "fused_attnres"),
     "diffkv_attention": (".diffkv.diffkv_attention", "diffkv_attention"),
     "chunk_gated_delta_rule": (".FLA.gated_delta_rule", "chunk_gated_delta_rule"),
     "fused_recurrent_gated_delta_rule_fwd": (
