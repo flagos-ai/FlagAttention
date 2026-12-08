@@ -4,6 +4,13 @@
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "SPARSE_BLOCK_SIZE": (".msa", "SPARSE_BLOCK_SIZE"),
+    "minimax_m3_index_score": (".msa", "minimax_m3_index_score"),
+    "minimax_m3_index_topk": (".msa", "minimax_m3_index_topk"),
+    "minimax_m3_index_decode_score": (".msa", "minimax_m3_index_decode_score"),
+    "minimax_m3_index_decode": (".msa", "minimax_m3_index_decode"),
+    "minimax_m3_sparse_attn": (".msa", "minimax_m3_sparse_attn"),
+    "minimax_m3_sparse_attn_decode": (".msa", "minimax_m3_sparse_attn_decode"),
     "chunk_gated_delta_rule": (".FLA.gated_delta_rule.api", "chunk_gated_delta_rule"),
     "chunk_gated_delta_rule_fwd": (".FLA.gated_delta_rule.chunk", "chunk_gated_delta_rule_fwd"),
     "fused_recurrent_gated_delta_rule_fwd": (
