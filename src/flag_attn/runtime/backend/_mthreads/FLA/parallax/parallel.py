@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
@@ -24,11 +26,6 @@ def exp2(x):
     return tl.math.exp2(x.to(tl.float32))
 
 
-@triton.heuristics(
-    {
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-    }
-)
 @triton.jit(do_not_specialize=["T"])
 def parallel_parallax_fwd_kernel(
     q,
@@ -36,31 +33,36 @@ def parallel_parallax_fwd_kernel(
     k,
     v,
     o,
-    barv,
-    d1,
-    bart,
-    m,
+    stats,
     scale,
-    cu_seqlens,
-    chunk_indices,
+    varlen,
     T,
-    HQ: tl.constexpr,
-    H: tl.constexpr,
-    G: tl.constexpr,
-    K: tl.constexpr,
-    BK: tl.constexpr,
+    HEAD_SHAPE: tl.constexpr,
+    BLOCK_SHAPE: tl.constexpr,
     WINDOW_SIZE_LEFT: tl.constexpr,
-    BT: tl.constexpr,
-    BS: tl.constexpr,
     FULL_TILES: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-    SAVE_STATS: tl.constexpr = True,
+    LONG_CONTEXT: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1)
+    HQ: tl.constexpr = HEAD_SHAPE[0]
+    H: tl.constexpr = HEAD_SHAPE[1]
+    K: tl.constexpr = HEAD_SHAPE[2]
+    G: tl.constexpr = HQ // H
+    BT: tl.constexpr = BLOCK_SHAPE[0]
+    BK: tl.constexpr = BLOCK_SHAPE[1]
+    BS: tl.constexpr = BT
+    IS_VARLEN: tl.constexpr = varlen is not None
+    SAVE_STATS: tl.constexpr = stats is not None
+    if LONG_CONTEXT:
+        # Schedule the longest causal tiles first, across all heads in each wave.
+        i_bh = tl.program_id(0)
+        i_t = (tl.num_programs(1) - 1 - tl.program_id(1)).to(tl.int64)
+    else:
+        i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1)
     i_b, i_hq = i_bh // HQ, i_bh % HQ
     i_h = i_hq // G
 
     if IS_VARLEN:
+        cu_seqlens, chunk_indices = varlen
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
@@ -95,10 +97,12 @@ def parallel_parallax_fwd_kernel(
     p_q = q + (bos * HQ + i_hq) * K + row_indices[:, None] * (HQ * K) + o_k[None, :]
     p_r = r + (bos * HQ + i_hq) * K + row_indices[:, None] * (HQ * K) + o_k[None, :]
     p_o = o + (bos * HQ + i_hq) * K + row_indices[:, None] * (HQ * K) + o_k[None, :]
-    p_barv = barv + (bos * HQ + i_hq) * K + row_indices[:, None] * (HQ * K) + o_k[None, :]
-    p_d1 = d1 + bos * HQ + i_hq + row_indices[:, None] * HQ
-    p_bart = bart + bos * HQ + i_hq + row_indices[:, None] * HQ
-    p_m = m + bos * HQ + i_hq + row_indices[:, None] * HQ
+    if SAVE_STATS:
+        barv, d1, bart, m = stats
+        p_barv = barv + (bos * HQ + i_hq) * K + row_indices[:, None] * (HQ * K) + o_k[None, :]
+        p_d1 = d1 + bos * HQ + i_hq + row_indices[:, None] * HQ
+        p_bart = bart + bos * HQ + i_hq + row_indices[:, None] * HQ
+        p_m = m + bos * HQ + i_hq + row_indices[:, None] * HQ
 
     b_q = tl.load(p_q, mask=m_qk, other=0.0)
     b_r = tl.load(p_r, mask=m_qk, other=0.0)
@@ -149,6 +153,9 @@ def parallel_parallax_fwd_kernel(
         b_k = tl.load(p_k, mask=m_kv, other=0.0)
         b_v = tl.load(p_v, mask=m_kv, other=0.0)
         qk = tl.dot(b_q, tl.trans(b_k), out_dtype=tl.float32) * scale_log2
+        # Issue the independent R-K product before the softmax reductions.
+        if LONG_CONTEXT:
+            rk = tl.dot(b_r, tl.trans(b_k), out_dtype=tl.float32)
         m_new = tl.maximum(m_acc, tl.max(qk, axis=1, keep_dims=True))
         safe_m = tl.where(m_new == -float("inf"), 0.0, m_new)
         alpha = exp2(m_acc - safe_m)
@@ -156,7 +163,8 @@ def parallel_parallax_fwd_kernel(
         d1_acc = alpha * d1_acc + tl.sum(w, axis=1, keep_dims=True)
         barv_acc = alpha * barv_acc
         barv_acc = tl.dot(w.to(b_v.dtype), b_v, out_dtype=tl.float32, acc=barv_acc)
-        rk = tl.dot(b_r, tl.trans(b_k), out_dtype=tl.float32)
+        if not LONG_CONTEXT:
+            rk = tl.dot(b_r, tl.trans(b_k), out_dtype=tl.float32)
         wr = w * rk
         d2_acc = alpha * d2_acc + tl.sum(wr, axis=1, keep_dims=True)
         Rv_acc = alpha * Rv_acc
@@ -182,6 +190,8 @@ def parallel_parallax_fwd_kernel(
             mask = (row_indices[:, None] >= col_indices[None, :]) & row_mask & (FULL_TILES | (col_indices[None, :] < T))
         qk = tl.dot(b_q, tl.trans(b_k), out_dtype=tl.float32) * scale_log2
         qk = tl.where(mask, qk, -float("inf"))
+        if LONG_CONTEXT:
+            rk = tl.dot(b_r, tl.trans(b_k), out_dtype=tl.float32)
         m_new = tl.maximum(m_acc, tl.max(qk, axis=1, keep_dims=True))
         safe_m = tl.where(m_new == -float("inf"), 0.0, m_new)
         alpha = exp2(m_acc - safe_m)
@@ -189,7 +199,8 @@ def parallel_parallax_fwd_kernel(
         d1_acc = alpha * d1_acc + tl.sum(w, axis=1, keep_dims=True)
         barv_acc = alpha * barv_acc
         barv_acc = tl.dot(w.to(b_v.dtype), b_v, out_dtype=tl.float32, acc=barv_acc)
-        rk = tl.dot(b_r, tl.trans(b_k), out_dtype=tl.float32)
+        if not LONG_CONTEXT:
+            rk = tl.dot(b_r, tl.trans(b_k), out_dtype=tl.float32)
         wr = w * rk
         d2_acc = alpha * d2_acc + tl.sum(wr, axis=1, keep_dims=True)
         Rv_acc = alpha * Rv_acc
@@ -583,6 +594,9 @@ def parallel_parallax_bwd_kernel_dkv(
         gl = p * (a - b_t + bart_minus_rk * delta) * scale
         gu = -p * delta
         grad_k_acc = _accumulate_kv(gl, b_q, grad_k_acc, FEATURE_MAJOR)
+        if FEATURE_MAJOR:
+            # Finish all warps' SQMMA reads before reusing the Q tile's shared memory for gu.
+            tl.debug_barrier()
         grad_k_acc = _accumulate_kv(gu, b_r, grad_k_acc, FEATURE_MAJOR)
         weights = p * (1 + bart_minus_rk)
         grad_v_acc = _accumulate_kv(weights, grad_o_tile, grad_v_acc, FEATURE_MAJOR)
@@ -660,6 +674,25 @@ def _block_t(head_dim: int) -> int:
     return 32 if head_dim > 128 else 64
 
 
+@lru_cache(maxsize=None)
+def _long_context_options(target):
+    if getattr(target, "arch", None) != 31:
+        return {}
+    make_backend = getattr(triton.compiler, "make_backend", None)
+    if make_backend is None:
+        return {}
+    parse_options = getattr(make_backend(target), "parse_options", None)
+    if parse_options is None:
+        return {}
+    options = parse_options({})
+    if not (hasattr(options, "exp2_native") and hasattr(options, "exp2_vector_width")):
+        return {}
+    kwargs = {"exp2_native": True, "exp2_vector_width": 4}
+    if hasattr(options, "enable_backend_opt"):
+        kwargs["enable_backend_opt"] = True
+    return kwargs
+
+
 def parallel_parallax_fwd(q, r, k, v, scale, cu_seqlens=None, chunk_indices=None, window_size_left=-1, save_stats=True):
     """Return output and FP32 statistics for dense or packed causal attention."""
     B, T, HQ, K = q.shape
@@ -668,22 +701,43 @@ def parallel_parallax_fwd(q, r, k, v, scale, cu_seqlens=None, chunk_indices=None
     BK = triton.next_power_of_2(K)
     if cu_seqlens is not None and chunk_indices is None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    grid = (len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT), B * HQ)
+    num_tiles = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
+    options = {}
+    # Keep the tile count within the grid Y limit after swapping axes.
+    if (
+        not save_stats
+        and cu_seqlens is None
+        and window_size_left < 0
+        and K == 128
+        and T >= 1024
+        and num_tiles <= 65535
+    ):
+        driver = getattr(triton.runtime.driver, "active", None)
+        get_target = getattr(driver, "get_current_target", None)
+        if get_target is not None:
+            options = _long_context_options(get_target())
+    long_context = bool(options)
+    grid = (B * HQ, num_tiles) if long_context else (num_tiles, B * HQ)
     o = torch.empty_like(q)
     if save_stats:
         barv = torch.empty_like(q)
         d1, bart, m = torch.empty((3, B, T, HQ), device=q.device, dtype=torch.float32).unbind(0)
+        stats = (barv, d1, bart, m)
     else:
-        barv = d1 = bart = m = None
+        stats = None
+    varlen = (cu_seqlens, chunk_indices) if cu_seqlens is not None else None
     parallel_parallax_fwd_kernel[grid](
-        q, r, k, v, o, barv if save_stats else q,
-        d1 if save_stats else q, bart if save_stats else q, m if save_stats else q,
-        scale, cu_seqlens, chunk_indices, T,
-        HQ=HQ, H=H, G=HQ // H, K=K, BK=BK, BT=BT, BS=BT, SAVE_STATS=save_stats,
+        q, r, k, v, o, stats, scale, varlen, T,
+        HEAD_SHAPE=(HQ, H, K),
+        BLOCK_SHAPE=(BT, BK),
+        LONG_CONTEXT=long_context,
+        WINDOW_SIZE_LEFT=window_size_left,
         FULL_TILES=cu_seqlens is None and T % BT == 0,
-        WINDOW_SIZE_LEFT=window_size_left, num_warps=4 if K > 128 else 8, num_stages=1,
+        num_warps=4 if K > 128 else 8,
+        num_stages=1,
+        **options,
     )
-    return o, barv, d1, bart, m
+    return (o, *stats) if save_stats else (o, None, None, None, None)
 
 
 def parallel_parallax_bwd(
