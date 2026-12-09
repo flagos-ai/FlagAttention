@@ -21,6 +21,7 @@ except ImportError:
 
 from ..chunk_h import chunk_bwd_dh, chunk_fwd_h
 from ..cumsum import chunk_local_cumsum
+from .chunk_fwd_bf16 import chunk_fwd_bf16
 from flag_attn.FLA.index import prepare_chunk_indices
 from flag_attn.utils import check_shared_mem, input_guard
 
@@ -1984,6 +1985,19 @@ def chunk_gla(
         *q.shape[:3],
         v.shape[-1],
     ), "v must be of shape (batch size, seq len, num of head, head dim)."
+    if (
+        cu_seqlens is None
+        and initial_state is None
+        and not output_final_state
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and g.dtype in (torch.bfloat16, torch.float32)
+        and q.shape == v.shape
+        and q.shape[-1] in (128, 256, 512)
+        and q.shape[1] >= 128
+        and q.shape[1] % 64 == 0
+        and (not torch.is_grad_enabled() or not any(x.requires_grad for x in (q, k, v, g)))
+    ):
+        return chunk_fwd_bf16(q, k, v, g, scale)
     o, final_state = ChunkGLAFunction.apply(
         q,
         k,

@@ -1138,3 +1138,25 @@ def test_chunk_varlen(H, D, cu_seqlens, dtype):
     _assert_close("dv", ref_dv, tri_dv, 0.005)
     _assert_close("dg", ref_dg, tri_dg, 0.005)
     _assert_close("dh0", ref_dh0, tri_dh0, 0.005)
+
+
+@pytest.mark.chunk_gla
+@pytest.mark.skipif(test_backend.runtime.device.vendor_name != "metax", reason="MetaX BF16 inference")
+@pytest.mark.parametrize(
+    "width,gate_scale,query_exp", [(128, 0.005, 0), (256, 1.0, 0), (512, 4.0, 0), (128, 1.0, 95)]
+)
+def test_dense_bf16_inference(width, gate_scale, query_exp):
+    torch.manual_seed(42)
+    shape = (2, 192, 2, width)
+    q, k, v, logits = [
+        torch.randn(shape, device=test_backend.device, dtype=torch.bfloat16) for _ in range(4)
+    ]
+    q *= 2.0**query_exp
+    k *= 2.0**-query_exp
+    g = F.logsigmoid(logits) * gate_scale
+    actual, final = chunk_gla(q, k, v, g)
+    # Evaluate the original per-token recurrence in FP32, including state
+    # carried across two chunk boundaries.
+    ref, _ = fused_recurrent_gla(q.float(), k.float(), v.float(), gk=g.float())
+    assert final is None
+    _assert_close("dense BF16 output", ref, actual.float(), 0.004)
