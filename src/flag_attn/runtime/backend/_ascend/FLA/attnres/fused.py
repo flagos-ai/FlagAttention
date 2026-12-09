@@ -19,19 +19,34 @@ stay separate tensors: a small int64 table of their base addresses is cast back
 to pointers in the kernel (a single source is read directly). The single-row
 kernel rotates two residual buffers to overlap the next source's load with the
 current arithmetic and folds the trailing RMSNorm into the softmax denominator.
-Wide row counts go through ``two_pass``, which scores with [BR, BDB] tiles and
-mixes in a second pass for better memory access.
+Wide row counts use the row-batched score and mixture kernels below, with
+separate passes for better memory access.
 """
 
 from __future__ import annotations
 
+import ctypes as _native_ctypes
+import hashlib as _native_hashlib
+import json as _native_json
+import math as _native_math
+import os as _native_os
+import shutil as _native_shutil
+import subprocess as _native_subprocess
+import tempfile as _native_tempfile
+import threading as _native_threading
 from collections.abc import Sequence
+from pathlib import Path as _NativePath
 
 import torch
 import triton
+import triton.experimental.tle as tle
+import triton.experimental.tle.language as tle_language
 import triton.language as tl
 
-from . import two_pass as _two_pass
+try:
+    from torch_npu._C import _npu_getCurrentRawStreamNoWait as _raw_stream
+except ImportError:
+    _raw_stream = None
 
 _INT32_MAX = 2**31 - 1
 
@@ -65,8 +80,9 @@ def _flat_1d(tensor: torch.Tensor) -> torch.Tensor:
 def _residual_ptr_table(flat_residuals: Sequence[torch.Tensor]) -> torch.Tensor:
     ptrs = tuple(residual.data_ptr() for residual in flat_residuals)
     device = flat_residuals[0].device
-    stream = torch.npu.current_stream(device)
-    key = (device, stream.npu_stream, ptrs)
+    stream_key = (_raw_stream(device.index) if _raw_stream is not None
+                  else torch.npu.current_stream(device).npu_stream)
+    key = (device, stream_key, ptrs)
     table = _PTR_TABLE_CACHE.get(key)
     if table is None:
         table = torch.tensor(list(ptrs), dtype=torch.int64, device=device)
@@ -74,6 +90,404 @@ def _residual_ptr_table(flat_residuals: Sequence[torch.Tensor]) -> torch.Tensor:
             _PTR_TABLE_CACHE.clear()
         _PTR_TABLE_CACHE[key] = table
     return table
+
+
+_PLANS: dict = {}
+
+
+_LAUNCHERS: dict = {}
+
+
+def _cached_launch(fn, grid, values, constants):
+    """Reuse compiled launch metadata, never tensor values or computed output.
+
+    Dtypes, scalar specializations, pointer alignment and device remain in the
+    key. Profiling/debug hooks and unsupported launchers use Triton's path.
+    """
+    args = (*values, *constants)
+    if _raw_stream is None:
+        return fn[grid](*args)
+    try:
+        runtime = triton.knobs.runtime
+        hooks = (getattr(runtime.launch_enter_hook, "calls", None)
+                 or getattr(runtime.launch_exit_hook, "calls", None)
+                 or getattr(runtime, "debug", False))
+    except AttributeError:
+        return fn[grid](*args)
+    if hooks:
+        return fn[grid](*args)
+    device = values[0].device.index
+    signature = tuple((a.dtype, a.data_ptr() & 15) if isinstance(a, torch.Tensor) else a
+                      for a in args)
+    key = (id(fn), device, grid, signature)
+    entry = _LAUNCHERS.get(key)
+    if entry is None:
+        kernel = fn[grid](*args)
+        if hasattr(kernel, "result"):
+            kernel = kernel.result()
+        try:
+            entry = (kernel.run.launch, kernel.function, kernel.packed_metadata)
+        except AttributeError:
+            return kernel
+        if len(_LAUNCHERS) >= 256:
+            _LAUNCHERS.clear()
+        _LAUNCHERS[key] = entry
+        return kernel
+    launch, function, packed = entry
+    launch(grid[0], grid[1] if len(grid) > 1 else 1,
+           grid[2] if len(grid) > 2 else 1, _raw_stream(device),
+           function, packed, None, None, None, *args)
+
+
+@triton.jit
+def _score_kernel(
+    query,
+    residual0,
+    residual_ptrs,
+    rms_weight,
+    logit,
+    N,
+    D: tl.constexpr,
+    BR: tl.constexpr,
+    BDB: tl.constexpr,
+    eps: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    groups = tl.cdiv(N, BR)
+    source = pid // groups
+    rows = (pid % groups) * BR + tl.arange(0, BR)
+    blocks = tl.arange(0, BDB)
+    residual_ptr = tl.cast(tl.load(residual_ptrs + source), residual0.dtype)
+    # Two [BR, BDB] tiles accumulate the products over the whole row and are
+    # reduced once per source; reducing per block instead costs one extra
+    # full-width op per block.
+    acc_square = tl.zeros([BR, BDB], tl.float32)
+    acc_dot = tl.zeros([BR, BDB], tl.float32)
+    for block in tl.range(0, D // BDB, num_stages=2):
+        cols = block * BDB + blocks
+        query_values = tl.load(query + cols).to(tl.float32)
+        weight_values = tl.load(rms_weight + cols).to(tl.float32)
+        query_weight = query_values * weight_values
+        offsets = rows[:, None] * D + cols[None, :]
+        if EVEN:
+            residual_values = tle_language.load(residual_ptr + offsets, is_async=True)
+        else:
+            residual_values = tle_language.load(
+                residual_ptr + offsets, mask=rows[:, None] < N, other=0.0, is_async=True
+            )
+        residual_values = residual_values.to(tl.float32)
+        acc_square = tl.fma(residual_values, residual_values, acc_square)
+        acc_dot = tl.fma(residual_values, query_weight[None, :], acc_dot)
+    source_logit = tl.sum(acc_dot, axis=1) * tl.rsqrt(tl.sum(acc_square, axis=1) / D + eps)
+    if EVEN:
+        tl.store(logit + source * N + rows, source_logit)
+    else:
+        tl.store(logit + source * N + rows, source_logit, mask=rows < N)
+
+
+@triton.jit
+def _mix_kernel(
+    residual0,
+    residual_ptrs,
+    logit,
+    lse,
+    output_rms_weight,
+    output,
+    N,
+    L: tl.constexpr,
+    D: tl.constexpr,
+    BR: tl.constexpr,
+    BDB: tl.constexpr,
+    TB: tl.constexpr,
+    scale: tl.constexpr,
+    eps: tl.constexpr,
+    HAS_ONORM: tl.constexpr,
+    LP: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    rows = pid * BR + tl.arange(0, BR)
+    blocks = tl.arange(0, BDB)
+    sources = tl.arange(0, LP)
+    logits = tl.load(logit + sources[:, None] * N + rows[None, :],
+                     (sources[:, None] < L) & (rows[None, :] < N), other=0.0)
+    scores = tl.where(sources[:, None] < L, logits * scale, -float("inf"))
+    maximum = tl.max(scores, axis=0)
+    p = tl.exp(scores - maximum[None, :])
+    p /= tl.sum(p, axis=0)[None, :]
+    probabilities = tle.dsa.to_buffer(p, tle.dsa.ascend.UB)
+    # The weights are the normalised softmax, so the mixture needs no further
+    # division and the fused RMSNorm reduces to rsqrt(mean(out^2) + eps).
+    squared_norm = tl.zeros([BR], tl.float32)
+    for block in tl.range(0, D // BDB, num_stages=2):
+        cols = block * BDB + blocks
+        accumulator = tl.zeros([BR, BDB], tl.float32)
+        for source in tl.range(0, L, num_stages=2):
+            view = tle.dsa.subview(probabilities, [source, 0], [1, BR], [1, 1])
+            probability = tle.dsa.to_tensor(view, writable=False).reshape((BR,))
+            residual_ptr = tl.cast(tl.load(residual_ptrs + source), residual0.dtype)
+            offsets = rows[:, None] * D + cols[None, :]
+            if EVEN:
+                residual_values = tle_language.load(residual_ptr + offsets, is_async=True)
+            else:
+                residual_values = tle_language.load(
+                    residual_ptr + offsets, mask=rows[:, None] < N, other=0.0, is_async=True
+                )
+            accumulator = tl.fma(probability[:, None], residual_values.to(tl.float32), accumulator)
+        output_offsets = rows[:, None] * D + cols[None, :]
+        if HAS_ONORM:
+            squared_norm += tl.sum(accumulator * accumulator, axis=1)
+        if EVEN:
+            tl.store(output + output_offsets, accumulator.to(output.dtype.element_ty))
+        else:
+            tl.store(
+                output + output_offsets,
+                accumulator.to(output.dtype.element_ty),
+                mask=rows[:, None] < N,
+            )
+
+    if HAS_ONORM:
+        # Reuse the stored mixture rather than allocating a separate scratch.
+        row_scale = tl.rsqrt(squared_norm / D + eps)
+        tail = tl.arange(0, TB)
+        for block in tl.range(0, D // TB):
+            cols = block * TB + tail
+            output_values = tl.load(output_rms_weight + cols).to(tl.float32)
+            offsets = rows[:, None] * D + cols[None, :]
+            if EVEN:
+                accumulated = tl.load(output + offsets).to(tl.float32)
+            else:
+                accumulated = tl.load(
+                    output + offsets, mask=rows[:, None] < N, other=0.0
+                ).to(tl.float32)
+            normalized = accumulated * row_scale[:, None] * output_values[None, :]
+            if EVEN:
+                tl.store(output + offsets, normalized.to(output.dtype.element_ty))
+            else:
+                tl.store(
+                    output + offsets,
+                    normalized.to(output.dtype.element_ty),
+                    mask=rows[:, None] < N,
+                )
+
+
+def _power_of_two_divisor(hidden_size: int) -> int:
+    """Largest power of two dividing ``hidden_size`` (block widths must divide it)."""
+    return hidden_size & -hidden_size
+
+
+def _two_pass_plan(hidden_size: int, num_rows: int, num_sources: int, has_onorm: bool) -> dict | None:
+    """Pick the row batches and block widths for one shape."""
+    key = (hidden_size, num_rows, num_sources, has_onorm)
+    cached = _PLANS.get(key)
+    if cached is not None:
+        return cached
+
+    lowbit = _power_of_two_divisor(hidden_size)
+    if lowbit < 128 or not 2 <= num_sources <= 16:
+        # A single source has no softmax to batch over, and hidden sizes without
+        # a large power-of-two divisor leave the DMA too little to stream.
+        return None
+
+    # Pass 1 reduces once per source, after the column-block loop, and keeps
+    # two [BR, BDB] fp32 accumulators plus one residual tile live.  A 128-wide
+    # block keeps that footprint under the UB budget with 32 rows per program.
+    row_batch = 32
+    block_b = min(128, lowbit)
+    config = dict(
+        L=num_sources,
+        D=hidden_size,
+        BR1=row_batch,
+        BDB1=block_b,
+        EVEN1=num_rows % row_batch == 0,
+        # Pass 2 needs an accumulator and a source tile live; BR=8/BDB=1024
+        # leaves the tail room.
+        BR2=8,
+        BDB2=min(1024, lowbit),
+        EVEN2=num_rows % 8 == 0,
+        TB=min(1024, lowbit),
+        LP=1 << (num_sources - 1).bit_length(),
+    )
+    if len(_PLANS) > 64:
+        _PLANS.clear()
+    _PLANS[key] = config
+    return config
+
+
+def _launch_two_pass(values, config, *, eps: float, scale: float, has_onorm: bool, residuals_aligned: bool = False) -> None:
+    """Launch both passes with the standard Triton launch interface.
+
+    ``values`` contains query, residual0, residual_ptrs, rms_weight,
+    output_rms_weight, output, logit, lse, and num_rows.
+    """
+    num_rows = values[8]
+    score_values = [values[i] for i in (0, 1, 2, 3, 6, 8)]
+    mix_values = [values[i] for i in (1, 2, 6, 7, 4, 5, 8)]
+    if not _launch_native_score(values, config, eps, residuals_aligned):
+        _cached_launch(_score_kernel, (config["L"] * triton.cdiv(num_rows, config["BR1"]),),
+                      score_values, (config["D"], config["BR1"], config["BDB1"], eps, config["EVEN1"]))
+    _cached_launch(_mix_kernel, (triton.cdiv(num_rows, config["BR2"]),), mix_values,
+                  (config["L"], config["D"], config["BR2"], config["BDB2"], config["TB"],
+                   scale, eps, has_onorm, config["LP"], config["EVEN2"]))
+
+
+
+
+
+_NATIVE_SCORE_ROWS = 64
+_NATIVE_SCORE_COLS = 128
+_NATIVE_SCORE_SCRATCH = 512
+
+# Standalone native score launch support. No installed package is modified.
+
+_NATIVE_SCORE_CACHE: dict = {}
+_NATIVE_SCORE_FAILURES: dict = {}
+_NATIVE_SCORE_LOCK = _native_threading.RLock()
+_NATIVE_ENV = None
+
+class _NativeScoreArgs(_native_ctypes.Structure):
+    _fields_ = [("query", _native_ctypes.c_uint64), ("weight", _native_ctypes.c_uint64),
+                ("pointers", _native_ctypes.c_uint64), ("logits", _native_ctypes.c_uint64),
+                ("rows", _native_ctypes.c_int32), ("sources", _native_ctypes.c_int32),
+                ("eps", _native_ctypes.c_float)]
+
+def _native_environment():
+    global _NATIVE_ENV
+    if _NATIVE_ENV is False:
+        return None
+    if _NATIVE_ENV is not None:
+        return _NATIVE_ENV
+    from triton.backends.ascend import driver as native_driver
+    loader = _NativePath(native_driver.__file__).with_name("npu_utils.cpp").read_text()
+    # The returned handle must match the launch API. Newer ACL loaders use a
+    # different handle type and continue through the Triton fallback.
+    if "rtDevBinaryRegister" not in loader or "aclrtBinaryLoadFromData" in loader:
+        _NATIVE_ENV = False
+        return None
+    executable = _native_shutil.which("ccec")
+    if executable is None:
+        _NATIVE_ENV = False
+        return None
+    compiler = _NativePath(executable).resolve()
+    root = compiler.parents[3]
+    include = next((p for p in (root / "aarch64-linux/tikcpp/tikcfw",
+                               root / "tikcpp/tikcfw", root / "include/ascendc")
+                    if (p / "kernel_operator.h").is_file()), None)
+    if include is None:
+        _NATIVE_ENV = False
+        return None
+    version = _native_subprocess.run([str(compiler), "--version"], capture_output=True,
+                                     text=True, check=True, timeout=30).stdout
+    library = _native_ctypes.CDLL("libruntime.so")
+    launch = library.rtKernelLaunch
+    launch.argtypes = [_native_ctypes.c_void_p, _native_ctypes.c_uint32,
+                       _native_ctypes.c_void_p, _native_ctypes.c_uint32,
+                       _native_ctypes.c_void_p, _native_ctypes.c_void_p]
+    launch.restype = _native_ctypes.c_int
+    _NATIVE_ENV = dict(compiler=str(compiler), include=include, version=version,
+                       loader_hash=_native_hashlib.sha256(loader.encode()).hexdigest(),
+                       header_stamp=(include / "kernel_operator.h").stat().st_mtime_ns,
+                       library=library, launch=launch)
+    return _NATIVE_ENV
+
+def _get_native_score(hidden, dtype, device):
+    key = (hidden, dtype, device)
+    with _NATIVE_SCORE_LOCK:
+        if key in _NATIVE_SCORE_CACHE:
+            return _NATIVE_SCORE_CACHE[key]
+        try:
+            env = _native_environment()
+            target = triton.runtime.driver.active.get_current_target()
+            if env is None or not str(target.arch).startswith("Ascend910B"):
+                _NATIVE_SCORE_CACHE[key] = None
+                return None
+            utils = triton.runtime.driver.active.utils
+            cores = int(utils.get_device_properties(device)["num_vectorcore"])
+            if cores <= 0:
+                raise RuntimeError("No vector-core count reported")
+            flags = ["-O2", "--cce-auto-sync=off", "-x", "cce", "--cce-aicore-only",
+                     "--cce-aicore-arch=dav-c220-vec", "-std=c++17", f"-DHD={hidden}"]
+            if dtype == torch.float16:
+                flags.append("-DINPUT_HALF=1")
+            for path in (env["include"], env["include"] / "interface", env["include"] / "impl"):
+                flags += ["-I", str(path)]
+            source_path = _NativePath(__file__).with_name("native_score.cpp")
+            source_text = source_path.read_text()
+            payload = _native_json.dumps([source_text, env["compiler"], env["version"],
+                                          env["header_stamp"], env["loader_hash"], flags])
+            digest = _native_hashlib.sha256(payload.encode()).hexdigest()
+            cache = _NativePath(_native_os.environ.get("TRITON_CACHE_DIR",
+                                str(_NativePath.home() / ".triton/cache"))) / "attnres_native" / digest
+            cache.mkdir(parents=True, exist_ok=True)
+            binary_path = cache / "kernel.o"
+            if not binary_path.is_file():
+                with _native_tempfile.TemporaryDirectory(dir=cache) as temporary:
+                    object_path = _NativePath(temporary) / "kernel.o"
+                    build = _native_subprocess.run([env["compiler"], *flags, str(source_path),
+                                                    "-c", "-o", str(object_path)],
+                                                   capture_output=True, text=True, timeout=180)
+                    if build.returncode or not object_path.is_file():
+                        raise RuntimeError("Native score compilation failed: " + build.stderr)
+                    if not object_path.read_bytes().startswith(b"\x7fELF"):
+                        raise RuntimeError("Native score compiler did not emit ELF")
+                    _native_os.replace(object_path, binary_path)
+                    (cache / "kernel.cpp").write_text(source_text)
+            binary = binary_path.read_bytes()
+            loaded = utils.load_binary("native_attnres_score", binary, 0, device, "aiv")
+            if not loaded[0] or not loaded[1]:
+                raise RuntimeError("Native score binary registration failed")
+            record = dict(module=loaded[0], function=loaded[1], binary=binary,
+                          launch=env["launch"], cores=cores, path=str(binary_path))
+            _NATIVE_SCORE_CACHE[key] = record
+            return record
+        except (OSError, RuntimeError, ValueError, KeyError, AttributeError,
+                _native_subprocess.SubprocessError) as error:
+            _NATIVE_SCORE_FAILURES[key] = str(error)
+            _NATIVE_SCORE_CACHE[key] = None
+            return None
+
+def _native_score_on_device(values, config, eps):
+    device = values[0].device.index
+    record = _get_native_score(config["D"], values[0].dtype, device)
+    if record is None:
+        return False
+    args = _NativeScoreArgs(values[0].data_ptr(), values[3].data_ptr(),
+                            values[2].data_ptr(), values[6].data_ptr(),
+                            values[8], config["L"], eps)
+    # Public stream access submits pending Torch work before the raw launch.
+    stream = torch.npu.current_stream(device).npu_stream
+    blocks = min(record["cores"], config["L"] * (values[8] // _NATIVE_SCORE_ROWS))
+    status = record["launch"](record["function"], blocks, _native_ctypes.byref(args),
+                               _native_ctypes.sizeof(args), None, stream)
+    if status:
+        raise RuntimeError(f"Native AttnRes score launch failed: {status}")
+    return True
+
+def _launch_native_score(values, config, eps, residuals_aligned):
+    hidden = config["D"]
+    if not residuals_aligned or values[8] % _NATIVE_SCORE_ROWS or hidden % _NATIVE_SCORE_COLS:
+        return False
+    # Account for the four fp32 tiles, two bf16/fp16 staging tiles, query cache,
+    # reduction workspace, row scalars and the output queue.
+    required = 20 * _NATIVE_SCORE_ROWS * _NATIVE_SCORE_COLS + 4 * hidden
+    required += 4 * _NATIVE_SCORE_SCRATCH + 12 * _NATIVE_SCORE_ROWS
+    if required > 192 * 1024 or not isinstance(eps, (float, int)):
+        return False
+    if not _native_math.isfinite(eps) or not 1.1754943508222875e-38 <= eps <= 3.4028234663852886e38:
+        return False
+    if any(values[i].data_ptr() & 31 for i in (0, 2, 3, 6)):
+        return False
+    runtime = getattr(getattr(triton, "knobs", None), "runtime", None)
+    if runtime is not None and (getattr(runtime, "debug", False)
+            or getattr(getattr(runtime, "launch_enter_hook", None), "calls", None)
+            or getattr(getattr(runtime, "launch_exit_hook", None), "calls", None)):
+        return False
+    device = values[0].device.index
+    if torch.npu.current_device() != device:
+        with torch.npu.device(device):
+            return _native_score_on_device(values, config, eps)
+    return _native_score_on_device(values, config, eps)
 
 
 @triton.jit
@@ -167,8 +581,7 @@ def _fused_attnres_fwd_kernel(
         output_values = output_values / running_sum
 
     tl.store(output + row * D + offsets_d, output_values.to(output.dtype.element_ty), mask=mask_d)
-    if RETURN_WEIGHTS:
-        tl.store(lse + row, running_max + tl.log(running_sum))
+
 
 
 def _validate_inputs(
@@ -259,7 +672,7 @@ def fused_attnres(
 
     plan = None
     if num_rows >= _TWO_PASS_MIN_ROWS and not single:
-        plan = _two_pass.plan(
+        plan = _two_pass_plan(
             hidden_size, num_rows, len(residuals), output_rms_weight is not None
         )
 
@@ -269,7 +682,7 @@ def fused_attnres(
         # it always materialises the logits; they are also what
         # ``return_weights=True`` hands back.
         logit = torch.empty((len(residuals), num_rows), device=output.device, dtype=torch.float32)
-        lse = torch.empty((num_rows,), device=output.device, dtype=torch.float32)
+        lse = None
     else:
         logit = lse = None
 
@@ -305,15 +718,16 @@ def fused_attnres(
             PREFETCH=_prefetch_enabled(len(residuals), output_rms_weight is not None),
         )
         if plan is not None:
-            _two_pass.launch(
+            _launch_two_pass(
                 values,
                 plan,
                 eps=rms_eps,
                 scale=scale,
                 has_onorm=output_rms_weight is not None,
+                residuals_aligned=all((tensor.data_ptr() & 31) == 0 for tensor in flat_residuals),
             )
         else:
-            _fused_attnres_fwd_kernel[(num_rows,)](*values, **constexprs)
+            _cached_launch(_fused_attnres_fwd_kernel, (num_rows,), values, tuple(constexprs.values()))
 
     if output.shape != output_shape:
         output = output.view(output_shape)
