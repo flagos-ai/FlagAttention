@@ -53,3 +53,56 @@ def backward_streams(device, concurrent=True):
     finally:
         current.wait_stream(dqr)
         current.wait_stream(dkv)
+
+
+# Cache executable metadata only; every invocation receives current tensors.
+import triton as _launch_triton
+
+_LAUNCH_CACHE = {}
+try:
+    from torch_npu._C import _npu_getCurrentRawStreamNoWait as _launch_stream
+except ImportError:
+    _launch_stream = None
+
+
+def _launch_cached(fn, grid, args, **options):
+    """Reuse the standard compiled launcher with its complete specialization key."""
+    if _launch_stream is None:
+        return fn[grid](*args, **options)
+    try:
+        runtime = _launch_triton.knobs.runtime
+        hooks = (getattr(runtime.launch_enter_hook, "calls", None)
+                 or getattr(runtime.launch_exit_hook, "calls", None)
+                 or getattr(runtime, "debug", False))
+    except AttributeError:
+        return fn[grid](*args, **options)
+    if hooks or callable(grid):
+        return fn[grid](*args, **options)
+    device = args[0].device.index
+    if torch.npu.current_device() != device:
+        with torch.npu.device(device):
+            return _launch_cached(fn, grid, args, **options)
+    grid = tuple(grid)
+    signature = tuple((a.dtype, a.data_ptr() & 15) if isinstance(a, torch.Tensor) else a
+                      for a in args)
+    key = (id(fn), device, grid, signature, tuple(sorted(options.items())))
+    try:
+        entry = _LAUNCH_CACHE.get(key)
+    except TypeError:
+        return fn[grid](*args, **options)
+    if entry is None:
+        kernel = fn[grid](*args, **options)
+        if hasattr(kernel, "result"):
+            kernel = kernel.result()
+        try:
+            entry = (kernel, kernel.run.launch, kernel.function, kernel.packed_metadata)
+        except AttributeError:
+            return kernel
+        if len(_LAUNCH_CACHE) >= 256:
+            _LAUNCH_CACHE.clear()
+        _LAUNCH_CACHE[key] = entry
+        return kernel
+    kernel, launch, function, packed = entry
+    return launch(grid[0], grid[1] if len(grid) > 1 else 1,
+                  grid[2] if len(grid) > 2 else 1, _launch_stream(device),
+                  function, packed, None, None, None, *args)

@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ._utils import _launch_cached
+
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 _BLOCK_N = 128
@@ -428,17 +430,9 @@ def parallax_attn_with_kvcache(
         and window_left < 0
     ):
         batch_heads = batch * query_heads
-        _decode_combined_pv_short_kernel[(batch_heads,)](
-            q,
-            r,
-            k_cache,
-            v_cache,
-            result,
-            float(scale),
-            Skv=length,
-            HQ=query_heads,
-            H=kv_heads,
-            K=dim,
+        _launch_cached(
+            _decode_combined_pv_short_kernel, (batch_heads,),
+            (q, r, k_cache, v_cache, result, float(scale), length, query_heads, kv_heads, dim,),
             num_warps=4,
             num_stages=2,
         )
@@ -452,23 +446,9 @@ def parallax_attn_with_kvcache(
         num_splits = _choose_num_splits(batch_heads, length, block_n, dim)
 
     if num_splits == 1:
-        _decode_single_kernel[(batch_heads,)](
-            q,
-            r,
-            k_cache,
-            v_cache,
-            result,
-            float(scale),
-            seqused_k,
-            length,
-            HQ=query_heads,
-            H=kv_heads,
-            G=query_heads // kv_heads,
-            K=dim,
-            BK=block_k,
-            BN=block_n,
-            WINDOW_SIZE_LEFT=window_left,
-            USE_SEQLEN=seqused_k is not None,
+        _launch_cached(
+            _decode_single_kernel, (batch_heads,),
+            (q, r, k_cache, v_cache, result, float(scale), seqused_k, length, query_heads, kv_heads, query_heads // kv_heads, dim, block_k, block_n, window_left, seqused_k is not None,),
             num_warps=4,
             num_stages=2,
         )
@@ -477,40 +457,15 @@ def parallax_attn_with_kvcache(
     partial_m, partial_d1, partial_d2, partial_o1, partial_o2 = _split_workspace(
         q.device, batch_heads, num_splits, dim
     )
-    _decode_split_kernel[(batch_heads, num_splits)](
-        q,
-        r,
-        k_cache,
-        v_cache,
-        partial_m,
-        partial_d1,
-        partial_d2,
-        partial_o1,
-        partial_o2,
-        float(scale),
-        length,
-        HQ=query_heads,
-        H=kv_heads,
-        G=query_heads // kv_heads,
-        K=dim,
-        BK=block_k,
-        BN=block_n,
-        NUM_SPLITS=num_splits,
-        MAX_BLOCKS_PER_SPLIT=triton.cdiv(triton.cdiv(length, block_n), num_splits),
+    _launch_cached(
+        _decode_split_kernel, (batch_heads, num_splits),
+        (q, r, k_cache, v_cache, partial_m, partial_d1, partial_d2, partial_o1, partial_o2, float(scale), length, query_heads, kv_heads, query_heads // kv_heads, dim, block_k, block_n, num_splits, triton.cdiv(triton.cdiv(length, block_n), num_splits),),
         num_warps=4,
         num_stages=2,
     )
-    _decode_merge_kernel[(batch_heads,)](
-        partial_m,
-        partial_d1,
-        partial_d2,
-        partial_o1,
-        partial_o2,
-        result,
-        K=dim,
-        BK=block_k,
-        NUM_SPLITS=num_splits,
-        BSPLIT=triton.next_power_of_2(num_splits),
+    _launch_cached(
+        _decode_merge_kernel, (batch_heads,),
+        (partial_m, partial_d1, partial_d2, partial_o1, partial_o2, result, dim, block_k, num_splits, triton.next_power_of_2(num_splits),),
         num_warps=4,
         num_stages=1,
     )

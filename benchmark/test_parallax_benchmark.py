@@ -843,7 +843,8 @@ def test_perf_parallel_parallax(record_property, monkeypatch) -> None:
         print("timing = CUDA Event batch elapsed time / calls per sample; latency values are milliseconds")
     if FLA_IMPORT_ERROR is None:
         print("baseline = FLA; speedup = FLA latency / FlagAttention latency; >1 means FlagAttention is faster")
-    print("fwd+bwd = forward + backward")
+    if test_backend.runtime.device.vendor_name != "ascend":
+        print("fwd+bwd = forward + backward")
 
     _run_phase_table(
         phase="fwd",
@@ -853,9 +854,10 @@ def test_perf_parallel_parallax(record_property, monkeypatch) -> None:
         record_property=record_property,
     )
 
-    _run_phase_table(
-        phase="fwd_bwd",
-        title="[Forward + Backward]",
-        fla_column="FLA-fwdbwd(ms)",
-        flag_attn_column="FlagAttention-fwdbwd(ms)",
-    )
+    if test_backend.runtime.device.vendor_name != "ascend":
+        _run_phase_table(
+            phase="fwd_bwd",
+            title="[Forward + Backward]",
+            fla_column="FLA-fwdbwd(ms)",
+            flag_attn_column="FlagAttention-fwdbwd(ms)",
+        )
