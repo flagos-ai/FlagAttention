@@ -26,8 +26,8 @@ ops:
     stages:
       - alpha: 'unreleased'
     tests:
-      - tests/flag_attn/test_gated_delta_rule.py
-    benchmark: benchmark/test_gated_delta_rule_benchmark.py
+      - tests/flag_attn/test_fused_recurrent_packed_decode.py
+    benchmark: benchmark/test_fused_recurrent_packed_decode_benchmark.py
   - id: fused_recurrent_gated_delta_rule_fwd
     description: TLE scalar GDN inference recurrence with indexed state snapshots on NVIDIA GPUs.
     for:
@@ -41,8 +41,8 @@ ops:
     stages:
       - alpha: 'unreleased'
     tests:
-      - tests/flag_attn/test_gated_delta_rule.py
-    benchmark: benchmark/test_gated_delta_rule_benchmark.py
+      - tests/flag_attn/test_fused_recurrent_gated_delta_rule.py
+    benchmark: benchmark/test_fused_recurrent_gated_delta_rule_benchmark.py
   - id: parallel_wall_attn
     description: Run Wall-Attention correctness and performance tests on the selected backend.
     for:
@@ -114,7 +114,7 @@ ops:
       - alpha: 'unreleased'
     tests:
       - tests/flag_attn/test_gdn2.py
-    benchmark: benchmark/test_gdn2_benchmark.py
+    benchmark: benchmark/test_gdn2.py
   - id: chunk_gla
     description: Run fixed-length, state-v-first, and variable-length chunked gated linear attention.
     for:
@@ -249,7 +249,7 @@ ops:
     stages:
       - alpha: 'unreleased'
     tests:
-      - tests/flag_attn/test_relative_attention.py
+      - tests/flag_attn/test_inkling_fa4.py
     benchmark: benchmark/test_inkling_fa4_benchmark.py
   - id: minimax_m3_sparse_attn
     description: Run MiniMax M3 sparse attention prefill, decode, and top-k selection.

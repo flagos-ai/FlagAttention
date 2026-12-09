@@ -22,9 +22,6 @@ import os
 from statistics import median
 from typing import Callable
 
-# Set the Triton floating-point mode before importing Triton-backed kernels.
-os.environ.setdefault("TRITON_F32_DEFAULT", "ieee")
-
 import pytest
 import torch
 import triton
@@ -699,7 +696,9 @@ def _run_phase_table(
     not test_backend.supports_operator("parallel_parallax"),
     reason=test_backend.skip_reason("parallel_parallax"),
 )
-def test_perf_parallel_parallax(record_property) -> None:
+def test_perf_parallel_parallax(record_property, monkeypatch) -> None:
+    if "TRITON_F32_DEFAULT" not in os.environ:
+        monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     torch.manual_seed(42)
     iter_unit = "ms/sample" if Config.mode.value == "kernel" else "calls/sample"
 

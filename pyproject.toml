@@ -45,10 +45,14 @@ test = [
 ]
 
 nvidia = [
-    "flash-linear-attention[cuda]",  # GLA, GDN, AttnRes, Parallax, Wall
+    "flash-linear-attention[cuda]",  # GLA, AttnRes, Parallax prefill, Wall, Log-Linear
+    "hpc-ops @ git+https://github.com/Tencent/hpc-ops.git@cf749c826bba95decaf5519620892469a2334569",  # HY3
+    # Use the shared CuTe stack below, not Parallax's cutedsl extra with old pins.
+    "parallax-kernel @ git+https://github.com/Yifei-Zuo/Parallax.git@987102538da4c831a0b6f2dde03ce3251182a7cf",  # Parallax decode
     "flash-moba @ git+https://github.com/mit-han-lab/flash-moba.git@39d9ac043b271d046a2181a9991e99a26b67bca1",  # MoBA
     "flash-attn-4[cu13] @ git+https://github.com/Dao-AILab/flash-attention.git@54b044c8cf897dfcc2577a665559d1bfda0bfc80#subdirectory=flash_attn/cute",  # Inkling FA4
 ]
+
 [tool.uv]
 # These hardware-specific packages are already supplied by the runtime image.
 exclude-dependencies = [
@@ -56,7 +60,7 @@ exclude-dependencies = [
     "torch",
     "triton",
 ]
-no-build-isolation-package = ["flash-moba"]
+no-build-isolation-package = ["flash-moba", "hpc-ops"]
 
 [project.urls]
 homepage = "https://github.com/FlagOpen/FlagAttention"
@@ -77,6 +81,9 @@ include = [
     "inkling_fa4.*",
 ]
 namespaces = false
+
+[tool.setuptools.package-data]
+"flag_attn.runtime.backend._nvidia.hopper.hpc_ops_attention.prefill" = ["*.cu"]
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
@@ -101,7 +108,7 @@ markers = [
     "log_linear_attn: log-linear attention tests and benchmarks",
     "diffkv_attention: DiffKV attention tests and benchmarks",
     "sm90: requires Hopper SM90 GPU",
-    "chunk_gated_delta_rule: chunked gated delta rule tests and benchmarks",
+    "chunk_gated_delta_rule: chunked and fused recurrent gated delta rule tests and benchmarks, including packed decode",
     "chunk_gdn2: chunked GDN2 tests and benchmarks",
     "chunk_gla: chunked gated linear attention tests and benchmarks",
     "chunk_kda: Kimi Delta Attention",

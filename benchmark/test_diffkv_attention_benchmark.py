@@ -1,24 +1,15 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""DiffKV Full Attention and SWA decode benchmarks, organized like chunk GLA.
-
-Run with pytest -v -s -m diffkv_attention from the repository root. On NVIDIA,
-the vLLM FA3 extension provides the local comparison baseline when available.
-
-Generic 2D/3D paths retain preallocated buffers and the original timing
+"""Generic 2D/3D paths retain preallocated buffers and the original timing
 protocol. Registered vendor implementations use their public API and report
 full-call latency separately. FLAG_ATTN_DIFFKV_BACKEND selects the generic
 TLE/standard Triton implementation; runtime selects the device vendor.
 """
 
 import math
-import os
-import site
 import statistics
-import sys
 from collections.abc import Callable
-from pathlib import Path
 
 import pytest
 import torch
@@ -26,12 +17,24 @@ import triton
 
 try:
     from benchmark.recording import BenchmarkRecorder
-except ModuleNotFoundError:  # Execution from the benchmark directory.
+except ModuleNotFoundError:
     from recording import BenchmarkRecorder
 
 from flag_attn.testing import backend as test_backend
 from flag_attn.diffkv import api as diffkv_impl
 from flag_attn.diffkv.api import DEFAULT_LAYOUT, LAUNCH, OP_NAME, SUPPORTED_PATHS
+
+vllm_unified_attention_diffkv = None
+VLLM_DIFFKV_IMPORT_ERROR: str | None = None
+if test_backend.is_nvidia():
+    try:
+        from vllm.v1.attention.ops.triton_unified_attention_diffkv import (
+            unified_attention_diffkv as vllm_unified_attention_diffkv,
+        )
+    except (ImportError, OSError) as exc:
+        VLLM_DIFFKV_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
+else:
+    VLLM_DIFFKV_IMPORT_ERROR = "vLLM Triton DiffKV baseline is only enabled on NVIDIA"
 
 
 DEFAULT_WARMUP = 100
@@ -41,66 +44,15 @@ STABILITY_CV_THRESHOLD_PCT = 5.0
 DEFAULT_SEED = 0
 PAGE_TABLE = "random"
 WINDOW_SIZE = 128
-TABLE_WIDTH = 130
+TABLE_WIDTH = 99
+# Default 3D split count in vllm.v1.attention.backends.triton_attn.
+VLLM_NUM_PAR_SOFTMAX_SEGMENTS = 16
 
 # Preserve the original Full Attention/SWA matrix and production head layout.
 _SHAPES = [(batch, length) for batch in (1, 8, 16, 32) for length in (512, 2048, 8192, 32768)]
 _DTYPES = [torch.bfloat16]
 _MODES = ("full", "swa")
 _PATHS = ("2d", "3d")
-
-
-def _fa3_op_available() -> bool:
-    try:
-        namespace = getattr(torch.ops, "_vllm_fa3_C", None)
-        return namespace is not None and hasattr(namespace, "fwd")
-    except Exception:
-        return False
-
-
-def _load_fa3_provider() -> tuple[bool, str | None]:
-    """Load the vLLM FA3 extension from the active Python environment."""
-    if _fa3_op_available():
-        return True, "already registered"
-
-    environment = Path(sys.prefix).resolve()
-    configured = os.environ.get("VLLM_FLASH_ATTN_EXTENSION_DIR")
-    roots = (
-        [Path(configured).expanduser()]
-        if configured
-        else [
-            root
-            for directory in site.getsitepackages()
-            for root in (Path(directory) / "fa3_runtime", Path(directory))
-        ]
-    )
-    errors = []
-    for root in roots:
-        root = root.resolve()
-        if not root.is_relative_to(environment):
-            continue
-        if root.is_file():
-            candidates = [root]
-        elif root.is_dir():
-            candidates = [
-                root / "_vllm_fa3_C.abi3.so",
-                *sorted(root.glob("*_vllm_fa3_C*.so")),
-            ]
-        else:
-            continue
-        for candidate in dict.fromkeys(candidates):
-            if not candidate.is_file():
-                continue
-            try:
-                torch.ops.load_library(str(candidate))
-            except Exception as exc:  # The extension may have a different ABI.
-                errors.append(f"{candidate}: {type(exc).__name__}: {exc}")
-                continue
-            if _fa3_op_available():
-                return True, str(candidate)
-            errors.append(f"{candidate}: _vllm_fa3_C.fwd was not registered")
-    reason = "; ".join(errors) or "FA3 extension not found in the active Python environment"
-    return False, reason
 
 
 def shape_seed(base_seed: int, mode: str, batch: int, seq_len: int, num_kv_heads: int) -> int:
@@ -160,10 +112,14 @@ def make_inputs(
     return query, key_cache, value_cache, context_lens, block_tables
 
 
+def _benchmarks_public_api():
+    return test_backend.has_specialization(OP_NAME) or not test_backend.supports_operator(OP_NAME)
+
+
 def build_runner(inputs, path: str, window_size: int, diffkv_impl):
     """Build a runner with the unified TLE/standard backend dispatcher."""
     query, key_cache, value_cache, context_lens, block_tables = inputs
-    if test_backend.has_specialization("diffkv_attention"):
+    if _benchmarks_public_api():
         from flag_attn import diffkv_attention
 
         def run_public():
@@ -261,90 +217,59 @@ def build_runner(inputs, path: str, window_size: int, diffkv_impl):
     return run, impl_name
 
 
-def build_fa3_runner(inputs, window_size: int):
-    """Build the direct FA3 paged-cache call with preallocated buffers."""
+def build_vllm_triton_runner(inputs, window_size: int, path: str = "3d"):
+    """Build the vLLM Triton DiffKV call with preallocated buffers."""
+    if vllm_unified_attention_diffkv is None:
+        raise RuntimeError(
+            f"vLLM Triton DiffKV baseline unavailable: {VLLM_DIFFKV_IMPORT_ERROR}"
+        )
+    if path not in SUPPORTED_PATHS:
+        raise ValueError(f"unsupported path: {path}")
     query, key_cache, value_cache, context_lens, block_tables = inputs
     batch, hq, dqk = query.shape
     dv = value_cache.shape[-1]
-    seq_len = int(context_lens.max().item())
     cu_seqlens_q = torch.arange(batch + 1, device=query.device, dtype=torch.int32)
     out = torch.empty(batch, hq, dv, device=query.device, dtype=query.dtype)
     scale = dqk**-0.5
-    window_left, window_right = (
-        (window_size - 1, 0) if window_size > 0 else (-1, -1)
-    )
+    triton_window = (window_size - 1, 0) if window_size > 0 else (-1, -1)
 
-    scheduler_metadata = None
-    try:
-        scheduler_metadata = torch.ops._vllm_fa3_C.get_scheduler_metadata(
-            batch,
-            1,
-            seq_len,
-            hq,
-            key_cache.shape[2],
-            dqk,
-            dv,
-            query.dtype,
-            context_lens,
-            cu_seqlens_q,
-            None,
-            None,
-            None,
-            None,
-            key_cache.shape[1],
-            0,
-            True,
-            window_left,
-            window_right,
-            False,
-            0,
-            None,
-            0,
+    if path == "3d":
+        num_segments = VLLM_NUM_PAR_SOFTMAX_SEGMENTS
+        padded_v = triton.next_power_of_2(dv)
+        segm_output = torch.empty(
+            batch, hq, num_segments, padded_v, device=query.device, dtype=torch.float32
         )
-    except (AttributeError, RuntimeError):
-        # Older extensions may choose their schedule in fwd.
-        pass
+        segm_max = torch.empty(
+            batch, hq, num_segments, device=query.device, dtype=torch.float32
+        )
+        segm_expsum = torch.empty_like(segm_max)
+        threshold = batch
+    else:
+        num_segments = None
+        segm_output = segm_max = segm_expsum = None
+        threshold = None
 
     def run():
-        torch.ops._vllm_fa3_C.fwd(
-            query,
-            key_cache,
-            value_cache,
-            None,
-            None,
-            None,
-            out,
-            cu_seqlens_q,
-            None,
-            None,
-            None,
-            context_lens,
-            1,
-            seq_len,
-            block_tables,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            scale,
-            True,
-            window_left,
-            window_right,
-            0.0,
-            True,
-            scheduler_metadata,
-            0,
-            None,
-            0,
-            None,
-            1,
-            0,
-            None,
+        vllm_unified_attention_diffkv(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=out,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_k=context_lens,
+            softmax_scale=scale,
+            causal=True,
+            window_size=triton_window,
+            block_table=block_tables,
+            softcap=0.0,
+            max_seqlen_q=1,
+            seq_threshold_3D=threshold,
+            num_par_softmax_segments=num_segments,
+            softmax_segm_output=segm_output,
+            softmax_segm_max=segm_max,
+            softmax_segm_expsum=segm_expsum,
         )
+        return out
 
     return run
 
@@ -376,38 +301,38 @@ def _bench_ms(fn, warmup_ms: int, rep_ms: int, samples: int):
 
 
 def _print_header(
-    mode: str, scope: str, warmup: int, rep: int, samples: int, fa3_available: bool
+    mode: str, scope: str, warmup: int, rep: int, samples: int, vllm_available: bool
 ) -> None:
     title = "Full Attention" if mode == "full" else "SWA"
     print(f"\n{'=' * TABLE_WIDTH}")
     print(f"  diffkv_attention benchmark - {title}")
     print(f"  device={test_backend.get_device_name()} scope={scope}")
-    baseline = "FA3" if fa3_available else "none"
+    baseline = "vllm_triton" if vllm_available else "none"
     print(f"  warmup={warmup}ms rep={rep}ms samples={samples}; baseline: {baseline}")
     print(f"{'=' * TABLE_WIDTH}")
     print(
         f"{'B':>3} {'KV':>6} {'HQ':>4} {'HKV':>4} {'DQK':>4} {'DV':>4} "
         f"{'dtype':>8} {'path':>5} {'impl':>13} "
-        f"{'flag_attn(ms)':>14} {'min(ms)':>10} {'max(ms)':>10} {'CV(%)':>8} "
-        f"{'FA3(ms)':>10} {'FA3/flag':>10}"
+        f"{'flag_attn(ms)':>14} "
+        f"{'vLLM(ms)':>10} {'vLLM/flag':>10}"
     )
 
 
 def _print_row(
-    batch, length, kv_heads, dtype, path, implementation, measurement, fa3_latency
+    batch, length, kv_heads, dtype, path, implementation, measurement, vllm_latency
 ) -> None:
-    latency, minimum, maximum, cv_pct = measurement
-    fa3_text = f"{fa3_latency:>10.6f}" if fa3_latency is not None else f"{'n/a':>10}"
+    latency, _, _, cv_pct = measurement
+    vllm_text = f"{vllm_latency:>10.6f}" if vllm_latency is not None else f"{'n/a':>10}"
     speedup_text = (
-        f"{fa3_latency / latency:>10.3f}"
-        if fa3_latency is not None else f"{'n/a':>10}"
+        f"{vllm_latency / latency:>10.3f}"
+        if vllm_latency is not None else f"{'n/a':>10}"
     )
     print(
         f"{batch:>3} {length:>6} {DEFAULT_LAYOUT.num_query_heads:>4} {kv_heads:>4} "
         f"{DEFAULT_LAYOUT.head_size_qk:>4} {DEFAULT_LAYOUT.head_size_v:>4} "
         f"{str(dtype).removeprefix('torch.'):>8} {path.upper():>5} {implementation:>13} "
-        f"{latency:>14.6f} {minimum:>10.6f} {maximum:>10.6f} {cv_pct:>8.3f} "
-        f"{fa3_text} {speedup_text}",
+        f"{latency:>14.6f} "
+        f"{vllm_text} {speedup_text}",
         flush=True,
     )
     if cv_pct > STABILITY_CV_THRESHOLD_PCT:
@@ -422,26 +347,25 @@ def run_benchmark(
     *,
     samples: int = DEFAULT_SAMPLES,
 ) -> None:
-    if not test_backend.supports_operator(OP_NAME):
-        raise RuntimeError(test_backend.skip_reason(OP_NAME))
+    if not test_backend.is_available():
+        raise RuntimeError("DiffKV benchmark requires an available accelerator")
     if warmup < 0 or rep <= 0 or samples <= 0:
         raise ValueError("warmup must be non-negative; rep and samples must be positive")
 
-    specialized = test_backend.has_specialization(OP_NAME)
-    scope = "public_api_forward" if specialized else "preallocated_forward_kernel"
-    mode_name = "api" if specialized else "kernel"
-    if specialized:
+    public_api = _benchmarks_public_api()
+    scope = "public_api_forward" if public_api else "preallocated_forward_kernel"
+    mode_name = "api" if public_api else "kernel"
+    if public_api:
         implementation_name = test_backend.runtime.device.vendor_name
     else:
         implementation_name = diffkv_impl.SELECTED_BACKEND
         print(f"DiffKV implementation: {implementation_name}")
 
-    fa3_available, fa3_info = (
-        _load_fa3_provider() if test_backend.is_nvidia() else (False, None)
-    )
-    if fa3_info is not None:
-        status = "provider" if fa3_available else "unavailable"
-        print(f"FA3 baseline {status}: {fa3_info}")
+    vllm_available = vllm_unified_attention_diffkv is not None
+    if vllm_available:
+        print("vLLM Triton DiffKV baseline provider: vllm.v1.attention.ops.triton_unified_attention_diffkv")
+    else:
+        print(f"vLLM Triton DiffKV baseline unavailable: {VLLM_DIFFKV_IMPORT_ERROR}")
 
     # Full and SWA are both decode workloads. Submit one record per dtype so
     # summary readers that group by op_name/dtype retain every measured row.
@@ -451,7 +375,7 @@ def run_benchmark(
             op_name=OP_NAME,
             dtype=str(dtype),
             mode=mode_name,
-            baseline="FA3" if fa3_available else None,
+            baseline="vllm_triton" if vllm_available else None,
             phase="decode",
             benchmark_scope=scope,
             vendor=test_backend.runtime.device.vendor_name,
@@ -462,7 +386,7 @@ def run_benchmark(
     for mode in _MODES:
         window = -1 if mode == "full" else WINDOW_SIZE
         kv_heads = diffkv_impl.num_kv_heads_for_mode(mode)
-        _print_header(mode, scope, warmup, rep, samples, fa3_available)
+        _print_header(mode, scope, warmup, rep, samples, vllm_available)
         for dtype in _DTYPES:
             recorder = recorders[dtype]
             for batch, length in _SHAPES:
@@ -479,16 +403,19 @@ def run_benchmark(
                     page_table=PAGE_TABLE,
                     device=test_backend.device,
                 )
-                fa3_latency = None
-                if fa3_available:
-                    fa3_latency = _bench_ms(
-                        build_fa3_runner(inputs, window), warmup, rep, samples
-                    )[0]
-                    if not math.isfinite(fa3_latency) or fa3_latency <= 0:
-                        raise RuntimeError(
-                            f"Invalid FA3 latency for {mode} B={batch} KV={length}"
-                        )
                 for path in _PATHS:
+                    vllm_latency = None
+                    if vllm_available:
+                        vllm_latency = _bench_ms(
+                            build_vllm_triton_runner(inputs, window, path=path),
+                            warmup,
+                            rep,
+                            samples,
+                        )[0]
+                        if not math.isfinite(vllm_latency) or vllm_latency <= 0:
+                            raise RuntimeError(
+                                f"Invalid vLLM Triton latency for {mode} B={batch} KV={length} {path}"
+                            )
                     runner, _ = build_runner(inputs, path, window, diffkv_impl)
                     measurement = _bench_ms(runner, warmup, rep, samples)
                     latency, minimum, maximum, cv_pct = measurement
@@ -496,7 +423,7 @@ def run_benchmark(
                         raise RuntimeError(f"Invalid DiffKV latency for {mode} B={batch} KV={length} {path}")
                     _print_row(
                         batch, length, kv_heads, dtype, path,
-                        implementation_name, measurement, fa3_latency,
+                        implementation_name, measurement, vllm_latency,
                     )
                     recorder.add(
                         shape_detail={
@@ -511,7 +438,7 @@ def run_benchmark(
                             "path": path,
                         },
                         latency=latency,
-                        latency_base=fa3_latency,
+                        latency_base=vllm_latency,
                         min_ms=minimum,
                         max_ms=maximum,
                         sample_cv_pct=cv_pct,
@@ -525,6 +452,5 @@ def run_benchmark(
 
 
 @pytest.mark.diffkv_attention
-@pytest.mark.skipif(not test_backend.supports_operator(OP_NAME), reason=test_backend.skip_reason(OP_NAME))
 def test_diffkv_attention_benchmark(record_property) -> None:
     run_benchmark(record_property=record_property)

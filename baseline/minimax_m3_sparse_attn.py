@@ -19,6 +19,7 @@ import inspect
 import textwrap
 
 import torch
+import triton
 
 
 OP_NAME = "minimax_m3_sparse_attn"
@@ -107,6 +108,11 @@ def native():
         )
     except (ImportError, OSError, TypeError, ValueError, RuntimeError, SyntaxError):
         return None
+
+    # Preserve vLLM's Top-K tile candidates (BLOCK_SIZE_K must exceed BLOCK_SIZE_T).
+    autotuning = getattr(getattr(triton, "knobs", None), "autotuning", None)
+    if hasattr(autotuning, "adjust_block_size"):
+        autotuning.adjust_block_size = False
 
     def vllm_msa(*, phase, q, idx_q, kv_cache, index_kv_cache,
                  block_table, cu_q, seq_lens, prefix_lens, sm_scale,

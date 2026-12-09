@@ -19,7 +19,21 @@ from __future__ import annotations
 import importlib
 
 _OPERATOR_EXPORTS = {
-    "inkling_fa4_rel_attention": (".inkling_fa4.relative_attention", "inkling_fa4_rel_attention"),
+    "diffkv_attention": (".diffkv.diffkv_attention", "diffkv_attention"),
+    "chunk_gated_delta_rule": (".FLA.gated_delta_rule", "chunk_gated_delta_rule"),
+    "fused_recurrent_gated_delta_rule_fwd": (
+        ".FLA.gated_delta_rule",
+        "fused_recurrent_gated_delta_rule_fwd",
+    ),
+    "fused_recurrent_gated_delta_rule_packed_decode": (
+        ".FLA.gated_delta_rule",
+        "fused_recurrent_gated_delta_rule_packed_decode",
+    ),
+    "parallel_forgetting_attn": (".forgetting.parallel", "parallel_forgetting_attn"),
+    "parallel_parallax": (".FLA.parallax.parallel", "parallel_parallax"),
+    "parallax_decode": (".FLA.parallax.decode", "parallax_decode"),
+    "parallax_attn_with_kvcache": (".FLA.parallax.decode", "parallax_attn_with_kvcache"),
+    "inkling_fa4_rel_attention": (".inkling_fa4.inkling_fa4_rel_attention", "inkling_fa4_rel_attention"),
     "SPARSE_BLOCK_SIZE": (".minimax_sparse_attention.index_topk", "SPARSE_BLOCK_SIZE"),
     "minimax_m3_index_decode": (".minimax_sparse_attention.index_topk", "minimax_m3_index_decode"),
     "minimax_m3_index_decode_score": (
@@ -33,6 +47,7 @@ _OPERATOR_EXPORTS = {
         ".minimax_sparse_attention.sparse_attn",
         "minimax_m3_sparse_attn_decode",
     ),
+    "parallel_moba": (".FLA.moba", "parallel_moba"),
     "parallel_wall_attn": (
         ".FLA.wall_attn.parallel",
         "parallel_wall_attn",

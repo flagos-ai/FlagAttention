@@ -14,7 +14,44 @@
 
 """Input fixtures and independent FP32 references for GDN tests and benchmarks."""
 
+import hashlib
+import importlib
+import os
+import statistics
+import time
+from functools import lru_cache
+from pathlib import Path
+
 import torch
+
+from flag_attn.testing import backend as test_backend
+
+
+def graph_benchmark_enabled():
+    return os.environ.get("FLAG_ATTN_USE_CUDA_GRAPH") == "1" and test_backend.graph_available()
+
+
+def benchmark_callable(fn):
+    """Capture a warmed-up call when graph benchmarking is enabled."""
+    if not graph_benchmark_enabled():
+        return fn
+    device = test_backend.device_fn
+    device.synchronize()
+    graph = device.CUDAGraph()
+    with device.graph(graph):
+        fn()
+    return graph.replay
+
+
+@lru_cache(maxsize=1)
+def benchmark_writer(config):
+    capture = config.pluginmanager.get_plugin("capturemanager")
+
+    def write(line):
+        with capture.global_and_fixture_disabled():
+            print(line, flush=True)
+
+    return write
 
 
 def make_case(
@@ -35,30 +72,30 @@ def make_case(
     pool_min=0,
     projection_padding=0,
 ):
-    gen = torch.Generator(device="cuda").manual_seed(seed)
+    gen = torch.Generator(device=test_backend.device).manual_seed(seed)
     lengths = [length] * n if lengths is None else list(lengths)
     total = sum(lengths)
     width = 2 * h * kdim + hv * vdim
-    packed = torch.randn((total, width + projection_padding), device="cuda", dtype=dtype, generator=gen)
+    packed = torch.randn((total, width + projection_padding), device=test_backend.device, dtype=dtype, generator=gen)
     q, k, v = packed[:, :width].split((h * kdim, h * kdim, hv * vdim), dim=-1)
     q, k, v = q.reshape(1, total, h, kdim), k.reshape(1, total, h, kdim), v.reshape(1, total, hv, vdim)
     if not strided:
         q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-    g = -torch.rand((1, total, hv), device="cuda", dtype=torch.float32, generator=gen)
+    g = -torch.rand((1, total, hv), device=test_backend.device, dtype=torch.float32, generator=gen)
     beta_shape = (1, total, hv, vdim) if vector_beta else (1, total, hv)
-    beta = torch.rand(beta_shape, device="cuda", dtype=torch.float32, generator=gen)
+    beta = torch.rand(beta_shape, device=test_backend.device, dtype=torch.float32, generator=gen)
     maxlen = max(max(lengths, default=0), 1)
     pool = max(pool_min, n * maxlen + 7)
     # One distinct row per request/token; slot zero is reserved.
-    idx = (torch.randperm(n * maxlen, device="cuda", generator=gen) + 1).reshape(n, maxlen).to(torch.int32)
+    idx = (torch.randperm(n * maxlen, device=test_backend.device, generator=gen) + 1).reshape(n, maxlen).to(torch.int32)
     if padding and n > 1:
         idx[-1] = 0
-    accepted = (torch.arange(n, device="cuda", dtype=torch.int32) % maxlen + 1) if spec else None
-    state = torch.randn((pool, hv, vdim, kdim), device="cuda", dtype=state_dtype, generator=gen) * 0.05
+    accepted = (torch.arange(n, device=test_backend.device, dtype=torch.int32) % maxlen + 1) if spec else None
+    state = torch.randn((pool, hv, vdim, kdim), device=test_backend.device, dtype=state_dtype, generator=gen) * 0.05
     offsets = [0]
     for l in lengths:
         offsets.append(offsets[-1] + l)
-    cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    cu = torch.tensor(offsets, device=test_backend.device, dtype=torch.int32)
     return dict(
         q=q,
         k=k,
@@ -135,24 +172,6 @@ def check_close(out, state, ref_out, ref_state):
     assert torch.isfinite(out).all() and torch.isfinite(state).all()
 
 
-def record_recurrent_launch(monkeypatch):
-    import flag_attn.FLA.gated_delta_rule.fused_recurrent as module
-
-    kernel = module._recurrent_fwd_kernel
-    calls = []
-
-    class Recorder:
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                calls.append({**dict(zip(kernel.arg_names, args)), **kwargs})
-                return kernel[grid](*args, **kwargs)
-
-            return launch
-
-    monkeypatch.setattr(module, "_recurrent_fwd_kernel", Recorder())
-    return calls
-
-
 def make_packed_case(
     n=4,
     h=4,
@@ -170,11 +189,11 @@ def make_packed_case(
     )
     width = 2 * h * kdim + hv * vdim
     mixed = c["q"].as_strided((n, width), (c["q"].stride(1), 1), storage_offset=0)
-    gen = torch.Generator(device="cuda").manual_seed(seed + 71)
-    a = torch.randn((n, hv), device="cuda", dtype=dtype, generator=gen)
-    b = torch.randn((n, hv), device="cuda", dtype=dtype, generator=gen)
-    A_log = torch.randn((hv,), device="cuda", generator=gen) * 0.2
-    dt_bias = torch.randn((hv,), device="cuda", generator=gen)
+    gen = torch.Generator(device=test_backend.device).manual_seed(seed + 71)
+    a = torch.randn((n, hv), device=test_backend.device, dtype=dtype, generator=gen)
+    b = torch.randn((n, hv), device=test_backend.device, dtype=dtype, generator=gen)
+    A_log = torch.randn((hv,), device=test_backend.device, generator=gen) * 0.2
+    dt_bias = torch.randn((hv,), device=test_backend.device, generator=gen)
     return dict(
         mixed_qkv=mixed,
         a=a,
@@ -183,14 +202,14 @@ def make_packed_case(
         dt_bias=dt_bias,
         scale=c["scale"],
         initial_state=c["initial_state"],
-        out=torch.empty((n, 1, hv, vdim), device="cuda", dtype=dtype),
+        out=torch.empty((n, 1, hv, vdim), device=test_backend.device, dtype=dtype),
         ssm_state_indices=c["ssm_state_indices"][:, 0],
         use_qk_l2norm_in_kernel=True,
     )
 
 
-def unpack_reference_case(case):
-    """Use FP32 gates, rounding sigmoid beta to b.dtype as in vLLM packed decode."""
+def unpack_reference_case(case, *, beta=None):
+    """Unpack gates for the ordinary recurrence; the default rounds beta to b.dtype."""
     mixed = case["mixed_qkv"]
     n = mixed.shape[0]
     hv, dv, dk = case["initial_state"].shape[1:]
@@ -199,7 +218,8 @@ def unpack_reference_case(case):
     g = -case["A_log"].float().exp() * torch.nn.functional.softplus(
         case["a"].float() + case["dt_bias"].float(), threshold=20
     )
-    beta = case["b"].float().sigmoid().to(case["b"].dtype).float()
+    if beta is None:
+        beta = case["b"].float().sigmoid().to(case["b"].dtype).float()
     return dict(
         q=q.view(n, 1, h, dk),
         k=k.view(n, 1, h, dk),
@@ -217,5 +237,154 @@ def unpack_reference_case(case):
 
 
 @torch.no_grad()
-def reference_packed(case):
-    return reference(unpack_reference_case(case))
+def reference_packed(case, *, beta=None):
+    return reference(unpack_reference_case(case, beta=beta))
+
+
+def measure_decode_providers(providers, state, *, active_rows, cache="warm", warmup_ms=1000, rep_ms=100, rounds=7):
+    """Return per-call milliseconds; state restoration and cache eviction are untimed."""
+    use_graph = test_backend.is_nvidia() and graph_benchmark_enabled()
+
+    # Only the indexed prefix of the state pool is accessed during timing.
+    state = state[:active_rows]
+    original = state.clone()
+    eviction = torch.empty(256 * 1024**2, device=test_backend.device, dtype=torch.uint8) if cache == "cold" else None
+    measurements = {}
+
+    def capture(fn):
+        state.copy_(original)
+        fn()
+        test_backend.device_fn.synchronize()
+        if not use_graph:
+            def time_call():
+                test_backend.device_fn.synchronize()
+                start_time = time.perf_counter()
+                fn()
+                test_backend.device_fn.synchronize()
+                return (time.perf_counter() - start_time) * 1000
+
+            return time_call
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        start = torch.cuda.Event(enable_timing=True, external=True)
+        end = torch.cuda.Event(enable_timing=True, external=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+            start.record()
+            fn()
+            end.record()
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+
+        def time_replay():
+            graph.replay()
+            end.synchronize()
+            return start.elapsed_time(end)
+
+        return time_replay
+
+    def samples(name, budget_ms):
+        measure = measurements[name]
+        stop = time.perf_counter() + budget_ms / 1000
+        values = []
+        while len(values) < 5 or time.perf_counter() < stop:
+            state.copy_(original)
+            if eviction is not None:
+                eviction.zero_()
+            values.append(measure())
+        return values
+
+    try:
+        for name, fn in providers.items():
+            measurements[name] = capture(fn)
+        for name in providers:
+            samples(name, warmup_ms)
+        medians = {name: [] for name in providers}
+        counts = {name: [] for name in providers}
+        names = list(providers)
+        for index in range(rounds):
+            order = names[index % len(names) :] + names[: index % len(names)]
+            for name in order:
+                values = samples(name, rep_ms)
+                medians[name].append(statistics.median(values))
+                counts[name].append(len(values))
+        return {name: statistics.median(values) for name, values in medians.items()}, {
+            "round_medians_ms": medians,
+            "samples_per_round": counts,
+            "warmup_ms": warmup_ms,
+            "rep_ms": rep_ms,
+            "cache": cache,
+            "timer": "gpu_graph" if use_graph else "synchronized_wall",
+            "scope": (
+                "one operator call per CUDA Graph; external events; reset/eviction excluded"
+                if use_graph else "one synchronized operator call including host dispatch; reset/eviction excluded"
+            ),
+        }
+    finally:
+        state.copy_(original)
+
+
+@lru_cache(maxsize=2)
+def load_vllm_recurrent(op_name, write):
+    """Find a callable baseline in either vLLM layout, once per operator."""
+    errors = []
+    for name in (
+        "vllm.third_party.flash_linear_attention.ops.fused_recurrent",
+        "vllm.model_executor.layers.fla.ops.fused_recurrent",
+    ):
+        try:
+            module = importlib.import_module(name)
+            if callable(getattr(module, op_name, None)):
+                return module
+            errors.append(f"{name}: missing callable {op_name}")
+        except (ImportError, AttributeError, RuntimeError) as exc:
+            errors.append(f"{name}: {exc}")
+    write(f"[vLLM baseline unavailable] {op_name}: {'; '.join(errors)}")
+    return None
+
+
+def record_decode_result(record_property, op_name, shape, dtype, state_dtype, module, latency, measurement, write):
+    from benchmark.recording import benchmark_metric, record_benchmark_result
+
+    source = Path(module.__file__) if module is not None else None
+    baseline_ms = latency.get("vllm")
+
+    n, length, h, hv = shape
+    speedup = baseline_ms / latency["candidate"] if baseline_ms is not None and latency["candidate"] > 0 else None
+    ratio = f"{speedup:.2f}x" if speedup is not None else "N/A"
+    baseline = f"{baseline_ms:.4f}" if baseline_ms is not None else "N/A"
+    write(
+        f"{op_name} | {test_backend.get_device_name()} | N={n} L={length} H={h} HV={hv} K=V=128 "
+        f"| {dtype} state={state_dtype} | {measurement['cache']} {measurement['timer']} "
+        f"| FlagAttention={latency['candidate']:.4f} ms | vLLM(ms)={baseline} | speedup={ratio}"
+    )
+    record_benchmark_result(
+        record_property,
+        op_name=op_name,
+        dtype=str(dtype).removeprefix("torch."),
+        mode=f"operator_{measurement['timer']}_{measurement['cache']}",
+        result=[
+            benchmark_metric(
+                case_id="N{}_L{}_H{}_HV{}_{}_{}_{}".format(
+                    *shape, str(dtype).removeprefix("torch."), str(state_dtype).removeprefix("torch."), measurement["cache"]
+                ),
+                shape_detail=dict(
+                    zip(("N", "L", "H", "HV"), shape),
+                    K=128,
+                    V=128,
+                    state_dtype=str(state_dtype),
+                    cache=measurement["cache"],
+                    workload="mtp" if shape[1] > 1 else "decode",
+                ),
+                latency=latency["candidate"],
+                latency_base=baseline_ms,
+                speedup=speedup,
+            )
+        ],
+        baseline_name="vllm" if module is not None else None,
+        baseline_version=importlib.import_module("vllm").__version__ if module is not None else None,
+        baseline_source=str(source) if source is not None else None,
+        baseline_sha256=hashlib.sha256(source.read_bytes()).hexdigest() if source is not None else None,
+        measurement=measurement,
+    )
