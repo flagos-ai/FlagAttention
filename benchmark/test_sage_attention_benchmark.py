@@ -325,7 +325,6 @@ def _run_benchmark_cases(
 
 
 @pytest.mark.sage_attention
-@pytest.mark.skipif(test_backend.device == "npu", reason="Ascend uses the causal benchmark below")
 @pytest.mark.skipif(
     not test_backend.supports_operator("sage_attention"), reason=test_backend.skip_reason("sage_attention")
 )
