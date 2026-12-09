@@ -17,6 +17,9 @@
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "parallel_parallax": (".parallax", "parallel_parallax"),
+    "parallax_decode": (".parallax", "parallax_decode"),
+    "parallax_attn_with_kvcache": (".parallax", "parallax_attn_with_kvcache"),
     "parallel_forgetting_attn": (".hopper.forgetting.dispatch", "parallel_forgetting_attn"),
     "prepare_forgetting_attention": (".hopper.forgetting.dispatch", "prepare_forgetting_attention"),
     "forgetting_attention_fwd_config": (".forgetting.config", "get_fwd_config"),
