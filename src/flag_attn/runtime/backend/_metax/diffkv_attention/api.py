@@ -161,13 +161,16 @@ def _implementation():
 
 _IMPLEMENTATION_EXPORTS = frozenset(
     {
+        "decode_config",
         "get_num_par_softmax_segments",
+        "paged_decode",
         "should_use_fused_reducer",
+        "try_packed_decode",
     }
 )
 
 def __getattr__(name: str):
-    """Lazily expose scheduling utilities without an import cycle."""
+    """Expose implementation helpers without an import cycle."""
     if name in _IMPLEMENTATION_EXPORTS:
         return getattr(_implementation(), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -248,7 +251,6 @@ def unified_attention_diffkv(
 # Public decode interface and workspace preparation
 # -----------------------------------------------------------------------------
 
-@torch.no_grad()
 def diffkv_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -288,6 +290,25 @@ def diffkv_attention(
         dtype and device as ``query``.
     """
     _validate_backend_argument(backend)
+    impl = _implementation()
+    if (
+        num_segments is None and path in ("2d", "3d") and type(window_size) is int
+        and (window_size == -1 or 0 < window_size <= 128)
+        and (attn_scale is None or type(attn_scale) in (float, int))
+        and not impl._DIFFKV_AUTOTUNE
+    ):
+        packed = impl.try_packed_decode(
+            query, key_cache, value_cache, context_lens, block_tables, attn_scale, window_size, path,
+        )
+        if packed is not None:
+            return packed
+    return _general_decode(query, key_cache, value_cache, context_lens, block_tables,
+                           attn_scale, window_size, path, num_segments, backend)
+
+
+@torch.no_grad()
+def _general_decode(query, key_cache, value_cache, context_lens, block_tables,
+                    attn_scale, window_size, path, num_segments, backend):
     batch, num_query_heads, head_size_qk, head_size_v = _validate_public_inputs(
         query,
         key_cache,
@@ -299,7 +320,8 @@ def diffkv_attention(
     num_kv_heads = key_cache.shape[2]
     if attn_scale is None:
         attn_scale = head_size_qk**-0.5
-    cast_indices = _implementation().cast_indices
+    impl = _implementation()
+    cast_indices = impl.cast_indices
     context_lens = cast_indices(context_lens)
     block_tables = cast_indices(block_tables)
     out = torch.empty(
@@ -309,31 +331,46 @@ def diffkv_attention(
     )
     cu_seqlens_q = context_lens
     max_seqlen_k = block_tables.shape[1] * key_cache.shape[1]
-    path = _implementation()._normalize_path(path)
+    path = impl._normalize_path(path)
     use_3d = path == "3d"
-    if use_3d:
-        if (
-            num_segments is None
-            and 0 < window_size <= 128
-        ):
+    auto_segments = use_3d and num_segments is None
+    if auto_segments:
+        if 0 < window_size <= 128:
             num_segments = 1
-        if num_segments is None:
-            num_segments = _implementation().get_num_par_softmax_segments(
+        else:
+            num_segments = impl.get_num_par_softmax_segments(
                 max_seqlen_k,
                 batch,
                 True,
-                total_num_q_blocks=(
-                    batch
-                    if (
-                        window_size < 0
-                        and max_seqlen_k > 1024
-                    )
-                    else 2 * batch
-                ),
+                total_num_q_blocks=batch if window_size < 0 and max_seqlen_k > 1024 else 2 * batch,
                 num_kv_heads=num_kv_heads,
-                num_sms=_implementation()._device_num_sms(query.device),
+                num_sms=impl._device_num_sms(query.device),
                 block_size=key_cache.shape[1],
             )
+
+    if (
+        batch > 0
+        and head_size_qk == HEAD_SIZE_QK
+        and head_size_v == HEAD_SIZE_V
+        and key_cache.shape[1] == DEFAULT_BLOCK_SIZE
+        and num_query_heads // num_kv_heads in (8, 16)
+        and window_size <= 128
+        and (not use_3d or auto_segments or (window_size > 0 and num_segments == 1))
+        and not impl._DIFFKV_AUTOTUNE
+    ):
+        tile, splits = impl.decode_config(
+            max_seqlen_k, batch * num_kv_heads, impl._device_num_sms(query.device),
+            window_size, use_3d, num_segments if use_3d else 1,
+        )
+        if tile is not None:
+            return impl.paged_decode(
+                query, key_cache, value_cache, context_lens, block_tables, out,
+                attn_scale, window_size, tile, splits,
+            )
+        if auto_segments:
+            num_segments = splits
+
+    if use_3d:
         direct_single = 0 < window_size <= 128 and num_segments == 1
         if direct_single:
             segm_output = segm_max = segm_expsum = None
