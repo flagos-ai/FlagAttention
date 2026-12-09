@@ -15,7 +15,7 @@ import torch_npu  # noqa: F401; initialize Ascend runtime before importing TLE
 import triton
 import triton.language as tl
 
-from ._utils import _launch_cached
+from ._utils import _launch_on_device
 import triton.experimental.tle as tle  # noqa: F401
 from triton.experimental.tle.language.dsa import tile_alloc, tile_copy, tile_to_tensor, extract_slice
 
@@ -201,20 +201,20 @@ def decode_large_mha_fullscore(q, r, k, v, *, scale: float, out, merge_kernel, n
     scores1 = torch.empty((bh, length), device=q.device, dtype=torch.float32)
     scores2 = torch.empty_like(scores1)
 
-    _launch_cached(
+    _launch_on_device(
         _prepack_qr_m2, (bh,),
         (q, r, packed, dim,),
         num_warps=4,
         num_stages=1,
     )
-    _launch_cached(
+    _launch_on_device(
         _score_qkrk_full, (bh, num_splits),
         (packed, k, scores1, scores2, scale * _LOG2E, length, heads, heads, dim, _BN, num_splits, triton.cdiv(triton.cdiv(length, _BN), num_splits),),
         num_warps=4,
         num_stages=2,
     )
     if num_splits == 1:
-        _launch_cached(
+        _launch_on_device(
             _corrected_fullcache_pv, (bh,),
             (scores1, scores2, v, out, length, heads, heads, dim, _V_TILE, triton.next_power_of_2(length),),
             num_warps=4,
@@ -228,7 +228,7 @@ def decode_large_mha_fullscore(q, r, k, v, *, scale: float, out, merge_kernel, n
     partial_d2 = torch.empty_like(partial_m)
     partial_o1 = torch.empty((bh, num_splits, dim), device=q.device, dtype=torch.float32)
     partial_o2 = torch.empty_like(partial_o1)
-    _launch_cached(
+    _launch_on_device(
         _split_pv_full_d, (bh, num_splits),
         (scores1, scores2, v, partial_m, partial_d1, partial_d2, partial_o1, partial_o2, length, heads, heads, dim, tok_per_split, triton.next_power_of_2(tok_per_split), num_splits, _V_TILE, num_v_blocks,),
         num_warps=4,

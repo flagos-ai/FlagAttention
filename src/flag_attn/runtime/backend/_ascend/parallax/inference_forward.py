@@ -10,8 +10,7 @@ import triton.compiler.errors as compiler_errors
 
 _COMPILE_ERRORS = (subprocess.CalledProcessError,) + tuple(getattr(compiler_errors, name) for name in ("CompilationError", "MLIRCompilationError") if hasattr(compiler_errors, name))
 
-from ._utils import _launch_cached
-from . import native_softmax as _native_softmax
+from ._utils import _launch_on_device
 
 _COMPILE_FAILURES = {}
 _SCRATCH_LIMITS = {}
@@ -106,34 +105,41 @@ def _rect_scores(Q, R, K, Scores, Projection, ScaleLog2,
 
 
 @triton.jit
-def _rect_softmax(Scores, Projection, Probability,
-                  T: tl.constexpr, BR: tl.constexpr, NK: tl.constexpr,
-                  ROW_TILES: tl.constexpr, GRID: tl.constexpr,
-                  REPEATS: tl.constexpr):
+def _rect_softmax(
+    Scores,
+    Projection,
+    Probability,
+    T: tl.constexpr,
+    NK: tl.constexpr,
+    START: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BR: tl.constexpr,
+    ROW_TILES: tl.constexpr,
+    GRID: tl.constexpr,
+    REPEATS: tl.constexpr,
+):
     pid = tl.program_id(0)
-    bh = tl.program_id(1)
-    rr = tl.arange(0, BR)
-    col = tl.arange(0, NK)
+    head = tl.program_id(1)
+    col = tl.arange(0, WIDTH)
     for repeat in range(REPEATS):
         job = pid + repeat * GRID
         if job < ROW_TILES:
-            row = job * BR + rr
-            offset = (bh * T + row[:, None]) * NK + col[None, :]
-            valid = (row[:, None] < T) & (col[None, :] < T) & (col[None, :] <= row[:, None])
-            score = tl.load(Scores + offset, valid, other=-float('inf')).to(tl.float32)
-            rk = tl.load(Projection + offset, valid, other=0.).to(tl.float32)
-            maximum = tl.max(score, 1, keep_dims=True)
-            safe = tl.where(maximum == -float('inf'), 0., maximum)
-            weight = tl.exp2(score - safe)
-            denom = tl.sum(weight, 1, keep_dims=True)
+            row = START + job * BR + tl.arange(0, BR)
+            offset = (head * T + row[:, None]) * NK + col[None, :]
+            in_bounds = row[:, None] < T
+            score = tl.load(Scores + offset, in_bounds, other=0.)
+            rk = tl.load(Projection + offset, in_bounds, other=0.)
+
+            # The score kernel only initializes the causal tiles.
+            causal = col[None, :] <= row[:, None]
+            score = tl.where(causal, score, -float("inf"))
+            rk = tl.where(causal, rk, 0.)
+            weight = tl.exp2(score - tl.max(score, 1)[:, None])
+            inv = 1. / tl.sum(weight, 1)
             weighted_rk = weight * rk
-            inv = tl.where(row[:, None] < T, 1. / denom, 0.)
-            mean_rk = tl.sum(weighted_rk, 1, keep_dims=True) * inv
-            corrected = (weight * (1. + mean_rk) - weighted_rk) * inv
-            # Zero future entries only through the consumer key-tile boundary.
-            # BR divides128 and PV M is128, so every read is initialized.
-            prefix_end = tl.cdiv(job * BR + BR, 128) * 128
-            tl.store(Probability + offset, corrected, (row[:, None] < T) & (col[None, :] < prefix_end))
+            mean_rk = tl.sum(weighted_rk, 1) * inv
+            corrected = (weight * (1. + mean_rk[:, None]) - weighted_rk) * inv[:, None]
+            tl.store(Probability + offset, corrected, in_bounds)
 
 
 @triton.jit
@@ -195,11 +201,11 @@ def inference_forward(q, r, k, v, scale):
         output = torch.empty_like(q)
         try:
             if BD <= 64 and T * B * HQ <= 65535 and B * HQ * T * NK * BD <= 2 * 1024 * 1024:
-                _launch_cached(_short_vector_inference, (T, B * HQ),
+                _launch_on_device(_short_vector_inference, (T, B * HQ),
                                (q, r, k, v, output, float(scale) * 1.4426950216,
                                 T, HQ, H, D, BD, NK), num_warps=4, num_stages=1)
             else:
-                _launch_cached(_full_key_inference, (_host_cdiv(T, 16), B * HQ),
+                _launch_on_device(_full_key_inference, (_host_cdiv(T, 16), B * HQ),
                                (q, r, k, v, output, float(scale) * 1.4426950216,
                                 T, HQ, H, D, BD, 16, NK), num_warps=4, num_stages=1)
             return output
@@ -224,7 +230,7 @@ def inference_forward(q, r, k, v, scale):
     output = torch.empty_like(q)
     try:
         if full_key:
-            _launch_cached(_full_key_inference, (_host_cdiv(T, 16), B * HQ),
+            _launch_on_device(_full_key_inference, (_host_cdiv(T, 16), B * HQ),
                            (q, r, k, v, output, float(scale) * 1.4426950216,
                             T, HQ, H, D, BD, 16, NK), num_warps=4, num_stages=1)
             return output
@@ -236,20 +242,28 @@ def inference_forward(q, r, k, v, scale):
         score_m = 128 if D == 64 else 64
         pv_m = 128
         score_tiles = _host_cdiv(T, score_m)
-        row_block = min(8, max(1, 8192 // NK))
-        rows = _host_cdiv(T, row_block)
+        # Each prefix covers whole 128-column PV tiles. Earlier query rows
+        # can therefore use a narrower softmax without changing the PV kernel.
+        prefix_widths = (NK // 4, NK // 2, NK) if 2048 <= NK <= 8192 else (NK,)
         for head_start in range(0, B * HQ, chunk_heads):
             heads = min(chunk_heads, B * HQ - head_start)
-            _launch_cached(_rect_scores, (score_tiles, heads),
+            _launch_on_device(_rect_scores, (score_tiles, heads),
                            (q, r, k, scores, projection, float(scale) * 1.4426950216,
                             T, HQ, H, D, BD, score_m, BN, NK, head_start),
                            num_warps=4, num_stages=1)
-            grid, repeats = _fold_grid(rows, heads)
-            if not _native_softmax.launch(scores, projection, probability, T, NK, heads):
-                _launch_cached(_rect_softmax, (grid, heads),
-                               (scores, projection, probability, T, row_block, NK,
-                                rows, grid, repeats), num_warps=4, num_stages=1)
-            _launch_cached(_rect_pv, (_host_cdiv(T, pv_m), heads),
+            start = 0
+            for width in prefix_widths:
+                row_block = max(1, min(16, 8192 // width))
+                rows = _host_cdiv(min(T, width) - start, row_block)
+                grid, repeats = _fold_grid(rows, heads)
+                _launch_on_device(
+                    _rect_softmax, (grid, heads),
+                    (scores, projection, probability, T, NK, start, width, row_block,
+                     rows, grid, repeats),
+                    num_warps=4, num_stages=1,
+                )
+                start = width
+            _launch_on_device(_rect_pv, (_host_cdiv(T, pv_m), heads),
                            (probability, v, output, T, HQ, H, D, BD, pv_m,
                             BN, NK, head_start), num_warps=4, num_stages=1)
         return output
