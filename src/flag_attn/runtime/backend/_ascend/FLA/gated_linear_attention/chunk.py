@@ -12,65 +12,43 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fixed-length chunked GLA forward for Ascend.
-
-Gates are cumsummed in log2 units within each chunk (BT=64). The state scan
-computes h_next = exp2(g_last) * h + (k * exp2(g_last - g_cum))^T @ v;
-output combines the incoming state projection with causal A @ v.
-Dots and running states use FP32; stored chunk states use the input dtype.
-Both [K,V] and state_v_first [V,K] state layouts are supported.
-
-Intra-chunk A normally uses BC=16 panels with midpoint exponent references
-and a capped query factor to limit overflow under strong gate decay.
-For K=V=128 and T>=1024, A and output are fused. Chunks with midpoint gate
-span <=60 log2 units and sufficient q/k exponent headroom use a full-width
-dot; others consume panels immediately. Each branch stores independently
-to avoid a CANN 9.1 mixed-core accumulator-merge compilation failure.
-Training saves A for backward dv; fused inference omits its allocation.
-
-Chunk-parallel launches are grouped with a 512-program budget to bound
-runtime scratch. The backward lives in chunk_bwd.py; packed and host-split
-varlen paths are dispatched separately by api.py."""
+"""Fixed-length chunked GLA forward for Ascend."""
 
 import torch
 import triton
 import triton.language as tl
 
+try:
+    from triton.language.extra.cann.extension import extract_slice
+except ImportError:
+    extract_slice = None
+
+# Without row extraction, use 64 keys to fit the gate tile in UB.
+PREP_BK = 128 if extract_slice is not None else 64
+GATE_BK = tl.constexpr(PREP_BK)
+
 RCP_LN2 = tl.constexpr(1.4426950216)
-# State-scan chunk size and intra-chunk panel width. Midpoint references
-# limit each gate factor's exponent span; PANEL_LOG_MAX caps the query factor.
 BT = 64
 BC = 16
-# Cap on the panel exponent, in log2 units.  It keeps rows above the panel
-# finite (their dA / q values are zero) without touching the in-panel factors.
+# Cap the log2 exponent for masked query rows to avoid overflow.
 PANEL_LOG_MAX = tl.constexpr(100.0)
-# Keep both whole-chunk gate factors representable with headroom for operands.
 WIDE_LOG_SPAN_MAX = tl.constexpr(60.0)
-# Launch tiles.  The state scan and the output projection use much wider tiles
-# than the intra-chunk matrix: both amortise redundant k/v (resp. h) loads.
 BK = 64
 BK_W = 256
 BV = 256
 STATE_BK = 128
 STATE_BV = 128
 MAX_HEAD_DIM = 512
-# Cap on the number of programs of one chunk-parallel launch; see the module
-# docstring.  Small problems stay below it and run a single launch.
 MAX_PROGRAMS = 1024
-# Fixed-length launches use a smaller program budget to reduce peak scratch
-# memory. Keep the packed varlen default separate: its short batches are
-# launch-bound.
+# Limit scratch space for fixed-length launches.
 FIXED_MAX_PROGRAMS = 512
 
 
-def _chunks_per_launch(programs: int, nt: int, max_programs: int | None = None) -> int:
-    """Chunks covered by one launch of a kernel whose full grid is ``programs``.
-
-    A full grid at or below the program budget runs as a single launch; wider
-    grids are split into ``ceil(programs / budget)`` groups of contiguous
-    chunks. The default budget is ``MAX_PROGRAMS``; fixed-length callers use
-    ``FIXED_MAX_PROGRAMS`` to reduce launch scratch.
-    """
+def _chunks_per_launch(
+    programs: int,
+    nt: int,
+    max_programs: int | None = None,
+) -> int:
     budget = MAX_PROGRAMS if max_programs is None else max_programs
     groups = max(1, triton.cdiv(programs, budget))
     return triton.cdiv(nt, groups)
@@ -78,12 +56,13 @@ def _chunks_per_launch(programs: int, nt: int, max_programs: int | None = None) 
 
 @triton.jit
 def exp2(x):
-    """Base-2 exponential in float32 (gates are pre-scaled by log2(e))."""
     return tl.exp2(x.to(tl.float32))
 
 
-def _state_tiles(K: int, V: int) -> tuple[int, int]:
-    """Tile sizes of the sequential state scan, clamped to the head dims."""
+def _state_tiles(
+    K: int,
+    V: int,
+) -> tuple[int, int]:
     return min(STATE_BK, triton.next_power_of_2(K)), min(STATE_BV, triton.next_power_of_2(V))
 
 
@@ -97,7 +76,7 @@ def chunk_gla_fwd_cumsum_kernel(
     BT: tl.constexpr,
     BK: tl.constexpr,
 ):
-    """Per-chunk inclusive cumsum of the gate, in base-2 log units."""
+    """Compute the inclusive per-chunk gate sum in log2 units."""
     i_t = tl.program_id(0)
     i_k = tl.program_id(1)
     i_bh = tl.program_id(2).to(tl.int64)
@@ -115,7 +94,7 @@ def chunk_gla_fwd_cumsum_kernel(
 
 @triton.jit
 def _wide_operand_safe(x):
-    """Leave headroom for the gate factors; biased exponents 67/187 encode +/-60."""
+    """Biased exponents 67 and 187 encode the bounds for [2^-60, 2^60)."""
     if x.dtype == tl.float16:
         magnitude = x.to(tl.uint16, bitcast=True) & 0x7fff
         return magnitude < 0x7c00
@@ -128,40 +107,59 @@ def _wide_operand_safe(x):
 
 
 @triton.jit
-def _wide_block_unsafe(q, k, offsets, mask):
+def _wide_block_unsafe(
+    q,
+    k,
+    offsets,
+    mask,
+):
     b_q = tl.load(q + offsets, mask=mask, other=0.0)
     b_k = tl.load(k + offsets, mask=mask, other=0.0)
     unsafe = mask & ~(_wide_operand_safe(b_q) & _wide_operand_safe(b_k))
-    return tl.max(tl.max(unsafe.to(tl.int32), axis=0), axis=0)
+    return tl.max(tl.max(unsafe.to(tl.float32), axis=0), axis=0).to(tl.int32)
 
 
 @triton.jit(do_not_specialize=["T"])
 def chunk_gla_fwd_cumsum_wide_kernel(
-    q, k, g, g_cum, wide_ok, T,
-    H: tl.constexpr, K: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
+    q,
+    k,
+    g,
+    g_cum,
+    wide_ok,
+    T,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+    FULL: tl.constexpr = False,
 ):
-    """Compute gates and one device-side wide-dot eligibility flag per chunk/head."""
-    i_t = tl.program_id(0)
-    i_bh = tl.program_id(1).to(tl.int64)
+    """Compute cumulative gates and whole-chunk dot eligibility per head."""
+    i_t = tl.program_id(1)
+    i_bh = tl.program_id(0).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     o_t = i_t * BT + tl.arange(0, BT)
     o_k = tl.arange(0, BK)
-    m = (o_t[:, None] < T) & (o_k[None, :] < K)
+    if FULL:
+        m = tl.full((BT, BK), True, tl.int1)
+    else:
+        m = (o_t[:, None] < T) & (o_k[None, :] < K)
     off = i_b * T * H * K + i_h * K + o_t[:, None] * (H * K) + o_k[None, :]
     b_g = tl.load(g + off, mask=m, other=0.0).to(tl.float32)
     b_g = tl.cumsum(b_g * RCP_LN2, axis=0)
     tl.store(g_cum + off, b_g, mask=m)
 
-    mid = tl.minimum(BT // 2, T - 1 - i_t * BT)
-    b_ref = tl.sum(tl.where(tl.arange(0, BT)[:, None] == mid, b_g, 0.0), axis=0)
-    span = tl.max(tl.max(tl.where(m, tl.abs(b_g - b_ref[None, :]), 0.0), axis=0), axis=0)
+    if FULL:
+        b_ref = tl.reshape(extract_slice(b_g, [BT // 2, 0], [1, BK], [1, 1]), (BK,))
+        span = tl.max(tl.max(tl.abs(b_g - b_ref[None, :]), axis=0), axis=0)
+    else:
+        mid = tl.minimum(BT // 2, T - 1 - i_t * BT)
+        b_ref = tl.sum(tl.where(tl.arange(0, BT)[:, None] == mid, b_g, 0.0), axis=0)
+        span = tl.max(tl.max(tl.where(m, tl.abs(b_g - b_ref[None, :]), 0.0), axis=0), axis=0)
     p_flag = wide_ok + (i_b * tl.cdiv(T, BT) + i_t) * H + i_h
     if span <= WIDE_LOG_SPAN_MAX:
-        # fp16 finite values already have sufficient headroom. For bf16/fp32,
-        # nonzero magnitudes must lie in [2^-60, 2^60), so multiplying by
-        # either gate factor cannot overflow or underflow an operand to zero.
+        # Nonzero BF16 and FP32 operands need exponent headroom for gate scaling.
         if q.dtype.element_ty == tl.float32 or k.dtype.element_ty == tl.float32:
-            # Scan fp32 operands in halves so they fit beside the cumsum tile.
+            # Scan 64 FP32 keys at a time to fit alongside the cumulative gates in UB.
             any_unsafe = tl.full((), 0, tl.int32)
             for i_k in range(tl.cdiv(K, 64)):
                 cols = i_k * 64 + tl.arange(0, 64)
@@ -173,6 +171,51 @@ def chunk_gla_fwd_cumsum_wide_kernel(
         tl.store(p_flag, any_unsafe == 0)
         return
     tl.store(p_flag, False)
+
+
+@triton.jit(do_not_specialize=["T"])
+def _prepare_gates(
+    q,
+    k,
+    g,
+    g_cum,
+    qg,
+    kg,
+    ok,
+    scale,
+    T,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Prepare gated queries and keys for reuse across value tiles."""
+    ik = tl.program_id(0)
+    bh = tl.program_id(1).to(tl.int64)
+    it = tl.program_id(2)
+    t = it * BT + tl.arange(0, BT)
+    j = ik * BK + tl.arange(0, BK)
+    off = ((bh // H * T + t[:, None]) * H + bh % H) * K + j[None, :]
+    bg = tl.load(g + off).to(tl.float32)
+    cg = tl.cumsum(bg * RCP_LN2, axis=0)
+    tl.store(g_cum + off, cg)
+    bq = tl.load(q + off)
+    tl.store(qg + off, (bq * exp2(cg) * scale).to(tl.bfloat16))
+    if BK == 128:
+        last = tl.reshape(extract_slice(cg, [BT - 1, 0], [1, BK], [1, 1]), (BK,))
+    else:
+        last = tl.sum(tl.where(tl.arange(0, BT)[:, None] == BT - 1, cg, 0.0), axis=0)
+    bk = tl.load(k + off)
+    tl.store(kg + off, (bk * exp2(last[None, :] - cg)).to(tl.bfloat16))
+
+    if BK == 128:
+        mid = tl.reshape(extract_slice(cg, [BT // 2, 0], [1, BK], [1, 1]), (BK,))
+    else:
+        mid = tl.sum(tl.where(tl.arange(0, BT)[:, None] == BT // 2, cg, 0.0), axis=0)
+    span = tl.max(tl.max(tl.abs(cg - mid[None, :]), axis=0), axis=0)
+    bad = ~(_wide_operand_safe(bq) & _wide_operand_safe(bk))
+    safe = (span <= WIDE_LOG_SPAN_MAX) & (tl.max(tl.max(bad.to(tl.float32), axis=0), axis=0) == 0)
+    tl.store(ok + (bh * (T // BT) + it) * tl.cdiv(K, BK) + ik, safe)
 
 
 @triton.jit(do_not_specialize=["T", "NT"])
@@ -194,8 +237,10 @@ def chunk_gla_fwd_h_kernel(
     USE_INITIAL_STATE: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
+    FAST_BF16: tl.constexpr,
+    PREPARED: tl.constexpr,
 ):
-    """Sequential inter-chunk state scan; stores the state entering each chunk."""
+    """Store the state entering each chunk."""
     i_k = tl.program_id(0)
     i_v = tl.program_id(1)
     i_bh = tl.program_id(2).to(tl.int64)
@@ -220,7 +265,8 @@ def chunk_gla_fwd_h_kernel(
 
     base_k = i_b * T * H * K + i_h * K
     base_v = i_b * T * H * V + i_h * V
-    for i_t in range(NT):
+    # Only the incoming state of the last chunk is needed for stateless inference.
+    for i_t in range(NT - (1 if FAST_BF16 else 0)):
         o_t = i_t * BT + tl.arange(0, BT)
         m_t = o_t < T
         m_kt = m_k[:, None] & m_t[None, :]
@@ -239,13 +285,22 @@ def chunk_gla_fwd_h_kernel(
         last_idx = tl.where(last_idx < T, last_idx, T - 1)
         b_gl = tl.load(g_cum + base_k + last_idx * (H * K) + o_k, mask=m_k, other=0.0)
         b_k = tl.load(k + base_k + o_t[None, :] * (H * K) + o_k[:, None], mask=m_kt, other=0.0)
-        b_g = tl.load(g_cum + base_k + o_t[None, :] * (H * K) + o_k[:, None], mask=m_kt, other=0.0)
         b_v = tl.load(v + base_v + o_t[:, None] * (H * V) + o_v[None, :], mask=m_tv, other=0.0)
+        if PREPARED:
+            b_h = tl.dot(b_k, b_v) + b_h * exp2(b_gl)[:, None]
+        else:
+            b_g = tl.load(g_cum + base_k + o_t[None, :] * (H * K) + o_k[:, None], mask=m_kt, other=0.0)
+            b_h = b_h * exp2(b_gl)[:, None]
+            b_ke = b_k.to(tl.float32) * exp2(b_gl[:, None] - b_g)
+            if FAST_BF16:
+                b_h = tl.dot(b_ke.to(tl.bfloat16), b_v, b_h)
+            else:
+                b_h = tl.dot(b_ke, b_v.to(tl.float32), b_h)
 
-        b_h = b_h * exp2(b_gl)[:, None]
-        b_ke = b_k.to(tl.float32) * exp2(b_gl[:, None] - b_g)
-        b_h = tl.dot(b_ke, b_v.to(tl.float32), b_h)
-
+    if FAST_BF16:
+        last_h = ((i_b * NT + NT - 1) * H + i_h) * K * V
+        tl.store(h + last_h + o_k[:, None].to(tl.int64) * V + o_v[None, :],
+                 b_h.to(h.dtype.element_ty), mask=m_h)
     if STORE_FINAL_STATE:
         p_ht = ht + i_bh * K * V
         if STATE_V_FIRST:
@@ -257,6 +312,7 @@ def chunk_gla_fwd_h_kernel(
 
 @triton.jit(do_not_specialize=["T", "I_T_LO"])
 def chunk_gla_fwd_A_kernel(
+    wide_tiles,
     q,
     k,
     g_cum,
@@ -264,23 +320,42 @@ def chunk_gla_fwd_A_kernel(
     scale,
     T,
     I_T_LO,
+    BH: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     BT: tl.constexpr,
     BC: tl.constexpr,
     BK: tl.constexpr,
 ):
-    """Intra-chunk causal matrix: A[i, j] = scale * q_i.k_j * exp2(g_i - g_j).
+    if BH:
+        for task in range(tl.program_id(0), (T // BT) * BH, tl.num_programs(0)):
+            i_t = task // BH
+            i_bh = (task % BH).to(tl.int64)
+            _chunk_gla_A_tile(wide_tiles, q, k, g_cum, A, scale, T, i_t, i_bh, H, K, BT, BC, BK)
+    else:
+        i_t = tl.program_id(1) + I_T_LO
+        i_bh = tl.program_id(0).to(tl.int64)
+        _chunk_gla_A_tile(wide_tiles, q, k, g_cum, A, scale, T, i_t, i_bh, H, K, BT, BC, BK)
 
-    A is built in ``BC``-wide column panels.  The panel *midpoint* is the
-    exponent reference, so the key and the query factor each span at most
-    ``BC // 2`` tokens and the row factor is capped at ``PANEL_LOG_MAX``.  A
-    single 64-token reference, or even a 16-token one anchored at the panel
-    start, lets those exponentials run past the float32 range for strongly
-    decaying gates.
-    """
-    i_t = tl.program_id(0) + I_T_LO
-    i_bh = tl.program_id(1).to(tl.int64)
+
+@triton.jit
+def _chunk_gla_A_tile(
+    wide_tiles,
+    q,
+    k,
+    g_cum,
+    A,
+    scale,
+    T,
+    i_t,
+    i_bh,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+    BC: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Use the chunk or panel midpoint as the common exponent reference for Q and K."""
     i_b, i_h = i_bh // H, i_bh % H
 
     o_j = tl.arange(0, BT)
@@ -289,34 +364,59 @@ def chunk_gla_fwd_A_kernel(
     m_t = o_t < T
     base_k = i_b * T * H * K + i_h * K
 
-    for i_p in tl.static_range(BT // BC):
-        c0 = i_t * BT + i_p * BC
-        if c0 < T:
-            o_c = c0 + o_r
-            m_c = o_c < T
-            c_mid = tl.minimum(c0 + BC // 2, T - 1)
-            # Rows above the panel are never needed for these columns; dropping
-            # them from the load also keeps their exponent inside float32.
-            m_q = m_t & (o_t >= c0)
-            b_A = tl.zeros([BT, BC], dtype=tl.float32)
-            for i_k in range(tl.cdiv(K, BK)):
-                o_k = i_k * BK + tl.arange(0, BK)
-                m_k = o_k < K
-                b_ref = tl.load(g_cum + base_k + c_mid * (H * K) + o_k, mask=m_k, other=0.0)
-                b_q = tl.load(q + base_k + o_t[:, None] * (H * K) + o_k[None, :],
-                              mask=m_q[:, None] & m_k[None, :], other=0.0)
-                b_g = tl.load(g_cum + base_k + o_t[:, None] * (H * K) + o_k[None, :],
-                              mask=m_q[:, None] & m_k[None, :], other=0.0)
-                b_qg = b_q.to(tl.float32) * exp2(tl.minimum(b_g - b_ref[None, :], PANEL_LOG_MAX))
-                b_kt = tl.load(k + base_k + o_c[None, :] * (H * K) + o_k[:, None],
-                               mask=m_k[:, None] & m_c[None, :], other=0.0)
-                b_gt = tl.load(g_cum + base_k + o_c[None, :] * (H * K) + o_k[:, None],
-                               mask=m_k[:, None] & m_c[None, :], other=0.0)
-                b_kg = b_kt.to(tl.float32) * exp2(b_ref[:, None] - b_gt)
-                b_A = tl.dot(b_qg, b_kg, b_A)
-            b_A = tl.where(o_t[:, None] >= o_c[None, :], b_A * scale, 0.0)
-            p_A = A + (i_b * T + o_t)[:, None] * (H * BT) + i_h * BT + (o_c - i_t * BT)[None, :]
-            tl.store(p_A, b_A, mask=m_t[:, None])
+    if wide_tiles is not None:
+        # A whole-chunk dot requires every key tile to pass the range check.
+        valid = tl.full((), 1, tl.int32)
+        for j in tl.static_range(K // GATE_BK):
+            valid = tl.minimum(valid, tl.load(wide_tiles + (i_bh * (T // BT) + i_t) * (K // GATE_BK) + j))
+    else:
+        valid = tl.full((), 0, tl.int32)
+    if valid != 0:
+        acc = tl.zeros([BT, BT], tl.float32)
+        for block in range(tl.cdiv(K, 128)):
+            cols = block * 128 + tl.arange(0, 128)
+            offsets = base_k + o_t[:, None] * (H * K) + cols[None, :]
+            mask = m_t[:, None] & (cols[None, :] < K)
+            q0 = tl.load(q + offsets, mask, 0.0)
+            k0 = tl.load(k + offsets, mask, 0.0)
+            g0 = tl.load(g_cum + offsets, mask, 0.0)
+            mid = tl.minimum(i_t * BT + BT // 2, T - 1)
+            ref = tl.load(g_cum + base_k + mid * (H * K) + cols, cols < K, 0.0)
+            diff = g0 - ref[None, :]
+            q1 = q0.to(tl.float32) * exp2(diff)
+            k1 = k0.to(tl.float32) * exp2(-diff)
+            acc = tl.dot(q1, tl.trans(k1), acc)
+        acc = tl.where(o_j[:, None] >= o_j[None, :], acc * scale, 0.0)
+        dst = A + (i_b * T + o_t)[:, None] * (H * BT) + i_h * BT + o_j[None, :]
+        tl.store(dst, acc, mask=m_t[:, None])
+    else:
+        for i_p in tl.static_range(BT // BC):
+            c0 = i_t * BT + i_p * BC
+            if c0 < T:
+                o_c = c0 + o_r
+                m_c = o_c < T
+                c_mid = tl.minimum(c0 + BC // 2, T - 1)
+                # Mask earlier queries before exponentiation to avoid overflow above the panel.
+                m_q = m_t & (o_t >= c0)
+                b_A = tl.zeros([BT, BC], dtype=tl.float32)
+                for i_k in range(tl.cdiv(K, BK)):
+                    o_k = i_k * BK + tl.arange(0, BK)
+                    m_k = o_k < K
+                    b_ref = tl.load(g_cum + base_k + c_mid * (H * K) + o_k, mask=m_k, other=0.0)
+                    b_q = tl.load(q + base_k + o_t[:, None] * (H * K) + o_k[None, :],
+                                  mask=m_q[:, None] & m_k[None, :], other=0.0)
+                    b_g = tl.load(g_cum + base_k + o_t[:, None] * (H * K) + o_k[None, :],
+                                  mask=m_q[:, None] & m_k[None, :], other=0.0)
+                    b_qg = b_q.to(tl.float32) * exp2(tl.minimum(b_g - b_ref[None, :], PANEL_LOG_MAX))
+                    b_kt = tl.load(k + base_k + o_c[None, :] * (H * K) + o_k[:, None],
+                                   mask=m_k[:, None] & m_c[None, :], other=0.0)
+                    b_gt = tl.load(g_cum + base_k + o_c[None, :] * (H * K) + o_k[:, None],
+                                   mask=m_k[:, None] & m_c[None, :], other=0.0)
+                    b_kg = b_kt.to(tl.float32) * exp2(b_ref[:, None] - b_gt)
+                    b_A = tl.dot(b_qg, b_kg, b_A)
+                b_A = tl.where(o_t[:, None] >= o_c[None, :], b_A * scale, 0.0)
+                p_A = A + (i_b * T + o_t)[:, None] * (H * BT) + i_h * BT + (o_c - i_t * BT)[None, :]
+                tl.store(p_A, b_A, mask=m_t[:, None])
 
 
 @triton.jit(do_not_specialize=["T", "NT", "I_T_LO"])
@@ -331,6 +431,7 @@ def chunk_gla_fwd_o_kernel(
     T,
     NT,
     I_T_LO,
+    BH: tl.constexpr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -338,11 +439,52 @@ def chunk_gla_fwd_o_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
+    PREPARED: tl.constexpr,
+):
+    if BH:
+        NV: tl.constexpr = V // BV
+        for task in range(tl.program_id(0), NT * BH * NV, tl.num_programs(0)):
+            i_v = task % NV
+            i_t = task // (BH * NV)
+            i_bh = (task // NV % BH).to(tl.int64)
+            _chunk_gla_o_tile(
+                q, v, g_cum, h, A, o, scale, T, NT, i_t, i_bh,
+                i_v, H, K, V, BT, BK, BV, STATE_V_FIRST, PREPARED,
+            )
+    else:
+        i_v = tl.program_id(0)
+        i_t = tl.program_id(2) + I_T_LO
+        i_bh = tl.program_id(1).to(tl.int64)
+        _chunk_gla_o_tile(
+            q, v, g_cum, h, A, o, scale, T, NT, i_t, i_bh,
+            i_v, H, K, V, BT, BK, BV, STATE_V_FIRST, PREPARED,
+        )
+
+
+@triton.jit
+def _chunk_gla_o_tile(
+    q,
+    v,
+    g_cum,
+    h,
+    A,
+    o,
+    scale,
+    T,
+    NT,
+    i_t,
+    i_bh,
+    i_v,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    STATE_V_FIRST: tl.constexpr,
+    PREPARED: tl.constexpr,
 ):
     """o = scale * (q * exp2(g_cum)) @ h_prev + A @ v."""
-    i_v = tl.program_id(0)
-    i_t = tl.program_id(1) + I_T_LO
-    i_bh = tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
 
     o_t = i_t * BT + tl.arange(0, BT)
@@ -361,9 +503,11 @@ def chunk_gla_fwd_o_kernel(
         m_k = o_k < K
         m_tk = m_t[:, None] & m_k[None, :]
         b_q = tl.load(q + base_q + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0)
-        b_g = tl.load(g_cum + base_q + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0)
-        # Fold the scale into the operand: the accumulator stays untouched.
-        b_qg = b_q * exp2(b_g) * scale
+        if PREPARED:
+            b_qg = b_q
+        else:
+            b_g = tl.load(g_cum + base_q + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0)
+            b_qg = b_q * exp2(b_g) * scale
         if STATE_V_FIRST:
             b_h = tl.load(h + o_h + o_v[:, None].to(tl.int64) * K + o_k[None, :],
                           mask=m_v[:, None] & m_k[None, :], other=0.0).to(tl.float32)
@@ -371,24 +515,35 @@ def chunk_gla_fwd_o_kernel(
         else:
             b_h = tl.load(h + o_h + o_k[:, None].to(tl.int64) * V + o_v[None, :],
                           mask=m_k[:, None] & m_v[None, :], other=0.0).to(tl.float32)
-            b_o = tl.dot(b_qg, b_h, b_o)
+            if PREPARED:
+                b_o = tl.dot(b_qg, b_h.to(tl.bfloat16), b_o)
+            else:
+                b_o = tl.dot(b_qg, b_h, b_o)
 
     m_s = tl.arange(0, BT)[:, None] >= tl.arange(0, BT)[None, :]
     b_A = tl.load(A + (i_b * T + o_t)[:, None] * (H * BT) + i_h * BT + tl.arange(0, BT)[None, :],
                   mask=m_t[:, None] & m_s, other=0.0)
     b_v = tl.load(v + base_v + o_t[:, None] * (H * V) + o_v[None, :], mask=m_tv, other=0.0)
-    # Accumulate the intra-chunk projection in float32.
     b_o = tl.dot(tl.where(m_s, b_A, 0.0), b_v.to(tl.float32), b_o)
     tl.store(o + base_v + o_t[:, None] * (H * V) + o_v[None, :], b_o.to(o.dtype.element_ty), mask=m_tv)
 
 
 @triton.jit
 def _chunk_gla_A_panel(
-    q, k, g_cum, scale, T, base_k, i_t, i_p,
-    H: tl.constexpr, K: tl.constexpr, BT: tl.constexpr,
-    BC: tl.constexpr, BK: tl.constexpr,
+    q,
+    k,
+    g_cum,
+    scale,
+    T,
+    base_k,
+    i_t,
+    i_p,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+    BC: tl.constexpr,
+    BK: tl.constexpr,
 ):
-    """One causal panel with the same midpoint reference as the standalone A kernel."""
     o_t = i_t * BT + tl.arange(0, BT)
     o_r = tl.arange(0, BC)
     m_t = o_t < T
@@ -396,8 +551,7 @@ def _chunk_gla_A_panel(
     o_c = c0 + o_r
     m_c = o_c < T
     c_mid = tl.minimum(c0 + BC // 2, T - 1)
-    # Rows above the panel are never needed for these columns; dropping
-    # them from the load also keeps their exponent inside float32.
+    # Mask earlier queries before exponentiation to avoid overflow above the panel.
     m_q = m_t & (o_t >= c0)
     b_A = tl.zeros([BT, BC], dtype=tl.float32)
     for i_k in range(tl.cdiv(K, BK)):
@@ -438,7 +592,6 @@ def _chunk_gla_wide_output(
     BV: tl.constexpr,
     SAVE_A: tl.constexpr,
 ):
-    """Intra-chunk output under the whole-chunk gate-span guard."""
     i_b, i_h = i_bh // H, i_bh % H
     o_t = i_t * BT + tl.arange(0, BT)
     o_v = tl.arange(0, BV)
@@ -490,7 +643,6 @@ def _chunk_gla_panel_output(
     BV: tl.constexpr,
     SAVE_A: tl.constexpr,
 ):
-    """Intra-chunk output with safe column-panel exponent references."""
     i_b, i_h = i_bh // H, i_bh % H
     o_t = i_t * BT + tl.arange(0, BT)
     o_v = tl.arange(0, BV)
@@ -531,8 +683,8 @@ def _chunk_gla_inter_output(
     BK: tl.constexpr,
     BV: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
+    FAST_BF16: tl.constexpr,
 ):
-    """Add the inter-chunk state projection to the local output."""
     i_b, i_h = i_bh // H, i_bh % H
     o_t = i_t * BT + tl.arange(0, BT)
     o_v = tl.arange(0, BV)
@@ -550,7 +702,6 @@ def _chunk_gla_inter_output(
         m_tk = m_t[:, None] & m_k[None, :]
         b_q = tl.load(q + base_q + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0)
         b_g = tl.load(g_cum + base_q + o_t[:, None] * (H * K) + o_k[None, :], mask=m_tk, other=0.0)
-        # Fold the scale into the operand: the accumulator stays untouched.
         b_qg = b_q * exp2(b_g) * scale
         if STATE_V_FIRST:
             b_h = tl.load(h + o_h + o_v[:, None].to(tl.int64) * K + o_k[None, :],
@@ -559,7 +710,10 @@ def _chunk_gla_inter_output(
         else:
             b_h = tl.load(h + o_h + o_k[:, None].to(tl.int64) * V + o_v[None, :],
                           mask=m_k[:, None] & m_v[None, :], other=0.0).to(tl.float32)
-            b_o = tl.dot(b_qg, b_h, b_o)
+            if FAST_BF16:
+                b_o = tl.dot(b_qg.to(tl.bfloat16), b_h.to(tl.bfloat16), b_o)
+            else:
+                b_o = tl.dot(b_qg, b_h, b_o)
 
 
     return b_o
@@ -567,20 +721,76 @@ def _chunk_gla_inter_output(
 
 @triton.jit(do_not_specialize=["T", "NT", "I_T_LO"])
 def chunk_gla_fwd_Ao_kernel(
-    q, k, v, g_cum, h, A, o, wide_ok, scale, T, NT, I_T_LO,
-    H: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
-    BT: tl.constexpr, BC: tl.constexpr, BKA: tl.constexpr,
-    BK: tl.constexpr, BV: tl.constexpr,
-    SAVE_A: tl.constexpr, STATE_V_FIRST: tl.constexpr,
+    q,
+    k,
+    v,
+    g_cum,
+    h,
+    A,
+    o,
+    wide_ok,
+    scale,
+    T,
+    NT,
+    I_T_LO,
+    BH: tl.constexpr,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BC: tl.constexpr,
+    BKA: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    SAVE_A: tl.constexpr,
+    STATE_V_FIRST: tl.constexpr,
+    FAST_BF16: tl.constexpr,
 ):
-    """Dispatch safe chunks to a wide dot and retain panels for larger spans.
+    if BH:
+        for task in range(tl.program_id(0), NT * BH, tl.num_programs(0)):
+            i_t = task // BH
+            i_bh = (task % BH).to(tl.int64)
+            _chunk_gla_Ao_tile(
+                q, k, v, g_cum, h, A, o, wide_ok, scale, T, NT, i_t, i_bh,
+                H, K, V, BT, BC, BKA, BK, BV, SAVE_A, STATE_V_FIRST, FAST_BF16,
+            )
+    else:
+        i_t = tl.program_id(1) + I_T_LO
+        i_bh = tl.program_id(0).to(tl.int64)
+        _chunk_gla_Ao_tile(
+            q, k, v, g_cum, h, A, o, wide_ok, scale, T, NT, i_t, i_bh,
+            H, K, V, BT, BC, BKA, BK, BV, SAVE_A, STATE_V_FIRST, FAST_BF16,
+        )
 
-    Each path ends at its own global store. CANN 9.1 fails to compile the
-    shared-accumulator merge form, so keep the mixed-core output paths
-    independent, including inference without A storage.
-    """
-    i_t = tl.program_id(0) + I_T_LO
-    i_bh = tl.program_id(1).to(tl.int64)
+
+@triton.jit
+def _chunk_gla_Ao_tile(
+    q,
+    k,
+    v,
+    g_cum,
+    h,
+    A,
+    o,
+    wide_ok,
+    scale,
+    T,
+    NT,
+    i_t,
+    i_bh,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BC: tl.constexpr,
+    BKA: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    SAVE_A: tl.constexpr,
+    STATE_V_FIRST: tl.constexpr,
+    FAST_BF16: tl.constexpr,
+):
+    """Keep stores separate because CANN 9.1 cannot merge the mixed-core accumulators."""
     i_b, i_h = i_bh // H, i_bh % H
     o_t = i_t * BT + tl.arange(0, BT)
     o_v = tl.arange(0, BV)
@@ -597,23 +807,27 @@ def chunk_gla_fwd_Ao_kernel(
         )
         b_o = _chunk_gla_inter_output(
             b_o, q, g_cum, h, scale, T, NT, i_t, i_bh,
-            H, K, V, BT, BK, BV, STATE_V_FIRST,
+            H, K, V, BT, BK, BV, STATE_V_FIRST, FAST_BF16,
         )
         tl.store(o + base_v + o_t[:, None] * (H * V) + o_v[None, :], b_o.to(o.dtype.element_ty), mask=m_tv)
-        return
-    b_o = _chunk_gla_panel_output(
-        q, k, v, g_cum, A, scale, T, i_t, i_bh,
-        H, K, V, BT, BC, BKA, BV, SAVE_A,
-    )
-    b_o = _chunk_gla_inter_output(
-        b_o, q, g_cum, h, scale, T, NT, i_t, i_bh,
-        H, K, V, BT, BK, BV, STATE_V_FIRST,
-    )
-    tl.store(o + base_v + o_t[:, None] * (H * V) + o_v[None, :], b_o.to(o.dtype.element_ty), mask=m_tv)
+    else:
+        b_o = _chunk_gla_panel_output(
+            q, k, v, g_cum, A, scale, T, i_t, i_bh,
+            H, K, V, BT, BC, BKA, BV, SAVE_A,
+        )
+        b_o = _chunk_gla_inter_output(
+            b_o, q, g_cum, h, scale, T, NT, i_t, i_bh,
+            H, K, V, BT, BK, BV, STATE_V_FIRST, FAST_BF16,
+        )
+        tl.store(o + base_v + o_t[:, None] * (H * V) + o_v[None, :], b_o.to(o.dtype.element_ty), mask=m_tv)
 
 
-def _use_fused_output(K: int, V: int, T: int, bt: int = BT) -> bool:
-    # The fused kernel uses one 128-wide value tile and a 64-token chunk.
+def _use_fused_output(
+    K: int,
+    V: int,
+    T: int,
+    bt: int = BT,
+) -> bool:
     return K == V == 128 and T >= 1024 and bt == BT
 
 
@@ -631,20 +845,12 @@ def chunk_gla_fwd_chunked(
     chunk_size: int | None = None,
     return_intermediates: bool = False,
 ):
-    """Chunked GLA forward.
+    """Compute fixed-length chunked GLA with per-key gates in natural log units.
 
-    Shapes: ``q/k/g`` are ``[B, T, H, K]``, ``v`` and ``o`` are
-    ``[B, T, H, V]``.  ``g`` holds the per-key log gate in natural log units.
-    ``initial_state`` is float32 ``[N, H, K, V]`` (``[N, H, V, K]`` when
-    ``state_v_first``).  Returns ``(o, ht)`` where ``ht`` is the float32 final
-    state (``None`` unless ``output_final_state``).  With
-    ``return_intermediates=True`` a third element ``dict`` carries ``g_cum``
-    and ``A`` (float32) and ``h`` (input dtype). For K=V=128, T>=1024 and 64-token chunks,
-    A is fused into the output kernel and is only stored when intermediates
-    are requested for backward.
-
-    Variable-length inputs are not supported yet: ``cu_seqlens`` (and the
-    ``cu_seqlens_cpu`` twin kept for API compatibility) must be ``None``.
+    q, k and g have shape [B, T, H, K]. v and o have shape [B, T, H, V].
+    States use FP32 and shape [B, H, K, V], or [B, H, V, K] with state_v_first.
+    Return (o, ht), with ht=None unless output_final_state is set.
+    With return_intermediates, also return g_cum and A in FP32 and h in the input dtype.
     """
     if cu_seqlens is not None or cu_seqlens_cpu is not None:
         raise NotImplementedError("chunk_gla_fwd_chunked does not support variable-length inputs yet.")
@@ -658,22 +864,27 @@ def chunk_gla_fwd_chunked(
         assert initial_state.dtype == torch.float32, "initial_state must be in float32."
     if scale is None:
         scale = K ** -0.5
-    # Chunk size is a multiple of the panel width, at most BT, and never below
-    # it so that short sequences still use one full panel.
     bt = chunk_size if chunk_size is not None else min(BT, max(BC, triton.next_power_of_2(T)))
     bt = (bt + BC - 1) // BC * BC
     assert chunk_size is None or bt == chunk_size, f"chunk_size must be a multiple of {BC}, got {chunk_size}."
     assert BC <= bt <= BT, f"chunk_size must be in [{BC}, {BT}], got {bt}."
     nt = triton.cdiv(T, bt)
 
-    bkc = min(BK, triton.next_power_of_2(K))
+    fast_bf16 = (
+        not return_intermediates and not output_final_state and initial_state is None
+        and not state_v_first and bt == BT and T >= BT and T % BT == 0
+        and K == V and K >= BT and K == triton.next_power_of_2(K)
+        and q.dtype == k.dtype == v.dtype == g.dtype == torch.bfloat16
+    )
+    # Narrow panels limit the exponent range under steep gate decay.
+    panel = BC // 2 if fast_bf16 else BC
+    prepared = fast_bf16 and K > STATE_BK
+    bkc = min(STATE_BK if fast_bf16 else BK, triton.next_power_of_2(K))
     bkw = min(BK_W, triton.next_power_of_2(K))
     state_shape = (V, K) if state_v_first else (K, V)
-    # The per-chunk states are the dominant intermediate, so they are stored in
-    # the input dtype; the kernels upcast them before the float32 dots.
     h = torch.empty((B, nt, H, *state_shape), device=q.device, dtype=q.dtype)
     g_cum = torch.empty((B, T, H, K), device=q.device, dtype=torch.float32)
-    fused_output = _use_fused_output(K, V, T, bt)
+    fused_output = _use_fused_output(K, V, T, bt) or (fast_bf16 and K <= STATE_BK)
     wide_ok = torch.empty((B, nt, H), device=q.device, dtype=torch.bool) if fused_output else None
     A = None
     if not fused_output or return_intermediates:
@@ -683,10 +894,19 @@ def chunk_gla_fwd_chunked(
     if output_final_state:
         ht = torch.empty((B, H, *state_shape), device=q.device, dtype=torch.float32)
 
-    if fused_output:
-        chunk_gla_fwd_cumsum_wide_kernel[(nt, B * H)](
+    wide_tiles = None
+    qg, kg = q, k
+    if prepared:
+        qg, kg = torch.empty_like(q), torch.empty_like(k)
+        wide_tiles = torch.empty((B * H, nt, K // PREP_BK), device=q.device, dtype=torch.int32)
+        _prepare_gates[(K // PREP_BK, B * H, nt)](
+            q, k, g, g_cum, qg, kg, wide_tiles, scale, T, H, K, bt, PREP_BK,
+        )
+    elif fused_output:
+        chunk_gla_fwd_cumsum_wide_kernel[(B * H, nt)](
             q=q, k=k, g=g, g_cum=g_cum, wide_ok=wide_ok, T=T,
             H=H, K=K, BT=bt, BK=bkw,
+            FULL=fast_bf16 and extract_slice is not None,
         )
     else:
         chunk_gla_fwd_cumsum_kernel[(nt, triton.cdiv(K, bkw), B * H)](
@@ -701,8 +921,10 @@ def chunk_gla_fwd_chunked(
 
 
     bk, bv = _state_tiles(K, V)
+    if prepared:
+        bv = min(BV, V)
     chunk_gla_fwd_h_kernel[(triton.cdiv(K, bk), triton.cdiv(V, bv), B * H)](
-        k=k,
+        k=kg,
         v=v,
         g_cum=g_cum,
         h=h,
@@ -718,22 +940,33 @@ def chunk_gla_fwd_chunked(
         BV=bv,
         USE_INITIAL_STATE=initial_state is not None,
         STORE_FINAL_STATE=ht is not None,
+        FAST_BF16=fast_bf16, PREPARED=prepared,
         STATE_V_FIRST=state_v_first,
     )
 
+    # Use one program per Cube core to process successive tiles when BH is nonzero.
+    bh = B * H if fast_bf16 and K >= STATE_BK else 0
+    if bh:
+        cores = triton.runtime.driver.active.utils.get_device_properties(q.device.index)["num_aicore"]
     if fused_output:
-        cpb = _chunks_per_launch(nt * B * H, nt, FIXED_MAX_PROGRAMS)
+        cpb = nt if bh else _chunks_per_launch(nt * B * H, nt, FIXED_MAX_PROGRAMS)
         for i_lo in range(0, nt, cpb):
-            chunk_gla_fwd_Ao_kernel[(min(cpb, nt - i_lo), B * H)](
+            grid = (min(cores, nt * bh),) if bh else (B * H, min(cpb, nt - i_lo))
+            chunk_gla_fwd_Ao_kernel[grid](
+                BH=bh,
                 q=q, k=k, v=v, g_cum=g_cum, h=h, A=A, o=o, wide_ok=wide_ok,
                 scale=scale, T=T, NT=nt, I_T_LO=i_lo,
-                H=H, K=K, V=V, BT=bt, BC=BC, BKA=128, BK=bkc, BV=128,
+                H=H, K=K, V=V, BT=bt, BC=panel, BKA=bkw, BK=bkc, BV=bkw,
+                FAST_BF16=fast_bf16,
                 SAVE_A=return_intermediates, STATE_V_FIRST=state_v_first,
             )
     else:
-        cpb = _chunks_per_launch(nt * B * H, nt, FIXED_MAX_PROGRAMS)
+        cpb = nt if bh else _chunks_per_launch(nt * B * H, nt, FIXED_MAX_PROGRAMS)
         for i_lo in range(0, nt, cpb):
-            chunk_gla_fwd_A_kernel[(min(cpb, nt - i_lo), B * H)](
+            grid = (min(cores, nt * bh),) if bh else (B * H, min(cpb, nt - i_lo))
+            chunk_gla_fwd_A_kernel[grid](
+                BH=bh,
+                wide_tiles=wide_tiles,
                 q=q,
                 k=k,
                 g_cum=g_cum,
@@ -744,16 +977,19 @@ def chunk_gla_fwd_chunked(
                 H=H,
                 K=K,
                 BT=bt,
-                BC=BC,
+                BC=panel,
                 BK=bkw,
             )
 
         bov = min(BV, triton.next_power_of_2(V))
         n_vo = triton.cdiv(V, bov)
-        cpb = _chunks_per_launch(n_vo * nt * B * H, nt, FIXED_MAX_PROGRAMS)
+        cpb = nt if bh else _chunks_per_launch(n_vo * nt * B * H, nt, FIXED_MAX_PROGRAMS)
         for i_lo in range(0, nt, cpb):
-            chunk_gla_fwd_o_kernel[(n_vo, min(cpb, nt - i_lo), B * H)](
-                q=q,
+            grid = (min(cores, nt * bh * n_vo),) if bh else (n_vo, B * H, min(cpb, nt - i_lo))
+            chunk_gla_fwd_o_kernel[grid](
+                BH=bh,
+                q=qg,
+                PREPARED=prepared,
                 v=v,
                 g_cum=g_cum,
                 h=h,
