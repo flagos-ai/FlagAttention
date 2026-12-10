@@ -15,9 +15,13 @@
 import torch
 import triton
 import triton.language as tl
-import triton.experimental.tle.language as tle
 
 from flag_attn.runtime import get_tuned_config
+
+from . import sageattention_causal
+from .ops.quantization import KEY_SCALE_BLOCK, QUERY_SCALE_BLOCK
+
+tle = sageattention_causal.tle
 
 
 
@@ -225,11 +229,22 @@ def _attn_fwd(Q, K, V, Q_scale, K_scale, Out, mask, Lse,
         tl.store(lse_ptrs, l_i, mask = (offs_m < qo_len))
 
 def forward(q, k, v, q_scale, k_scale, tensor_layout="HND", attn_mask=None,
-            output_dtype=torch.float16, return_lse=False, maxnreg=None):
+            output_dtype=torch.float16, return_lse=False, maxnreg=None, *, is_causal=None):
     if maxnreg is not None:
         if maxnreg <= 0:
             raise ValueError("maxnreg must be positive")
         raise NotImplementedError("maxnreg is not supported by the Ascend backend")
+
+    if is_causal is None:
+        is_causal = attn_mask is None
+    if is_causal and attn_mask is not None:
+        raise ValueError("causal SageAttention does not accept an additional attention mask")
+    # Dense masks use the framework path to keep mask storage out of Triton UB.
+    if is_causal or attn_mask is not None or not callable(getattr(tle, "load", None)):
+        return sageattention_causal.forward(
+            q, k, v, q_scale, k_scale, tensor_layout=tensor_layout, attn_mask=attn_mask,
+            output_dtype=output_dtype, return_lse=return_lse, is_causal=is_causal,
+        )
 
     stage = 1
 
@@ -269,7 +284,7 @@ def forward(q, k, v, q_scale, k_scale, tensor_layout="HND", attn_mask=None,
 
     def grid(meta):
         return (triton.cdiv(qo_len, meta["BLOCK_M"]), h_qo, b)
-    # Keep static KV loads; long-sequence configs are pruned above.
+    # Keep static KV loads for the existing unmasked path.
     static_kv = True
     _attn_fwd[grid](
         q, k, v, q_scale, k_scale, o, attn_mask, lse,
@@ -282,7 +297,7 @@ def forward(q, k, v, q_scale, k_scale, tensor_layout="HND", attn_mask=None,
         h_qo, num_kv_groups,
         HEAD_DIM=HEAD_DIM_K,
         STAGE=stage, RETURN_LSE=return_lse, STATIC_KV=static_kv,
-        Q_SCALE_BLOCK=128, K_SCALE_BLOCK=64,
+        Q_SCALE_BLOCK=QUERY_SCALE_BLOCK, K_SCALE_BLOCK=KEY_SCALE_BLOCK,
         MASK_IS_BOOL=attn_mask is not None and attn_mask.dtype == torch.bool,
     )
 
