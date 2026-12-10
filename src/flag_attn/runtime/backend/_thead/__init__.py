@@ -61,6 +61,8 @@ _OPERATOR_EXPORTS = {
         ".FLA.log_linear_attn.chunk",
         "chunk_log_linear_attn",
     ),
+    "chunk_gka": (".FLA.gka", "chunk_gka"),
+    "fused_recurrent_gka": (".FLA.gka", "fused_recurrent_gka"),
 }
 
 
