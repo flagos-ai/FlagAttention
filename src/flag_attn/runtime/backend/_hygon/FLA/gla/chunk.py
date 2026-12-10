@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 from ..chunk_h import chunk_bwd_dh, chunk_fwd_h, chunk_fwd_h_fused_cumsum
-from ..cumsum_gla import chunk_local_cumsum
+from ..cumsum_gla import chunk_local_cumsum, chunk_local_cumsum_kbar
 from ..index import prepare_chunk_indices
 from flag_attn.runtime import autotune_cache_kwargs, get_tuned_config
 from ..utils import input_guard
@@ -239,14 +239,24 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra(
     tl.store(p_A, b_A.to(p_A.dtype.element_ty), boundary_check=(0, 1))
 
 
+def _prune_gla_A_split_configs(configs, named_args, **kwargs):
+    store_qbar = kwargs.get("STORE_QBAR", named_args.get("STORE_QBAR", False))
+    return configs[1:] if store_qbar else configs[:1]
+
+
 @triton.heuristics(
     {
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+        "STORE_QBAR": lambda args: args.get("qbar") is not None,
     }
 )
 @triton.autotune(
-    configs=[triton.Config({}, num_warps=1)],
-    key=["BC", "BK"],
+    configs=[
+        triton.Config({}, num_warps=1),
+        triton.Config({}, num_warps=4, num_stages=3),
+    ],
+    key=["BC", "BK", "STORE_QBAR"],
+    prune_configs_by={"early_config_prune": _prune_gla_A_split_configs},
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_gla_fwd_A_kernel_intra_sub_intra_split(
@@ -266,6 +276,8 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_split(
     BK: tl.constexpr,
     NC: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    qbar=None,
+    STORE_QBAR: tl.constexpr = False,
 ):
     i_k, i_tc, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_b, i_h = i_bh // H, i_bh % H
@@ -312,6 +324,18 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_split(
 
     b_q = tl.load(p_q, boundary_check=(0, 1))
     b_g = tl.load(p_g, boundary_check=(0, 1))
+    if STORE_QBAR:
+        # Each diagonal K/time tile owns its Qbar slice and already has Q and G.
+        p_qbar = tl.make_block_ptr(
+            qbar + (bos * H + i_h) * K,
+            (T, K),
+            (H * K, 1),
+            (i_t * BT + i_i * BC, i_k * BK),
+            (BC, BK),
+            (1, 0),
+        )
+        b_qbar = (b_q * exp2(b_g)).to(b_q.dtype)
+        tl.store(p_qbar, b_qbar, boundary_check=(0, 1))
     b_k = tl.load(p_k, boundary_check=(0, 1)).to(tl.float32)
     b_gk = tl.load(p_gk, boundary_check=(0, 1)).to(tl.float32)
 
@@ -388,14 +412,111 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_merge(
     tl.store(p_A2, b_A.to(A2.dtype.element_ty), boundary_check=(0, 1))
 
 
+@triton.jit
+def _chunk_gla_store_A_inter_half(
+    k,
+    g,
+    A,
+    b_q,
+    b_g,
+    base,
+    out_base,
+    scale,
+    T,
+    tile_start,
+    row,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+    BC: tl.constexpr,
+):
+    p_early_k = tl.make_block_ptr(
+        k + base, (K, T), (1, H * K), (0, tile_start), (K, BC), (0, 1)
+    )
+    p_early_g = tl.make_block_ptr(
+        g + base, (K, T), (1, H * K), (0, tile_start), (K, BC), (0, 1)
+    )
+    first_gate = tl.load(g + base + row * H * K + tl.arange(0, K))
+    b_qg = b_q * exp2(b_g - first_gate[None, :]) * scale
+    early_k, early_g = tl.load(p_early_k), tl.load(p_early_g)
+    early_kg = early_k * exp2(first_gate[:, None] - early_g)
+    b_A = tl.dot(b_qg, early_kg)
+    p_A = tl.make_block_ptr(A + out_base, (T, BT), (H * BT, 1), (row, 0), (BC, BC), (1, 0))
+    tl.store(p_A, b_A.to(A.dtype.element_ty))
+
+
+@triton.jit(do_not_specialize=["T"])
+def chunk_gla_fwd_A_kernel_intra_sub_fused(
+    q,
+    k,
+    g,
+    A,
+    qbar,
+    scale,
+    T,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+    BC: tl.constexpr,
+):
+    # D256 fixed-length inference. The later half owns both its diagonal
+    # and its off-diagonal tile and can share the same query and gate loads.
+    i_t, i_half, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_b, i_h = i_bh // H, i_bh % H
+    tile_start = i_t * BT
+    row = tile_start + i_half * BC
+    base = ((i_b * T).to(tl.int64) * H + i_h) * K
+    out_base = ((i_b * T).to(tl.int64) * H + i_h) * BT
+    p_q = tl.make_block_ptr(q + base, (T, K), (H * K, 1), (row, 0), (BC, K), (1, 0))
+    p_g = tl.make_block_ptr(g + base, (T, K), (H * K, 1), (row, 0), (BC, K), (1, 0))
+    b_q = tl.load(p_q)
+    b_g = tl.load(p_g)
+    p_qbar = tl.make_block_ptr(qbar + base, (T, K), (H * K, 1), (row, 0), (BC, K), (1, 0))
+    tl.store(p_qbar, (b_q * exp2(b_g)).to(b_q.dtype))
+
+    if i_half == 1:
+        _chunk_gla_store_A_inter_half(
+            k, g, A, b_q, b_g, base, out_base, scale, T, tile_start, row, H, K, BT, BC
+        )
+    p_k = tl.make_block_ptr(k + base, (T, K), (H * K, 1), (row, 0), (BC, K), (1, 0))
+    b_k = tl.load(p_k).to(tl.float32)
+    g_mid = 0.5 * (tl.max(b_g, 0) + tl.min(b_g, 0))
+    b_qg = b_q * exp2(b_g - g_mid[None, :])
+    b_kg = b_k * exp2(-b_g + g_mid[None, :])
+    b_A = tl.dot(b_qg, tl.trans(b_kg)) * scale
+    local_rows = tl.arange(0, BC)
+    b_A = tl.where(local_rows[:, None] >= local_rows[None, :], b_A, 0.0)
+    p_A = tl.make_block_ptr(
+        A + out_base, (T, BT), (H * BT, 1), (row, i_half * BC), (BC, BC), (1, 0)
+    )
+    tl.store(p_A, b_A.to(A.dtype.element_ty))
+
+
+_GLA_OUTPUT_CONFIGS = get_tuned_config("chunk_gla_fwd_kernel_o")
+_GLA_WIDE_OUTPUT_CONFIGS = {
+    (256, False): triton.Config({"BK": 32, "BV": 128}, num_warps=2, num_stages=1),
+    (512, False): triton.Config({"BK": 32, "BV": 128}, num_warps=4, num_stages=2),
+    (256, True): triton.Config({"BK": 64, "BV": 256}, num_warps=8, num_stages=2),
+    (512, True): triton.Config({"BK": 128, "BV": 128}, num_warps=8, num_stages=2),
+}
+
+
+def _prune_gla_output_configs(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    if args.get("TUNE_WIDE_OUTPUT", False):
+        return [_GLA_WIDE_OUTPUT_CONFIGS[(args["V"], args.get("Q_PRETRANSFORMED", False))]]
+    return _GLA_OUTPUT_CONFIGS
+
+
 @triton.heuristics(
     {
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
     }
 )
 @triton.autotune(
-    configs=get_tuned_config("chunk_gla_fwd_kernel_o"),
-    key=["BT", "HV", "STATE_V_FIRST", "V"],
+    configs=[*_GLA_OUTPUT_CONFIGS, *_GLA_WIDE_OUTPUT_CONFIGS.values()],
+    key=["BT", "HV", "STATE_V_FIRST", "V", "TUNE_WIDE_OUTPUT", "Q_PRETRANSFORMED"],
+    prune_configs_by={"early_config_prune": _prune_gla_output_configs},
     **autotune_cache_kwargs(),
 )
 @triton.jit(do_not_specialize=["T"])
@@ -419,6 +540,8 @@ def chunk_gla_fwd_kernel_o(
     BV: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    Q_PRETRANSFORMED: tl.constexpr = False,
+    TUNE_WIDE_OUTPUT: tl.constexpr = False,
 ):
     i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -452,9 +575,10 @@ def chunk_gla_fwd_kernel_o(
         p_q = tl.make_block_ptr(
             q, (T, K), (H * K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0)
         )
-        p_g = tl.make_block_ptr(
-            g, (T, K), (HV * K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0)
-        )
+        if not Q_PRETRANSFORMED:
+            p_g = tl.make_block_ptr(
+                g, (T, K), (HV * K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0)
+            )
         if STATE_V_FIRST:
             p_h = tl.make_block_ptr(
                 h, (V, K), (K, 1), (i_v * BV, i_k * BK), (BV, BK), (1, 0)
@@ -466,10 +590,11 @@ def chunk_gla_fwd_kernel_o(
 
         # [BT, BK]
         b_q = tl.load(p_q, boundary_check=(0, 1))
-        # [BT, BK]
-        b_g = tl.load(p_g, boundary_check=(0, 1)).to(tl.float32)
-        # [BT, BK]
-        b_qg = (b_q * exp2(b_g)).to(b_q.dtype)
+        if Q_PRETRANSFORMED:
+            b_qg = b_q
+        else:
+            b_g = tl.load(p_g, boundary_check=(0, 1)).to(tl.float32)
+            b_qg = (b_q * exp2(b_g)).to(b_q.dtype)
         b_h = tl.load(p_h, boundary_check=(0, 1))
         if STATE_V_FIRST:
             b_o += tl.dot(b_qg, tl.trans(b_h).to(b_qg.dtype))
@@ -1237,6 +1362,8 @@ def chunk_gla_fwd_intra_gk(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    a_dtype: torch.dtype = torch.float32,
+    qbar: torch.Tensor | None = None,
 ):
     B, T, H, K = k.shape
     BT = chunk_size
@@ -1253,7 +1380,26 @@ def chunk_gla_fwd_intra_gk(
     )
     NC = triton.cdiv(BT, BC)
 
-    A = q.new_empty(B, T, H, BT, dtype=torch.float)
+    A = q.new_empty(B, T, H, BT, dtype=a_dtype)
+    if K == 256 and qbar is not None:
+        grid = (NT, NC, B * H)
+        chunk_gla_fwd_A_kernel_intra_sub_fused[grid](
+            q=q,
+            k=k,
+            g=g,
+            A=A,
+            qbar=qbar,
+            scale=scale,
+            T=T,
+            H=H,
+            K=K,
+            BT=BT,
+            BC=BC,
+            num_warps=4,
+            num_stages=1,
+        )
+        return A
+
     triangular_pairs = NC * (NC - 1) // 2
     if triangular_pairs:
         grid = (NT, triangular_pairs, B * H)
@@ -1316,6 +1462,7 @@ def chunk_gla_fwd_intra_gk(
             BC=BC,
             BK=BK,
             NC=NC,
+            qbar=qbar,
         )
 
         grid = (NT, NC, B * H)
@@ -1345,6 +1492,8 @@ def chunk_gla_fwd_o_gk(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    tune_wide_output: bool = False,
+    q_pretransformed: bool = False,
 ):
     B, T, H, K, HV, V = *q.shape, v.shape[2], v.shape[-1]
     BT = chunk_size
@@ -1375,8 +1524,12 @@ def chunk_gla_fwd_o_gk(
         V=V,
         BT=BT,
         STATE_V_FIRST=state_v_first,
+        Q_PRETRANSFORMED=q_pretransformed,
+        TUNE_WIDE_OUTPUT=tune_wide_output,
     )
     return o
+
+
 def chunk_gla_fwd_o_fused_intra(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1616,6 +1769,7 @@ def chunk_gla_fwd(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
     fuse_intra: bool = False,
+    tune_wide_gla: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     use_fused_h_cumsum = (
         g_cumsum is None
@@ -1628,7 +1782,19 @@ def chunk_gla_fwd(
         # bound and the fused variant regresses there.
         and v.shape[-1] >= 128
     )
-    if use_fused_h_cumsum:
+    use_aligned_wide_gla = (
+        use_fused_h_cumsum
+        and tune_wide_gla
+        and chunk_size == 64
+        and k.shape[1] % chunk_size == 0
+    )
+    reuse_gated_k = use_aligned_wide_gla and k.shape[-1] == v.shape[-1] == 512
+    merge_a_halves = (
+        use_aligned_wide_gla
+        and k.shape[-1] == v.shape[-1] == 256
+        and k.shape[2] <= 32
+    )
+    if use_fused_h_cumsum and not tune_wide_gla:
         g_cumsum, h = chunk_fwd_h_fused_cumsum(
             k=k,
             v=v,
@@ -1637,7 +1803,10 @@ def chunk_gla_fwd(
         )
         ht = None
     else:
-        if g_cumsum is None:
+        k_for_state = k
+        if reuse_gated_k:
+            g_cumsum, k_for_state = chunk_local_cumsum_kbar(k, g, scale=RCP_LN2)
+        elif g_cumsum is None:
             g_cumsum = chunk_local_cumsum(
                 g,
                 chunk_size,
@@ -1646,7 +1815,7 @@ def chunk_gla_fwd(
             )
 
         h, ht = chunk_fwd_h(
-            k=k,
+            k=k_for_state,
             v=v,
             g=None,
             gk=g_cumsum,
@@ -1657,7 +1826,10 @@ def chunk_gla_fwd(
             chunk_size=chunk_size,
             states_in_fp32=False,
             state_v_first=state_v_first,
+            tune_wide_gla=tune_wide_gla,
+            k_pretransformed=reuse_gated_k,
         )
+        del k_for_state
 
     if fuse_intra and v.shape[-1] <= 128:
         A = None
@@ -1674,7 +1846,8 @@ def chunk_gla_fwd(
             state_v_first=state_v_first,
         )
     else:
-        # The intra A is kept in fp32 for the backward path and for wide V.
+        qbar = torch.empty_like(q) if reuse_gated_k or merge_a_halves else None
+        # The guarded BF16 inference path can round A at the producer boundary.
         A = chunk_gla_fwd_intra_gk(
             q=q,
             k=k,
@@ -1683,9 +1856,11 @@ def chunk_gla_fwd(
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
+            a_dtype=torch.bfloat16 if tune_wide_gla else torch.float32,
+            qbar=qbar,
         )
         o = chunk_gla_fwd_o_gk(
-            q=q,
+            q=q if qbar is None else qbar,
             v=v,
             g=g_cumsum,
             A=A,
@@ -1695,6 +1870,8 @@ def chunk_gla_fwd(
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
             state_v_first=state_v_first,
+            tune_wide_output=tune_wide_gla,
+            q_pretransformed=qbar is not None,
         )
     return g_cumsum, A, h, ht, o
 
@@ -1875,20 +2052,30 @@ class ChunkGLAFunction(torch.autograd.Function):
         else:
             chunk_indices = None
 
-        # For BF16 K=V=64 inference without an initial/final state, use one
-        # 64-row tile to fuse the intra-chunk A@V work into output generation.
-        # This removes the FP32 A intermediate without splitting/recomputing
-        # the tile.
-        use_fused_intra = (
-            q.dtype == torch.bfloat16
-            and g.dtype == torch.bfloat16
-            and q.shape[-1] == 64
-            and v.shape[-1] == 64
+        # On BW1000, the fused output can consume a full 64-row A tile for
+        # BF16 K=V=64 or K=V=128 without round-tripping A through global memory.
+        fused_intra_dims = q.shape[-1] == v.shape[-1] == 64 or (
+            q.shape[-1] == k.shape[-1] == v.shape[-1] == 128
+            and k.dtype == v.dtype == torch.bfloat16
+            and chunk_size == 64
+            and q.shape[1] % chunk_size == 0
+        )
+        use_bf16_inference = (
+            q.dtype == g.dtype == torch.bfloat16
             and initial_state is None
             and not output_final_state
             and not state_v_first
             and cu_seqlens is None
             and not any(x is not None and x.requires_grad for x in (q, k, v, g))
+        )
+        use_fused_intra = use_bf16_inference and fused_intra_dims
+        tune_wide_gla = (
+            use_bf16_inference
+            and k.dtype == v.dtype == torch.bfloat16
+            and k.shape[-1] == v.shape[-1]
+            and k.shape[-1] in (256, 512)
+            and chunk_size == 64
+            and q.shape[1] % chunk_size == 0
         )
         g_cumsum, A, _, ht, o = chunk_gla_fwd(
             q=q,
@@ -1904,6 +2091,7 @@ class ChunkGLAFunction(torch.autograd.Function):
             chunk_indices=chunk_indices,
             state_v_first=state_v_first,
             fuse_intra=use_fused_intra,
+            tune_wide_gla=tune_wide_gla,
         )
         # recompute g_cumsum in bwd pass
         if g.dtype != torch.float:

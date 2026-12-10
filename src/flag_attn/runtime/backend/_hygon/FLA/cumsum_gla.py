@@ -519,6 +519,38 @@ def chunk_global_cumsum(
         )
 
 
+@triton.jit(do_not_specialize=["T"])
+def chunk_local_cumsum_kbar_kernel(
+    g,
+    k,
+    g_cumsum,
+    kbar,
+    scale,
+    T,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+):
+    i_k, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    batch, head = i_bh // H, i_bh % H
+    base = (batch * T * H + head).to(tl.int64) * K
+    rows = i_t * BT + tl.arange(0, BT)
+    cols = i_k * BK + tl.arange(0, BK)
+    offsets = base + rows[:, None] * H * K + cols[None, :]
+
+    b_g = tl.load(g + offsets).to(tl.float32)
+    b_g_cumsum = tl.cumsum(b_g, axis=0) * scale
+    # Reuse the last row of the FP32 scan while it is still in the workgroup.
+    last_row = tl.full((1, BK), BT - 1, tl.int32)
+    b_g_last = tl.gather(b_g_cumsum, last_row, axis=0)
+    b_k = tl.load(k + offsets)
+    b_kbar = (b_k * tl.math.exp2(b_g_last - b_g_cumsum)).to(b_k.dtype)
+
+    tl.store(g_cumsum + offsets, b_g_cumsum)
+    tl.store(kbar + offsets, b_kbar)
+
+
 @input_guard
 def chunk_local_cumsum(
     g: torch.Tensor,
@@ -563,3 +595,31 @@ def chunk_local_cumsum(
             f"which should be (B, T, H, D) if `head_first=False` "
             f"or (B, H, T, D) otherwise",
         )
+
+
+def chunk_local_cumsum_kbar(
+    k: torch.Tensor,
+    g: torch.Tensor,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Scan aligned D512 gates and precompute the keys shared by the state V groups."""
+    B, T, H, K = k.shape
+    BT, BK = 64, 128
+    g_cumsum = torch.empty_like(g, dtype=torch.float32)
+    kbar = torch.empty_like(k)
+    grid = (K // BK, T // BT, B * H)
+    chunk_local_cumsum_kbar_kernel[grid](
+        g=g,
+        k=k,
+        g_cumsum=g_cumsum,
+        kbar=kbar,
+        scale=scale,
+        T=T,
+        H=H,
+        K=K,
+        BT=BT,
+        BK=BK,
+        num_warps=8,
+        num_stages=1,
+    )
+    return g_cumsum, kbar
