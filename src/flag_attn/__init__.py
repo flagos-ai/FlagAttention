@@ -32,6 +32,7 @@ except ImportError:
 # Entries are (module, attribute, backend operator). Omitted fields default
 # to the public name. A None backend operator lets the entry handle dispatch.
 _OPERATOR_EXPORTS = {
+    "chunk_oja2": ("FLA.gated_oja_rule2.chunk", "chunk_gated_oja_rule2"),
     "chunk_gated_delta_rule_fwd": ("FLA.gated_delta_rule.chunk",),
     "fused_recurrent_gated_delta_rule_packed_decode": ("FLA.gated_delta_rule.packed_decode",),
     "fused_recurrent_gated_delta_rule_fwd": ("FLA.gated_delta_rule.fused_recurrent",),
