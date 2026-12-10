@@ -17,12 +17,15 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_attn import runtime
+from flag_attn.FLA.utils import is_nvidia_hopper_device
+
 @triton.jit
 def _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
                     K_ptrs, K_scale_ptr, V_ptrs, stride_kn, stride_vn,
                     start_m, mask_ptrs, stride_maskn,
                     BLOCK_M: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_N: tl.constexpr,
-                    STAGE: tl.constexpr, offs_m: tl.constexpr, offs_n: tl.constexpr,
+                    STAGE: tl.constexpr, FUSE_PV_ACC: tl.constexpr, offs_m: tl.constexpr, offs_n: tl.constexpr,
                     ):
     lo, hi = 0, kv_len
     if STAGE == 1:
@@ -46,7 +49,8 @@ def _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
                 mask_block = tl.load(mask_ptrs + start_n * stride_maskn, mask=(offs_m[:, None] < qo_len) & (offs_n[None, :] < kv_len - start_n), other=-1.0e6)
         if not skip:
             k_mask = offs_n[None, :] < (kv_len - start_n)
-            k = tl.load(K_ptrs, mask=k_mask)
+            # Causal prefix tiles end before the current query block.
+            k = tl.load(K_ptrs) if STAGE == 1 else tl.load(K_ptrs, mask=k_mask)
             k_scale = tl.load(K_scale_ptr)
 
             qk = tl.dot(q, k).to(tl.float32) * (q_scale * k_scale)
@@ -59,7 +63,7 @@ def _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
                     qk = qk + tl.where(mask_block, 0, -1.0e6)
                 else:
                     qk = qk + mask_block
-            else:
+            elif STAGE != 1:
                 qk += tl.where(k_mask, 0, -1.0e6)
 
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
@@ -72,10 +76,15 @@ def _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
 
             acc = acc * alpha[:, None]
 
-            v = tl.load(V_ptrs, mask = offs_n[:, None] < (kv_len - start_n))
+            v = tl.load(V_ptrs) if STAGE == 1 else tl.load(
+                V_ptrs, mask=offs_n[:, None] < (kv_len - start_n), other=0.0
+            )
             p = p.to(tl.float16)
 
-            acc += tl.dot(p, v, out_dtype=tl.float16)
+            if FUSE_PV_ACC:
+                acc = tl.dot(p, v, acc)
+            else:
+                acc += tl.dot(p, v, out_dtype=tl.float16)
             m_i = m_ij
         K_ptrs += BLOCK_N * stride_kn
         K_scale_ptr += 1
@@ -94,7 +103,7 @@ def _attn_fwd(Q, K, V, Q_scale, K_scale, Out, mask, Lse,
               BLOCK_M: tl.constexpr,
               BLOCK_N: tl.constexpr,
               STAGE: tl.constexpr,
-              RETURN_LSE: tl.constexpr,
+              FUSE_PV_ACC: tl.constexpr, RETURN_LSE: tl.constexpr,
               ):
     start_m = tl.program_id(0)
 
@@ -127,14 +136,14 @@ def _attn_fwd(Q, K, V, Q_scale, K_scale, Out, mask, Lse,
     acc, l_i, m_i = _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len, K_ptrs, K_scale_ptr, V_ptrs, stride_kn, stride_vn,
                                     start_m, mask_ptrs, stride_maskn,
                                     BLOCK_M, HEAD_DIM, BLOCK_N,
-                                    4 - STAGE, offs_m, offs_n
+                                    4 - STAGE, FUSE_PV_ACC, offs_m, offs_n
                                     )
     if STAGE == 3:
         acc, l_i, m_i = _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
                                         K_ptrs, K_scale_ptr, V_ptrs, stride_kn, stride_vn,
                                         start_m, mask_ptrs, stride_maskn,
                                         BLOCK_M, HEAD_DIM, BLOCK_N,
-                                        2, offs_m, offs_n)
+                                        2, FUSE_PV_ACC, offs_m, offs_n)
     acc = acc / l_i[:, None]
     tl.store(O_block_ptr, acc.to(Out.type.element_ty), mask = (offs_m[:, None] < qo_len))
 
@@ -200,6 +209,15 @@ def forward(q, k, v, q_scale, k_scale, tensor_layout="HND", attn_mask=None,
             raise ValueError("maxnreg must be positive")
         launch_options["maxnreg"] = maxnreg
 
+    hopper_causal = (
+        is_causal and head_dim == 128 and maxnreg is None and v.dtype == torch.float16
+        and runtime.device.vendor_name == "nvidia" and is_nvidia_hopper_device(q.device.index)
+    )
+    num_warps = 4 if head_dim == 64 else 8
+    num_stages = 4 if is_causal or head_dim == 128 else 3
+    if hopper_causal:
+        num_warps, num_stages = 4, 3
+
     _attn_fwd[grid](
         q, k, v, q_scale, k_scale, o, attn_mask, lse,
         stride_bz_q, stride_h_q, stride_seq_q,
@@ -210,9 +228,8 @@ def forward(q, k, v, q_scale, k_scale, tensor_layout="HND", attn_mask=None,
         qo_len, kv_len,
         h_qo, num_kv_groups,
         BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, HEAD_DIM=HEAD_DIM_K,
-        STAGE=stage, RETURN_LSE=return_lse,
-        num_warps=4 if head_dim == 64 else 8,
-        num_stages=4 if is_causal or head_dim == 128 else 3,
+        STAGE=stage, FUSE_PV_ACC=hopper_causal, RETURN_LSE=return_lse,
+        num_warps=num_warps, num_stages=num_stages,
         **launch_options)
 
     return o, lse
