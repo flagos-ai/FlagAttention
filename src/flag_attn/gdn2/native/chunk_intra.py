@@ -179,7 +179,7 @@ def chunk_gdn2_fwd_kernel_intra_sub_chunk(
     key=["H", "K", "BT", "BC"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "H"])
 def chunk_gdn2_fwd_kernel_inter_solve_fused(
     q,
     k,
@@ -192,7 +192,7 @@ def chunk_gdn2_fwd_kernel_inter_solve_fused(
     cu_seqlens,
     chunk_indices,
     T,
-    H: tl.constexpr,
+    H,
     K: tl.constexpr,
     BT: tl.constexpr,
     BC: tl.constexpr,
@@ -200,8 +200,7 @@ def chunk_gdn2_fwd_kernel_inter_solve_fused(
     IS_VARLEN: tl.constexpr,
     USE_SAFE_GATE: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_t, i_h, i_b = tl.program_id(0), tl.program_id(1), tl.program_id(2)
 
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
@@ -908,7 +907,7 @@ def chunk_gdn2_fwd_intra(
         )
 
     # Fused inter-subchunk Akk + solve_tril → full Akk_inv.
-    grid = (NT, B * H)
+    grid = (NT, H, B)
     chunk_gdn2_fwd_kernel_inter_solve_fused[grid](
         q=q,
         k=k,

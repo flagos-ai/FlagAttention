@@ -698,3 +698,25 @@ chunk_fwd_kernel_o_small_shared:
   - {META: {BK: 64, BV: 64}, num_warps: 8, num_stages: 2}
   - {META: {BK: 64, BV: 64}, num_warps: 8, num_stages: 3}
   - {META: {BK: 64, BV: 64}, num_warps: 8, num_stages: 4}
+
+chunk_gdn2_fwd_intra_infer_kernel:
+  - {META: {BK: 16, BV: 16}, num_warps: 1, num_stages: 2}
+  - {META: {BK: 16, BV: 16}, num_warps: 2, num_stages: 1}
+  - {META: {BK: 16, BV: 16}, num_warps: 4, num_stages: 2}
+  - {META: {BK: 16, BV: 32}, num_warps: 4, num_stages: 2}
+  - {META: {BK: 16, BV: 64}, num_warps: 4, num_stages: 2}
+  - {META: {BK: 32, BV: 16}, num_warps: 4, num_stages: 2}
+  - {META: {BK: 32, BV: 32}, num_warps: 1, num_stages: 2}
+  - {META: {BK: 32, BV: 32}, num_warps: 2, num_stages: 1}
+  - {META: {BK: 32, BV: 32}, num_warps: 4, num_stages: 2}
+  - {META: {BK: 32, BV: 64}, num_warps: 4, num_stages: 2}
+  - {META: {BK: 32, BV: 64}, num_warps: 4, num_stages: 2, maxnreg: 64}
+  - {META: {BK: 64, BV: 16}, num_warps: 1, num_stages: 2}
+  - {META: {BK: 64, BV: 16}, num_warps: 4, num_stages: 2}
+  - {META: {BK: 64, BV: 32}, num_warps: 1, num_stages: 2}
+  - {META: {BK: 64, BV: 32}, num_warps: 4, num_stages: 2}
+  - {META: {BK: 64, BV: 64}, num_warps: 1, num_stages: 2}
+  - {META: {BK: 64, BV: 64}, num_warps: 2, num_stages: 1}
+  - {META: {BK: 64, BV: 64}, num_warps: 4, num_stages: 2}
+  - {META: {BK: 64, BV: 64}, num_warps: 2, num_stages: 2}
+  - {META: {BK: 64, BV: 64}, num_warps: 2, num_stages: 2, maxnreg: 64}

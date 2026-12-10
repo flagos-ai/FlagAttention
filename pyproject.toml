@@ -50,7 +50,7 @@ ascend = [
 ]
 
 nvidia = [
-    "flash-linear-attention[cuda]",  # GLA, AttnRes, Parallax prefill, Wall, Log-Linear
+    "flash-linear-attention[cuda]>=0.6.0",  # GDN2, GLA, AttnRes, Parallax prefill, Wall, Log-Linear
     "hpc-ops @ git+https://github.com/Tencent/hpc-ops.git@cf749c826bba95decaf5519620892469a2334569",  # HY3
     # Use the shared CuTe stack below, not Parallax's cutedsl extra with old pins.
     "parallax-kernel @ git+https://github.com/Yifei-Zuo/Parallax.git@987102538da4c831a0b6f2dde03ce3251182a7cf",  # Parallax decode
