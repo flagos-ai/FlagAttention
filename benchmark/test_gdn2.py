@@ -20,6 +20,7 @@ import pytest
 import torch
 
 import flag_attn
+from baseline.chunk_gdn2 import SHAPES
 from flag_attn.testing import backend as test_backend
 
 try:
@@ -27,26 +28,8 @@ try:
 except ModuleNotFoundError:
     from recording import BenchmarkRecorder
 
-ALL_SHAPES = [
-    (2, 512, 8, 64, 64),
-    (4, 1024, 8, 64, 64),
-    (1, 2048, 8, 64, 64),
-    (1, 4096, 16, 64, 64),
-    (1, 8192, 96, 128, 128),
-    (2, 2048, 16, 256, 512),
-    (2, 16384, 16, 128, 128),
-    (4, 1024, 8, 256, 512),
-    (4, 2048, 16, 128, 128),
-    (4, 4096, 64, 128, 128),
-    (8, 1024, 8, 64, 64),
-    (8, 2048, 32, 256, 256),
-]
-
-DEFAULT_SHAPES = [
-    (2, 512, 8, 64, 64),
-    (1, 2048, 8, 64, 64),
-    (2, 2048, 16, 256, 512),
-]
+if test_backend.is_nvidia():
+    from flag_attn.gdn2.native.chunk_fwd import chunk_gdn2_fwd
 
 
 def _parse_shape(value: str) -> tuple[int, int, int, int, int]:
@@ -73,10 +56,6 @@ def _make_inputs(shape: tuple[int, int, int, int, int], dtype: torch.dtype):
 
 @torch.inference_mode()
 def _native_forward(inputs):
-    # Import only when measuring the NVIDIA baseline; other vendors keep their
-    # existing public-only benchmark path.
-    from flag_attn.gdn2.native.chunk_fwd import chunk_gdn2_fwd
-
     q, k, v, g, b, w, initial_state = inputs
     return chunk_gdn2_fwd(
         q=q,
@@ -116,7 +95,7 @@ def run_benchmark(
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dtype", choices=["float16", "bfloat16"], default="bfloat16")
     parser.add_argument("--shape", action="append", type=_parse_shape)
-    parser.add_argument("--full", action="store_true", help="run all migrated workload shapes")
+    parser.add_argument("--full", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--rep", type=int, default=100)
     args = parser.parse_args(argv)
@@ -128,7 +107,7 @@ def run_benchmark(
     compare_native = test_backend.is_nvidia()
     baseline_name = "FlagAttention native Triton" if compare_native else None
     dtype = getattr(torch, args.dtype)
-    shapes = args.shape or (ALL_SHAPES if args.full else DEFAULT_SHAPES)
+    shapes = args.shape or SHAPES
     print(f"GPU: {test_backend.get_device_name()} | dtype: {args.dtype}")
     print(f"baseline: {baseline_name or 'unavailable'}")
     print("B,T,H,K,V                       base_ms   public_ms   base/public")
@@ -164,6 +143,7 @@ def run_benchmark(
 
 
 @pytest.mark.chunk_gdn2
-@pytest.mark.skipif(not test_backend.supports_operator("chunk_gdn2"), reason=test_backend.skip_reason("chunk_gdn2"))
 def test_chunk_gdn2_benchmark(record_property) -> None:
+    if not test_backend.supports_operator("chunk_gdn2"):
+        pytest.skip(test_backend.skip_reason("chunk_gdn2"))
     run_benchmark([], record_property)

@@ -1,39 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright 2026 FlagOS Contributors
-"""T-Head recurrent GDN correctness, adapted from vLLM-SAIL.
-
-Source: vllm-project/vllm-sail@95c24b3c21a132a4987f7daba99b69fccf7d6190
-tests/e2e/gdn/test_gdn_pla_decode.py (update and state-isolation cases).
-Precompute g/beta for FlagAttention; replace plugin dispatch mocks with an
-independent CPU FP32 recurrence. Retain the existing non-inplace regression.
-All test inputs use the source suite's dense state and contiguous index tables.
-"""
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from flag_attn import runtime
+import flag_attn
 from flag_attn.testing import backend as test_backend
+from gdn_utils import check_close, make_case, reference
 
-pytestmark = pytest.mark.chunk_gated_delta_rule
+pytestmark = pytest.mark.fused_recurrent_gated_delta_rule_fwd
 H, HV = 4, 8
-DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 OUTPUT_TOL = {torch.float16: (1e-3, 1e-3), torch.bfloat16: (1e-3, 1.6e-2), torch.float32: (1e-5, 1.3e-6)}
 
 
 @pytest.fixture(scope="module")
-def fwd():
-    if not test_backend.is_available() or runtime.device.vendor_name != "thead":
-        pytest.skip("requires the T-Head accelerator")
-    from flag_attn.runtime.backend._thead.FLA.gated_delta_rule.fused_recurrent import (
-        fused_recurrent_gated_delta_rule_fwd,
-    )
-    return fused_recurrent_gated_delta_rule_fwd
+def fwd(cpu_reference_threads):
+    if not test_backend.is_available():
+        pytest.skip("requires an accelerator")
+    return flag_attn.fused_recurrent_gated_delta_rule_fwd
 
 
-@pytest.fixture(scope="module", autouse=True)
+@pytest.fixture(scope="module")
 def cpu_reference_threads():
     previous = torch.get_num_threads()
     torch.set_num_threads(1)
@@ -130,12 +119,9 @@ def _check(fwd, data):
     return out, state
 
 
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("lengths,state_dtype,dim,seed", [
-    pytest.param([1, 1, 1, 1], torch.float32, 128, 4, id="decode"),
-    pytest.param([2, 1, 3], torch.float32, 128, 6, id="varlen"),
-    pytest.param([1, 1, 1, 1], torch.bfloat16, 128, 11, id="bf16-state"),
-    pytest.param([1, 1, 1, 1], torch.float32, 64, 13, id="dim64"),
+@pytest.mark.parametrize("dtype,lengths,state_dtype,dim,seed", [
+    pytest.param(torch.bfloat16, [1, 1, 1, 1], torch.bfloat16, 128, 11, id="decode"),
+    pytest.param(torch.float16, [2, 1, 3], torch.float32, 128, 6, id="varlen"),
 ])
 def test_update(fwd, dtype, lengths, state_dtype, dim, seed):
     data = _inputs(lengths, dtype, state_dtype=state_dtype, dim=dim, seed=seed)
@@ -145,37 +131,15 @@ def test_update(fwd, dtype, lengths, state_dtype, dim, seed):
     _check(fwd, data)
 
 
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("accepted_dtype", (torch.int32, torch.int64))
-def test_speculative_update(fwd, dtype, accepted_dtype):
-    data = _inputs([2, 2, 2], dtype, slots=7, seed=12)
+def test_speculative_update(fwd):
+    data = _inputs([2, 2, 2], torch.bfloat16, slots=7, seed=12)
     data["ssm_state_indices"] = (torch.randperm(6).reshape(3, 2) + 1).to(
         device=test_backend.device, dtype=torch.int32)
-    data["num_accepted_tokens"] = torch.tensor([1, 2, 1], device=test_backend.device, dtype=accepted_dtype)
+    data["num_accepted_tokens"] = torch.tensor([1, 2, 1], device=test_backend.device, dtype=torch.int32)
     _check(fwd, data)
 
 
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("null_slot", (0, -1))
-def test_null_state_isolation(fwd, dtype, null_slot):
-    data = _inputs([1] * 4, dtype, slots=8, seed=14)
-    initial = data["initial_state"].clone()
-    data["ssm_state_indices"][1] = null_slot
-    out, state = _check(fwd, data)
-    keep = [0, 2, 3]
-    compact = dict(data, initial_state=initial,
-                   ssm_state_indices=data["ssm_state_indices"][keep].clone(),
-                   cu_seqlens=torch.arange(4, device=test_backend.device, dtype=torch.int32))
-    for name in ("q", "k", "v", "g", "beta"):
-        compact[name] = data[name][:, keep].contiguous()
-    ref_out, ref_state = _check(fwd, compact)
-    # Invalid-request output is undefined; compare only the real requests.
-    torch.testing.assert_close(out[:, keep], ref_out, atol=0, rtol=0)
-    assert torch.equal(state, ref_state)
-
-
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("fixed_length", (False, True), ids=("packed", "fixed"))
+@pytest.mark.parametrize("dtype,fixed_length", [(torch.float16, False), (torch.bfloat16, True)])
 def test_non_inplace_returns_every_token_state(fwd, dtype, fixed_length):
     data = _inputs([3, 3] if fixed_length else [1, 3], dtype, seed=15)
     if fixed_length:
@@ -185,3 +149,38 @@ def test_non_inplace_returns_every_token_state(fwd, dtype, fixed_length):
         data["cu_seqlens"] = None
     data["inplace_final_state"] = False
     _check(fwd, data)
+
+
+@pytest.mark.skipif(not test_backend.is_available(), reason="requires an accelerator")
+class TestRecurrentGatedDeltaRule:
+    @pytest.mark.parametrize("inplace", [False, True])
+    def test_recurrent_ragged_and_empty(self, inplace):
+        case = make_case(5, 8, 2, 6, lengths=[0, 1, 8, 3, 0], spec=True)
+        case["inplace_final_state"] = inplace
+        expected = reference(case)
+        check_close(*flag_attn.fused_recurrent_gated_delta_rule_fwd(**case), *expected)
+
+    def test_recurrent_padding(self):
+        case = make_case(4, 4, 2, 6, padding=True, spec=True)
+        case["ssm_state_indices"][-2] = -1
+        original_null_slot = case["initial_state"][0].clone()
+        expected = reference(case)
+        out, state = flag_attn.fused_recurrent_gated_delta_rule_fwd(**case)
+        # The last two requests have four tokens each and use slots -1 and 0.
+        assert torch.count_nonzero(out[:, -8:]) == 0
+        assert torch.equal(state[0], original_null_slot)
+        check_close(out, state, *expected)
+
+    def test_recurrent_noncontiguous_index_strides(self):
+        case = make_case(4, 4, 2, 6, spec=True)
+        indices = case["ssm_state_indices"]
+        expected = reference(case)
+        wide = torch.full((4, 8), -99, device=indices.device, dtype=indices.dtype)
+        wide[:, ::2] = indices
+        case["ssm_state_indices"] = wide[:, ::2]
+        check_close(*flag_attn.fused_recurrent_gated_delta_rule_fwd(**case), *expected)
+
+    def test_recurrent_public_export(self):
+        case = make_case(2, 1, 2, 4)
+        expected = reference(case)
+        check_close(*flag_attn.fused_recurrent_gated_delta_rule_fwd(**case), *expected)

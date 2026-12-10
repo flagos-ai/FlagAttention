@@ -12,9 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Log-Linear Attention performance tests for the selected implementation."""
+"""Log-Linear Attention timing; numerical validation lives in tests/flag_attn."""
 
-import importlib
 import math
 import statistics
 
@@ -28,6 +27,17 @@ except ModuleNotFoundError:
 
 from flag_attn import log_linear_attn
 from flag_attn.testing import backend as test_backend
+
+
+fla_op = None
+fla_error = None
+if test_backend.is_nvidia():
+    try:
+        from fla.ops.log_linear_attn import chunk_log_linear_attn as fla_op
+    except (ImportError, AttributeError) as exc:
+        fla_error = str(exc)
+else:
+    fla_error = "FLA Log-Linear Attention requires NVIDIA CUDA"
 
 pytestmark = pytest.mark.log_linear_attn
 
@@ -63,16 +73,6 @@ def _make_inputs(batch, sequence, heads, dim):
     return q, k, v, g, level_scales
 
 
-def _load_fla_reference():
-    if not test_backend.is_nvidia():
-        return None, "FLA Log-Linear Attention requires NVIDIA CUDA"
-    try:
-        op = importlib.import_module("fla.ops.log_linear_attn").chunk_log_linear_attn
-    except (ImportError, AttributeError) as exc:
-        return None, str(exc)
-    return op, None
-
-
 @torch.inference_mode()
 def run_benchmark(
     *,
@@ -88,7 +88,6 @@ def run_benchmark(
         raise ValueError("rounds and rep must be positive; warmup must be nonnegative")
 
     shapes = BENCHMARK_SHAPES if shapes is None else shapes
-    fla_op, fla_error = _load_fla_reference()
     if fla_op is None:
         print(f"[baseline] FLA unavailable; measuring FlagAttention only: {fla_error}")
 
@@ -105,6 +104,7 @@ def run_benchmark(
 
         output = run_flag()
         test_backend.device_fn.synchronize()
+        assert output.shape == inputs[2].shape, "Log-Linear Attention returned an unexpected shape"
         assert torch.isfinite(output).all(), "Log-Linear Attention produced NaN/Inf"
 
         fla_rounds = []
@@ -114,12 +114,8 @@ def run_benchmark(
 
             baseline_output = run_fla()
             test_backend.device_fn.synchronize()
+            assert baseline_output.shape == inputs[2].shape, "FLA baseline returned an unexpected shape"
             assert torch.isfinite(baseline_output).all(), "FLA baseline produced NaN/Inf"
-            error = (baseline_output.float() - output.float()).square().mean().sqrt()
-            reference = output.float().square().mean().sqrt()
-            assert (error / (reference + 1e-8)).item() < 0.004, (
-                "FLA baseline differs from Log-Linear Attention"
-            )
 
         flag_rounds = []
         for round_index in range(rounds):

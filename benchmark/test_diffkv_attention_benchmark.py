@@ -17,7 +17,7 @@ import triton
 
 try:
     from benchmark.recording import BenchmarkRecorder
-except ModuleNotFoundError:  # Execution from the benchmark directory.
+except ModuleNotFoundError:
     from recording import BenchmarkRecorder
 
 from flag_attn.testing import backend as test_backend
@@ -44,7 +44,7 @@ STABILITY_CV_THRESHOLD_PCT = 5.0
 DEFAULT_SEED = 0
 PAGE_TABLE = "random"
 WINDOW_SIZE = 128
-TABLE_WIDTH = 130
+TABLE_WIDTH = 99
 # Default 3D split count in vllm.v1.attention.backends.triton_attn.
 VLLM_NUM_PAR_SOFTMAX_SEGMENTS = 16
 
@@ -112,10 +112,14 @@ def make_inputs(
     return query, key_cache, value_cache, context_lens, block_tables
 
 
+def _benchmarks_public_api():
+    return test_backend.has_specialization(OP_NAME) or not test_backend.supports_operator(OP_NAME)
+
+
 def build_runner(inputs, path: str, window_size: int, diffkv_impl):
     """Build a runner with the unified TLE/standard backend dispatcher."""
     query, key_cache, value_cache, context_lens, block_tables = inputs
-    if test_backend.has_specialization("diffkv_attention"):
+    if _benchmarks_public_api():
         from flag_attn import diffkv_attention
 
         def run_public():
@@ -309,7 +313,7 @@ def _print_header(
     print(
         f"{'B':>3} {'KV':>6} {'HQ':>4} {'HKV':>4} {'DQK':>4} {'DV':>4} "
         f"{'dtype':>8} {'path':>5} {'impl':>13} "
-        f"{'flag_attn(ms)':>14} {'min(ms)':>10} {'max(ms)':>10} {'CV(%)':>8} "
+        f"{'flag_attn(ms)':>14} "
         f"{'vLLM(ms)':>10} {'vLLM/flag':>10}"
     )
 
@@ -317,7 +321,7 @@ def _print_header(
 def _print_row(
     batch, length, kv_heads, dtype, path, implementation, measurement, vllm_latency
 ) -> None:
-    latency, minimum, maximum, cv_pct = measurement
+    latency, _, _, cv_pct = measurement
     vllm_text = f"{vllm_latency:>10.6f}" if vllm_latency is not None else f"{'n/a':>10}"
     speedup_text = (
         f"{vllm_latency / latency:>10.3f}"
@@ -327,7 +331,7 @@ def _print_row(
         f"{batch:>3} {length:>6} {DEFAULT_LAYOUT.num_query_heads:>4} {kv_heads:>4} "
         f"{DEFAULT_LAYOUT.head_size_qk:>4} {DEFAULT_LAYOUT.head_size_v:>4} "
         f"{str(dtype).removeprefix('torch.'):>8} {path.upper():>5} {implementation:>13} "
-        f"{latency:>14.6f} {minimum:>10.6f} {maximum:>10.6f} {cv_pct:>8.3f} "
+        f"{latency:>14.6f} "
         f"{vllm_text} {speedup_text}",
         flush=True,
     )
@@ -343,15 +347,15 @@ def run_benchmark(
     *,
     samples: int = DEFAULT_SAMPLES,
 ) -> None:
-    if not test_backend.supports_operator(OP_NAME):
-        raise RuntimeError(test_backend.skip_reason(OP_NAME))
+    if not test_backend.is_available():
+        raise RuntimeError("DiffKV benchmark requires an available accelerator")
     if warmup < 0 or rep <= 0 or samples <= 0:
         raise ValueError("warmup must be non-negative; rep and samples must be positive")
 
-    specialized = test_backend.has_specialization(OP_NAME)
-    scope = "public_api_forward" if specialized else "preallocated_forward_kernel"
-    mode_name = "api" if specialized else "kernel"
-    if specialized:
+    public_api = _benchmarks_public_api()
+    scope = "public_api_forward" if public_api else "preallocated_forward_kernel"
+    mode_name = "api" if public_api else "kernel"
+    if public_api:
         implementation_name = test_backend.runtime.device.vendor_name
     else:
         implementation_name = diffkv_impl.SELECTED_BACKEND
@@ -448,6 +452,5 @@ def run_benchmark(
 
 
 @pytest.mark.diffkv_attention
-@pytest.mark.skipif(not test_backend.supports_operator(OP_NAME), reason=test_backend.skip_reason(OP_NAME))
 def test_diffkv_attention_benchmark(record_property) -> None:
     run_benchmark(record_property=record_property)

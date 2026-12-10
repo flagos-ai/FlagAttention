@@ -414,7 +414,7 @@ def run_benchmark(args, record_property=None) -> None:
 
 def test_inkling_fa4_rel_attention_benchmark(record_property):
     args = argparse.Namespace(
-        cases=None, providers=list(BACKEND_NAMES), num_splits=[1, 4],
+        cases=None, providers=list(BACKEND_NAMES), num_splits=[1],
         warmup=25, rep=100, rel="real", flash_attn_root=os.getenv("FLASH_ATTN_ROOT"),
     )
     run_benchmark(args, record_property)

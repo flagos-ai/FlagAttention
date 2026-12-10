@@ -71,7 +71,7 @@ FlagAttention 是一个使用 [Triton](https://github.com/triton-lang/triton) �
 | --- | --- | --- | --- | --- |
 | SageAttention | `flag_attn.sage_attention`、`from flag_attn.sageattention import per_block_int8` | Q/K 分块 INT8 量化及 attention；支持 HND/NHD | 前向 | Alpha |
 | DiffKV Attention | `flag_attn.diffkv_attention` | K/V head dimension 不对称的 paged decode；Triton 与 TLE 路径 | 推理 | Alpha |
-| Forgetting Attention | `flag_attn.parallel_forgetting_attn` | 带逐 token 对数遗忘门的注意力；SM90 走 TLE，其余回落 Triton | 前向 + 反向 | Alpha |
+| Forgetting Attention | `flag_attn.parallel_forgetting_attn` | 带逐 token 对数遗忘门的注意力；自动选择 Hopper TLE 或通用 Triton | 前向 | Alpha |
 | Fused AttnRes | `flag_attn.fused_attnres` | 对 RMS 归一化后的残差源做 softmax 混合，可选融合输出 RMSNorm | 推理 | Alpha |
 
 [`conf/operators.yaml`](./conf/operators.yaml) 中列出的算子均可通过 `flag_attn.<name>` 访问。SageAttention、Native Sparse Attention、DiffKV 和 Forgetting Attention 的实现分别位于 `flag_attn.sageattention`、`flag_attn.nsa`、`flag_attn.diffkv` 和 `flag_attn.forgetting`。`flag_attn.runtime.backend._<vendor>` 下还存在厂商开发接口，但这些路径不视为稳定公开 API。
@@ -306,6 +306,15 @@ GLA、GDN2 和 KDA 使用 sequence-first `[B,T,H,D]`。Gated Delta Rule 默认 `
 - [`chunk_kda`](./src/flag_attn/FLA/chunk_kda.py) 是推理 API。通用 CUDA 路径需要提供 TLE 的 Triton build，并且会拒绝开启梯度的调用、非 BF16 或非连续输入、`K != 128`、`V != 128` 以及 GVA。chunk size 默认为 16；厂商实现的约束可能不同。
 - [`log_linear_attn`](./src/flag_attn/FLA/log_linear_attn/chunk_tle.py) 是基于 TLE kernel 的稠密纯前向 Log-Linear Attention 入口，接收 `(q, k, v, g, level_scales)`，其中 `level_scales` 提供各层级的门控缩放。`chunk_log_linear_attn` 是同一函数的清单名称。
 - [`parallel_parallax`](./src/flag_attn/FLA/parallax) 是参数化局部线性注意力，单一公开入口通过 `stage=` 选择三个阶段。Prefill（`"prefill"`，默认）接收 `(q, r, k, v)`，其中 `q/r: [B,T,HQ,D]`、`k/v: [B,T,H,D]`，支持 GQA、autograd、可选 `window_size`，并通过 `cu_seqlens` 支持 packed varlen。注意 `r` 不会被 `scale` 预先缩放。`"decode"` 和 `"kvcache"` 阶段则路由到 KV-cache decode kernel。
+
+  通用实现仅使用标准 Triton；Hopper 调优、TLE 异步加载和 cluster kernel 位于 [`runtime/backend/_nvidia/hopper/parallax`](./src/flag_attn/runtime/backend/_nvidia/hopper/parallax)。运行时根据输入设备和 TLE API 可用性自动选择实现；不支持特化的设备或缺少 TLE 的 decode 使用通用实现。`flag_attn.parallax_decode` 和 `flag_attn.parallax_attn_with_kvcache` 别名保持原有参数，并使用相同的分发机制。验证通用路径时，在 pytest 命令前设置 `FLAG_ATTN_FORCE_GENERIC=1`；正常使用无需设置。
+
+  ```bash
+  # 两条路径均通过顶层 API 测试精度及性能；按实际环境使用 python。
+  FLAG_ATTN_FORCE_GENERIC=1 python -m pytest -m parallel_parallax tests/flag_attn/test_parallax*.py benchmark/test_parallax*_benchmark.py
+  env -u FLAG_ATTN_FORCE_GENERIC python -m pytest -m parallel_parallax tests/flag_attn/test_parallax*.py benchmark/test_parallax*_benchmark.py
+  ```
+
 - [`parallel_wall_attn`](./src/flag_attn/FLA/wall_attn/parallel.py) 是带门控的窗口注意力，接收 `(q, k, v, g)`，可选 `g_scalar`、`sink_bias`、`window_size` 和 `cu_seqlens`，提供前向与反向。公开入口会校验输入并在经过数值检查的快速路径与通用实现之间选择；校验需要与 host 同步，因此 graph capture 场景始终使用通用实现。
 
 ### Native Sparse Attention
@@ -319,7 +328,7 @@ GLA、GDN2 和 KDA 使用 sequence-first `[B,T,H,D]`。Gated Delta Rule 默认 `
 - [`hy3_attention`](./src/flag_attn/hpc_ops_attention) 提供 FP8 paged 块稀疏 prefill（`stage="prefill"`）以及由 `variant=` 选择的六种 decode 实现：`bf16_static`、`bf16_dynamic`、`fp8_qk_static`、`fp8_qk_dynamic`、`fp8_kv_static`、`fp8_kv_dynamic`。其中 `qk` 表示逐 token 量化 Q/K 并逐 head 量化 V，`kv` 表示逐 token 量化 Q 并逐 tensor 量化 K/V；`static` 与 `dynamic` 选择调度策略。Decode 会原样转发 `(inputs, workspace)`；通过 `flag_attn.hy3_attention_prepare(inputs, variant=...)` 准备 workspace，输入类型由顶层 `flag_attn.Hy3StaticBF16Inputs`、`flag_attn.Hy3DynamicBF16Inputs` 和 `flag_attn.Hy3FP8DecodeInputs` 提供。运行时自动选择可用的后端实现。通用内核使用标准 Triton，包括 E4M3 软件转换；NVIDIA Hopper 特化内核位于 `runtime/backend/_nvidia/hopper/hpc_ops_attention`。启动 Python 前设置 `FLAG_ATTN_FORCE_GENERIC=1`，即可使用相同顶层 API 和 `pytest -m hy3_attention` 验证通用实现。该算子族要求 PyTorch 2.7.0。
 - [`inkling_fa4_rel_attention`](./src/flag_attn/inkling_fa4) 是仅用于推理的 paged varlen 注意力，并叠加相对位置 logits，参数与同名 vLLM 算子一致。Cache 使用 `[num_blocks, block_size, num_kv_heads, head_dim]` 布局。`backend=` 接受 `"auto"`（默认）、`"triton"` 或 `"tle"`，环境变量 `INKLING_FA4_BACKEND` 可做同样选择；auto 优先使用 TLE，当 TLE 不可用或布局不支持时回落到 Triton。
 - [`diffkv_attention`](./src/flag_attn/diffkv/api.py) 是 K/V head dimension 不对称的 paged decode：`query: [B,Hq,Dqk]`、`key_cache: [NB,BS,Hkv,Dqk]`、`value_cache: [NB,BS,Hkv,Dv]`，返回 `[B,Hq,Dv]`。`window_size=-1` 表示完整上下文；`path` 选择 `"2d"` 或 `"3d"` launch，`num_segments` 控制 3D 路径的 split-KV；`backend` 接受 `"auto"`、`"tle"` 或 `"triton"`。
-- [`parallel_forgetting_attn`](./src/flag_attn/forgetting/parallel.py) 通过 `log_fgate` 引入逐 token 的对数遗忘门，另有 `head_first=`、`seq_start=`、`sm_scale=` 和 `adaptive_threshold=`。在 SM90 且 TLE 兼容时使用 TLE kernel，否则由普通 Triton kernel 处理 16、32、60、64、100、128 这些 head dimension，通过零填充实现且不改变 attention 缩放与剪枝行为。
+- [`parallel_forgetting_attn`](./src/flag_attn/forgetting/parallel.py) 通过 `log_fgate` 引入逐 token 的对数遗忘门，另有 `head_first=`、`seq_start=`、`sm_scale=` 和 `adaptive_threshold=`。通用实现保留在 `forgetting/`，使用标准 Triton 内核和跨后端的主机侧预处理；Hopper TMA/WGMMA 内核及专用前缀扫描位于 `runtime/backend/_nvidia/hopper/forgetting`，NVIDIA 启动配置位于 `runtime/backend/_nvidia/forgetting`。运行时自动选择兼容的 Hopper 实现，否则使用通用路径，支持 16、32、60、64、100、128 这些 head dimension。该接口仅支持前向。启动 Python 前设置 `FLAG_ATTN_FORCE_GENERIC=1`，即可通过相同顶层 API 和 `pytest -m parallel_forgetting_attn` 验证通用实现。顶层 `naive_forgetting_attention`、`prepare_forgetting_attention` 和 `capture_forgetting_attention` 分别提供测试使用的参考实现、前缀与剪枝边界准备、启动跟踪接口。
 - [`fused_attnres`](./src/flag_attn/FLA/attnres/fused.py) 聚合多个残差源：每个源先做 RMS 归一化用于与 `query` 打分，再由源维度上的 softmax 混合原始残差，`output_rms_weight` 可选地融合下一子层所需的 RMSNorm。该算子仅用于推理、不提供 autograd 公式，针对 Kimi K3 形状优化，支持最多 16 个源和最大 8192 的 hidden size。
 
 这些 alpha API 针对特定模型布局进行了优化。集成前请阅读对应 docstring 和测试，其参数与后端约束仍可能变化。

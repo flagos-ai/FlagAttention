@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_attn import runtime
 from flag_attn.FLA.index import prepare_chunk_indices
 
 
@@ -45,7 +46,7 @@ def _store_gated_block(
     }
 )
 @triton.autotune(
-    configs=[triton.Config({"BK": BK}, num_warps=num_warps) for BK in [32, 64] for num_warps in [1, 2, 4, 8]],
+    configs=runtime.get_tuned_config("chunk_gdn_tle_prepare"),
     key=["T", "H", "HV", "K", "BC", "OUTPUT_GATED", "OUTPUT_UNGATED", "MERGE_PRECISION", "FULL_CHUNKS"],
 )
 @triton.jit(do_not_specialize=["T"])

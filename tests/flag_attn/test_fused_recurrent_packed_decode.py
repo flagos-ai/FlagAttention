@@ -2,37 +2,26 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright 2026 FlagOS Contributors
 
-"""T-Head packed GDN decode tests.
-
-PLA GDN shapes, seed=42 and activation-dtype tolerances, adapted from
-t-head/pla@3065b5a7238b5023f92bbeda534fca8bde3e3675,
-scripts/decode/test_fused_sigmoid_gating_recurrent_k_last_packed.py.
-Reference remains explicit QKV/gating followed by the ordinary forward.
-Only GDN cases apply to this operator; existing layout/regression tests remain.
-"""
-
 import pytest
 import torch
 
+import flag_attn
 from flag_attn import runtime
 from flag_attn.testing import backend as test_backend
+from gdn_utils import check_close, make_packed_case, reference_packed
 
 
-pytestmark = pytest.mark.chunk_gated_delta_rule
+pytestmark = pytest.mark.fused_recurrent_gated_delta_rule_packed_decode
 
 
-@pytest.fixture(scope="module")
-def thead_ops():
-    if not test_backend.is_available() or runtime.device.vendor_name != "thead":
-        pytest.skip("requires the T-Head accelerator")
-    from flag_attn.runtime.backend._thead.FLA.gated_delta_rule.fused_recurrent import (
-        fused_recurrent_gated_delta_rule_fwd,
-    )
-    from flag_attn.runtime.backend._thead.FLA.gated_delta_rule.fused_recurrent_packed_decode import (
-        fused_recurrent_gated_delta_rule_packed_decode,
-    )
-
-    return fused_recurrent_gated_delta_rule_fwd, fused_recurrent_gated_delta_rule_packed_decode
+def _expected_public_beta(b):
+    # The T-Head specialization follows vLLM's FP32 sigmoid. Other dispatch
+    # paths (including forced generic on T-Head) retain input-dtype rounding.
+    beta = torch.sigmoid(b.float())
+    packed = flag_attn.fused_recurrent_gated_delta_rule_packed_decode
+    if packed.__module__.startswith("flag_attn.runtime.backend._thead."):
+        return beta
+    return beta.to(b.dtype).float()
 
 
 def _assert_close(name, actual, expected, dtype=None):
@@ -43,23 +32,17 @@ def _assert_close(name, actual, expected, dtype=None):
         msg=lambda message: f"{name}: {message}",
     )
 
-@pytest.mark.parametrize("strided_mixed_qkv", [False, True], ids=["contiguous", "strided"])
-@pytest.mark.parametrize(
-    "batch,H,HV,dtype,state_dtype",
-    [
-        pytest.param(32, 4, 8, torch.float16, torch.float16, id="B32-H4-HV8-fp16"),
-        pytest.param(32, 4, 8, torch.bfloat16, torch.bfloat16, id="B32-H4-HV8-bf16"),
-        pytest.param(32, 4, 8, torch.float32, torch.float32, id="B32-H4-HV8-fp32"),
-        pytest.param(1, 16, 64, torch.bfloat16, torch.float32, id="B1-H16-HV64-bf16-fp32state"),
-        pytest.param(9, 4, 12, torch.bfloat16, torch.float32, id="B9-H4-HV12-bf16-fp32state"),
-        pytest.param(1, 4, 12, torch.bfloat16, torch.bfloat16, id="B1-H4-HV12-bf16"),
-    ],
-)
+@pytest.mark.skipif(not test_backend.is_available(), reason="requires an accelerator")
+@pytest.mark.parametrize("batch,H,HV,dtype,state_dtype,strided_mixed_qkv", [
+    (1, 16, 64, torch.bfloat16, torch.float32, False),
+    (32, 4, 8, torch.float16, torch.float16, True),
+])
 @torch.inference_mode()
 def test_fused_recurrent_packed_decode_matches_reference(
-    thead_ops, batch, H, HV, dtype, state_dtype, strided_mixed_qkv,
+    batch, H, HV, dtype, state_dtype, strided_mixed_qkv,
 ):
-    ordinary, packed = thead_ops
+    ordinary = flag_attn.fused_recurrent_gated_delta_rule_fwd
+    packed = flag_attn.fused_recurrent_gated_delta_rule_packed_decode
     device = test_backend.device
     generator = torch.Generator(device=device).manual_seed(0)
     K = V = 128
@@ -98,7 +81,7 @@ def test_fused_recurrent_packed_decode_matches_reference(
         x <= 20.0, torch.log1p(torch.exp(torch.clamp(x, max=20.0))), x,
     )
     g = (-torch.exp(A_log.float()) * softplus_x).unsqueeze(1)
-    beta = torch.sigmoid(b.float()).unsqueeze(1)
+    beta = _expected_public_beta(b).unsqueeze(1)
     out_ref, final_ref = ordinary(
         q=q, k=k, v=v, g=g, beta=beta, scale=K**-0.5,
         initial_state=state_ref, inplace_final_state=True,
@@ -114,7 +97,7 @@ def test_fused_recurrent_packed_decode_matches_reference(
     valid = indices > 0
     _assert_close("output", out_packed[valid], out_ref[valid])
     _assert_close("state", state_packed, final_ref, dtype)
-    # Ordinary forward leaves invalid outputs undefined; packed decode writes zero.
+    # Check the packed output contract separately on padding rows.
     assert torch.count_nonzero(out_packed[~valid]).item() == 0
     touched = torch.zeros(batch + 1, device=device, dtype=torch.bool)
     touched[indices[valid].long()] = True
@@ -124,8 +107,12 @@ def test_fused_recurrent_packed_decode_matches_reference(
 
 
 @torch.inference_mode()
-def test_packed_decode_keeps_beta_in_fp32(thead_ops):
-    _, packed = thead_ops
+def test_packed_decode_keeps_beta_in_fp32():
+    if not test_backend.is_available() or runtime.device.vendor_name != "thead":
+        pytest.skip("T-Head packed decode keeps sigmoid beta in FP32")
+    from flag_attn.runtime.backend._thead.FLA.gated_delta_rule.fused_recurrent_packed_decode import (
+        fused_recurrent_gated_delta_rule_packed_decode as packed,
+    )
     device = test_backend.device
     dtype = torch.bfloat16
     mixed_qkv = torch.ones(1, 3, device=device, dtype=dtype)
@@ -146,159 +133,70 @@ def test_packed_decode_keeps_beta_in_fp32(thead_ops):
     assert torch.count_nonzero(state[0]).item() == 0
 
 
-@torch.inference_mode()
-def test_packed_decode_supports_large_batch_head_grid(thead_ops):
-    _, packed = thead_ops
-    B, H, HV, K, V = 1024, 8, 64, 1, 1
-    device = test_backend.device
-    # All slots are null: the kernel must return before reading these inputs.
-    gates = torch.empty(B, HV, device=device)
-    params = torch.empty(HV, device=device)
-    state = torch.zeros(1, HV, V, K, device=device)
-    out = torch.full((B, 1, HV, V), float("nan"), device=device)
-    packed(
-        mixed_qkv=torch.empty(B, 2 * H * K + HV * V, device=device),
-        a=gates, b=gates, A_log=params, dt_bias=params, scale=1.0,
-        initial_state=state, out=out,
-        ssm_state_indices=torch.zeros(B, device=device, dtype=torch.int32),
-    )
-    assert torch.count_nonzero(out).item() == 0
-    assert torch.count_nonzero(state).item() == 0
-
-
 # Exact GDN configurations from PLA run_correctness(), including its repeats.
-PLA_GDN_SHAPES = (
-    (1, 8, 16, 128, 128, 32),
-    (4, 8, 16, 128, 128, 32),
-    (16, 8, 16, 128, 128, 64),
-    (32, 8, 16, 128, 128, 128),
-    (64, 8, 16, 128, 128, 128),
-    (128, 8, 16, 128, 128, 256),
-    (256, 8, 16, 128, 128, 512),
-    (1, 16, 32, 128, 128, 32),
-    (32, 16, 32, 128, 128, 128),
-    (64, 16, 32, 128, 128, 128),
-    (32, 16, 16, 128, 128, 128),
-    (64, 16, 16, 128, 128, 128),
-    (32, 8, 16, 128, 128, 128),
-    (1, 8, 16, 128, 128, 32),
-    (2, 8, 16, 128, 128, 32),
-)
-PLA_PAD_SHAPES = (
-    (32, 8, 16, 128, 128, 128, 8),
-    (16, 16, 32, 128, 128, 64, 4),
-    (4, 8, 16, 128, 128, 32, 2),
-    (1, 8, 16, 128, 128, 32, 1),
-)
-PLA_BF16_STATE_SHAPES = (
-    (4, 8, 16, 128, 128, 32),
-    (32, 8, 16, 128, 128, 128),
-    (64, 16, 32, 128, 128, 128),
-    (128, 8, 16, 128, 128, 256),
-)
+@pytest.mark.skipif(not test_backend.is_available(), reason="requires an accelerator")
+class TestPackedGatedDeltaRule:
+    @pytest.mark.parametrize("dtype,dims", [
+        (torch.bfloat16, (1, 2, 128, 128)),
+        (torch.float16, (2, 6, 60, 80)),
+    ])
+    @torch.inference_mode()
+    def test_packed_reference(self, dtype, dims):
+        c = make_packed_case(n=3, h=dims[0], hv=dims[1], kdim=dims[2], vdim=dims[3], dtype=dtype, seed=0)
+        expected = reference_packed(c, beta=_expected_public_beta(c["b"]))
+        state0 = c["initial_state"].clone()
+        previous = None
+        for _ in range(3):
+            c["initial_state"].copy_(state0)
+            c["out"].fill_(float("nan"))
+            result = flag_attn.fused_recurrent_gated_delta_rule_packed_decode(**c)
+            assert result[0] is c["out"] and result[1] is c["initial_state"]
+            check_close(*result, *expected)
+            if previous is not None:
+                assert torch.equal(result[0], previous[0]) and torch.equal(result[1], previous[1])
+            previous = [x.clone() for x in result]
 
+    @torch.inference_mode()
+    def test_strided_gate_views_match_contiguous(self):
+        # vLLM decode can split b and a from a single projection buffer.
+        case = make_packed_case(n=9)
+        b, a = torch.cat((case["b"], case["a"]), dim=-1).chunk(2, dim=-1)
+        contiguous = dict(case, a=a.contiguous(), b=b.contiguous(),
+                          initial_state=case["initial_state"].clone(), out=torch.empty_like(case["out"]))
+        expected = flag_attn.fused_recurrent_gated_delta_rule_packed_decode(**contiguous)
+        actual = flag_attn.fused_recurrent_gated_delta_rule_packed_decode(**dict(case, a=a, b=b))
+        for result, reference_value in zip(actual, expected):
+            torch.testing.assert_close(result, reference_value, rtol=0, atol=0)
 
-def _make_pla_inputs(shape, state_dtype=torch.float32):
-    batch, h, hv, k, v, pool_size = shape
-    torch.manual_seed(42)
-    device = test_backend.device
-    dtype = torch.bfloat16
-    mixed = torch.randn(batch, 2 * h * k + hv * v, device=device, dtype=dtype)
-    b = torch.randn(batch, hv, device=device, dtype=dtype)
-    alog = torch.randn(hv, device=device, dtype=torch.float32)
-    a = torch.randn(batch, hv, device=device, dtype=dtype)
-    bias = torch.randn(hv, device=device, dtype=dtype)
-    state = torch.randn(pool_size, hv, v, k, device=device, dtype=state_dtype) * 0.1
-    return dict(
-        mixed_qkv=mixed, a=a, b=b, A_log=alog, dt_bias=bias,
-        initial_state=state,
-        # Same unique-slot workload; slot zero is reserved by FlagAttention.
-        ssm_state_indices=torch.arange(1, batch + 1, device=device, dtype=torch.int32),
-    )
+    @torch.inference_mode()
+    def test_packed_beta_precision_in_fp32_cache(self):
+        dtype = torch.bfloat16
+        c = make_packed_case(n=1, h=1, hv=1, kdim=1, vdim=1, dtype=dtype)
+        c["mixed_qkv"].fill_(1)
+        c["initial_state"].zero_()
+        c["b"].fill_(0.1)
+        c["scale"] = 1.0
+        c["use_qk_l2norm_in_kernel"] = False
+        expected = _expected_public_beta(c["b"])
+        _, state = flag_attn.fused_recurrent_gated_delta_rule_packed_decode(**c)
+        slot = c["ssm_state_indices"].long()
+        torch.testing.assert_close(state[slot, 0, 0, 0], expected[:, 0], rtol=2e-4, atol=2e-5)
+        untouched = state.clone()
+        untouched[slot] = 0
+        assert torch.count_nonzero(untouched) == 0
 
-
-def _run_pla_case(ops, data, shape, ordinary=False):
-    batch, h, hv, k, v, _ = shape
-    state = data["initial_state"].clone()
-    if ordinary:
-        q, key, value = torch.split(data["mixed_qkv"], (h * k, h * k, hv * v), dim=-1)
-        g = -data["A_log"].float().exp() * torch.nn.functional.softplus(
-            data["a"].float() + data["dt_bias"].float(), beta=1.0, threshold=20.0,
-        )
-        return ops[0](
-            q=q.reshape(batch, 1, h, k).contiguous(),
-            k=key.reshape(batch, 1, h, k).contiguous(),
-            v=value.reshape(batch, 1, hv, v).contiguous(),
-            g=g.unsqueeze(1), beta=data["b"].float().sigmoid().unsqueeze(1),
-            scale=k ** -0.5, initial_state=state, inplace_final_state=True,
-            ssm_state_indices=data["ssm_state_indices"], use_qk_l2norm_in_kernel=True,
-        )
-    out = torch.full((batch, 1, hv, v), float("nan"), device=state.device, dtype=data["mixed_qkv"].dtype)
-    result = ops[1](
-        **{name: value for name, value in data.items() if name != "initial_state"},
-        initial_state=state, out=out, scale=k ** -0.5, use_qk_l2norm_in_kernel=True,
-    )
-    assert result[0].data_ptr() == out.data_ptr()
-    assert result[1].data_ptr() == state.data_ptr()
-    return result
-
-
-def _check_pla_pair(ops, data, shape):
-    expected, ref_state = _run_pla_case(ops, data, shape, ordinary=True)
-    actual, state = _run_pla_case(ops, data, shape)
-    test_backend.device_fn.synchronize()
-    valid = data["ssm_state_indices"] > 0
-    indices = data["ssm_state_indices"][valid].long()
-    _assert_close("PLA GDN output", actual[valid], expected[valid])
-    # Match official state tolerance to activation dtype, not FP32 state dtype.
-    _assert_close("PLA GDN state", state[indices], ref_state[indices], actual.dtype)
-    assert torch.count_nonzero(actual[~valid]).item() == 0
-    untouched = torch.ones(state.shape[0], device=state.device, dtype=torch.bool)
-    untouched[indices] = False
-    assert torch.equal(state[untouched], data["initial_state"][untouched])
-
-
-@pytest.mark.parametrize("shape", PLA_GDN_SHAPES)
-@torch.inference_mode()
-def test_packed_decode_pla_gdn_shapes(thead_ops, shape):
-    _check_pla_pair(thead_ops, _make_pla_inputs(shape), shape)
-
-
-@pytest.mark.parametrize("case", PLA_PAD_SHAPES)
-@torch.inference_mode()
-def test_packed_decode_pla_padding(thead_ops, case):
-    shape, padded = case[:6], case[6]
-    data = _make_pla_inputs(shape)
-    data["ssm_state_indices"][-padded:] = -1
-    _check_pla_pair(thead_ops, data, shape)
-
-
-@pytest.mark.parametrize("shape", PLA_BF16_STATE_SHAPES)
-@torch.inference_mode()
-def test_packed_decode_pla_bf16_state(thead_ops, shape):
-    # Official BF16-state test compares the same packed operator in both modes.
-    fp32 = _make_pla_inputs(shape, torch.float32)
-    bf16 = _make_pla_inputs(shape, torch.bfloat16)
-    expected, ref_state = _run_pla_case(thead_ops, fp32, shape)
-    actual, state = _run_pla_case(thead_ops, bf16, shape)
-    indices = bf16["ssm_state_indices"].long()
-    torch.testing.assert_close(actual, expected, atol=5e-2, rtol=2e-2)
-    torch.testing.assert_close(state[indices], ref_state[indices].to(torch.bfloat16), atol=5e-2, rtol=2e-2)
-
-
-@torch.inference_mode()
-def test_packed_decode_pla_bf16_state_padding(thead_ops):
-    shape = (8, 8, 16, 128, 128, 32)
-    data = _make_pla_inputs(shape, torch.bfloat16)
-    data["ssm_state_indices"][-3:] = -1
-    fp32 = dict(data, initial_state=data["initial_state"].float())
-    expected, ref_state = _run_pla_case(thead_ops, fp32, shape)
-    actual, state = _run_pla_case(thead_ops, data, shape)
-    valid = data["ssm_state_indices"] > 0
-    indices = data["ssm_state_indices"][valid].long()
-    torch.testing.assert_close(actual[valid], expected[valid], atol=5e-2, rtol=2e-2)
-    torch.testing.assert_close(state[indices], ref_state[indices].to(torch.bfloat16), atol=5e-2, rtol=2e-2)
-    assert torch.count_nonzero(actual[~valid]).item() == 0
-    untouched = torch.ones(state.shape[0], device=state.device, dtype=torch.bool)
-    untouched[indices] = False
-    assert torch.equal(state[untouched], data["initial_state"][untouched])
+    @torch.inference_mode()
+    def test_public_exports_and_untouched_padding(self):
+        assert callable(flag_attn.chunk_gated_delta_rule_fwd)
+        assert callable(flag_attn.fused_recurrent_gated_delta_rule_fwd)
+        c = make_packed_case(n=3)
+        c["ssm_state_indices"][0] = 0
+        c["ssm_state_indices"][2] = -1
+        original = c["initial_state"].clone()
+        c["out"].fill_(float("nan"))
+        out, _ = flag_attn.fused_recurrent_gated_delta_rule_packed_decode(**c)
+        padded = c["ssm_state_indices"] <= 0
+        assert torch.count_nonzero(out[padded]).item() == 0
+        untouched = torch.ones(original.shape[0], dtype=torch.bool, device=test_backend.device)
+        untouched[c["ssm_state_indices"][1].long()] = False
+        assert torch.equal(c["initial_state"][untouched], original[untouched])

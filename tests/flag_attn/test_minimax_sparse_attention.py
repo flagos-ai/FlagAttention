@@ -93,10 +93,21 @@ class MSAData:
 def _encode_fp8(value: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     if FP8_DTYPE is None:
         pytest.skip("PyTorch does not provide float8_e4m3fn")
+    if test_backend.runtime.device.vendor_name == "ascend":
+        encoded = (value.cpu() / scale).to(FP8_DTYPE)
+        return encoded.view(torch.uint8).to(value.device).view(FP8_DTYPE)
     try:
         return (value / scale).to(FP8_DTYPE)
     except NotImplementedError:
         pytest.skip("the active backend does not support FP8 conversion")
+
+
+def _reference_float(value: torch.Tensor) -> torch.Tensor:
+    """Decode FP8 independently on the host when the device has no FP8 cast."""
+    if value.dtype == FP8_DTYPE and test_backend.runtime.device.vendor_name == "ascend":
+        raw = value.view(torch.uint8).contiguous().cpu()
+        return raw.view(FP8_DTYPE).float().to(value.device)
+    return value.float()
 
 
 def _storage(
@@ -188,8 +199,12 @@ def make_data(
     logical_v = logical_v.reshape(total_blocks, BLOCK, num_kv_heads, HEAD_DIM).permute(
         0, 2, 1, 3
     )
-    logical_kv[..., :HEAD_DIM] = logical_k
-    logical_kv[..., HEAD_DIM:] = logical_v
+    if kv_fp8 and test_backend.runtime.device.vendor_name == "ascend":
+        logical_kv.view(torch.uint8)[..., :HEAD_DIM] = logical_k.view(torch.uint8)
+        logical_kv.view(torch.uint8)[..., HEAD_DIM:] = logical_v.view(torch.uint8)
+    else:
+        logical_kv[..., :HEAD_DIM] = logical_k
+        logical_kv[..., HEAD_DIM:] = logical_v
 
     logical_index_k = _storage(
         (total_blocks * BLOCK, HEAD_DIM), device, index_fp8
@@ -206,6 +221,9 @@ def make_data(
     for cache, logical in ((kv_cache, logical_kv), (index_kv_cache, logical_index_k)):
         if cache.dtype != FP8_DTYPE:
             cache[physical_pages] = logical
+            continue
+        if test_backend.runtime.device.vendor_name == "ascend":
+            cache.view(torch.uint8)[physical_pages] = logical.view(torch.uint8)
             continue
         try:
             cache[physical_pages] = logical
@@ -264,8 +282,8 @@ def _ref_index_score(data: MSAData) -> torch.Tensor:
         for block in range((seq_len + BLOCK - 1) // BLOCK):
             page = int(data.block_table[request, block].item())
             valid_tokens = min(BLOCK, seq_len - block * BLOCK)
-            keys = data.index_kv_cache[page, :valid_tokens].float()
-            queries = data.idx_q[q_start:q_end].float()
+            keys = _reference_float(data.index_kv_cache[page, :valid_tokens])
+            queries = _reference_float(data.idx_q[q_start:q_end])
             qk = torch.einsum("qhd,kd->qhk", queries, keys)
             key_positions = torch.arange(
                 block * BLOCK,
@@ -322,8 +340,8 @@ def _dequantized_kv(
     data: MSAData, page: int, kv_head: int, valid_tokens: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     head_dim = data.q.shape[-1]
-    keys = data.kv_cache[page, kv_head, :valid_tokens, :head_dim].float()
-    values = data.kv_cache[page, kv_head, :valid_tokens, head_dim:].float()
+    keys = _reference_float(data.kv_cache[page, kv_head, :valid_tokens, :head_dim])
+    values = _reference_float(data.kv_cache[page, kv_head, :valid_tokens, head_dim:])
     if data.k_scale is not None:
         keys = keys * data.k_scale.item()
         values = values * data.v_scale.item()
@@ -389,11 +407,11 @@ def _ref_decode_index(
             query_pos = seq_len - decode_qlen + query_index
             kv_len = query_pos + 1
             valid_blocks = (kv_len + BLOCK - 1) // BLOCK
-            query = data.idx_q[query_id].float()
+            query = _reference_float(data.idx_q[query_id])
             for block in range(valid_blocks):
                 page = int(data.block_table[request, block].item())
                 valid_tokens = min(BLOCK, kv_len - block * BLOCK)
-                keys = data.index_kv_cache[page, :valid_tokens].float()
+                keys = _reference_float(data.index_kv_cache[page, :valid_tokens])
                 scores[:, query_id, block] = torch.einsum(
                     "hd,kd->hk", query, keys
                 ).amax(dim=-1)

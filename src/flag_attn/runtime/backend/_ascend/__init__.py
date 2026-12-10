@@ -4,6 +4,13 @@
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "SPARSE_BLOCK_SIZE": (".msa", "SPARSE_BLOCK_SIZE"),
+    "minimax_m3_index_score": (".msa", "minimax_m3_index_score"),
+    "minimax_m3_index_topk": (".msa", "minimax_m3_index_topk"),
+    "minimax_m3_index_decode_score": (".msa", "minimax_m3_index_decode_score"),
+    "minimax_m3_index_decode": (".msa", "minimax_m3_index_decode"),
+    "minimax_m3_sparse_attn": (".msa", "minimax_m3_sparse_attn"),
+    "minimax_m3_sparse_attn_decode": (".msa", "minimax_m3_sparse_attn_decode"),
     "chunk_gated_delta_rule": (".FLA.gated_delta_rule.api", "chunk_gated_delta_rule"),
     "chunk_gated_delta_rule_fwd": (".FLA.gated_delta_rule.chunk", "chunk_gated_delta_rule_fwd"),
     "fused_recurrent_gated_delta_rule_fwd": (
@@ -15,6 +22,8 @@ _OPERATOR_EXPORTS = {
         "fused_recurrent_gated_delta_rule_packed_decode",
     ),
     "chunk_gdn2": (".gdn2", "chunk_gdn2"),
+    "diffkv_attention": (".diffkv.api", "diffkv_attention"),
+    "inkling_fa4_rel_attention": (".inkling_fa4.api", "inkling_fa4_rel_attention"),
     "parallel_moba": (".FLA.moba.parallel", "parallel_moba"),
     "chunk_gla": (".FLA.gated_linear_attention.api", "chunk_gla"),
     "chunk_gka": (".gka.chunk", "chunk_gka"),
@@ -38,6 +47,7 @@ _OPERATOR_EXPORTS = {
     "sage_attention": (".attn_qk_int8_per_block", "forward"),
     "sage_attention_forward": (".attn_qk_int8_per_block", "forward"),
     "sage_attention_per_block_int8": (".ops", "quant_per_block_int8"),
+    "parallel_wall_attn": (".FLA.wall_attn.api", "parallel_wall_attn"),
 }
 
 __all__ = sorted(_OPERATOR_EXPORTS)

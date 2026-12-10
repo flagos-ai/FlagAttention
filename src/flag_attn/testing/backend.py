@@ -28,11 +28,11 @@ _CUDA_GENERIC_OPERATORS = {
     "diffkv_attention",
     "hy3_attention",
     "chunk_gated_delta_rule",
-    "parallel_parallax",
-    "parallax_decode",
-    "parallax_attn_with_kvcache",
     "parallel_wall_attn",
     "log_linear_attn",
+    "minimax_m3_sparse_attn",
+    "minimax_m3_sparse_attn_decode",
+    "minimax_m3_index_topk",
     "parallel_forgetting_attn",
 }
 
