@@ -221,7 +221,6 @@ def _mix_kernel(
     maximum = tl.max(scores, axis=0)
     p = tl.exp(scores - maximum[None, :])
     p /= tl.sum(p, axis=0)[None, :]
-    probabilities = tle.dsa.to_buffer(p, tle.dsa.ascend.UB)
     # The weights are the normalised softmax, so the mixture needs no further
     # division and the fused RMSNorm reduces to rsqrt(mean(out^2) + eps).
     squared_norm = tl.zeros([BR], tl.float32)
@@ -229,8 +228,7 @@ def _mix_kernel(
         cols = block * BDB + blocks
         accumulator = tl.zeros([BR, BDB], tl.float32)
         for source in tl.range(0, L, num_stages=2):
-            view = tle.dsa.subview(probabilities, [source, 0], [1, BR], [1, 1])
-            probability = tle.dsa.to_tensor(view, writable=False).reshape((BR,))
+            probability = tl.gather(p, tl.full((1, BR), source, tl.int32), axis=0).reshape((BR,))
             residual_ptr = tl.cast(tl.load(residual_ptrs + source), residual0.dtype)
             offsets = rows[:, None] * D + cols[None, :]
             if EVEN:
@@ -365,11 +363,9 @@ def _native_environment():
         return _NATIVE_ENV
     from triton.backends.ascend import driver as native_driver
     loader = _NativePath(native_driver.__file__).with_name("npu_utils.cpp").read_text()
-    # The returned handle must match the launch API. Newer ACL loaders use a
-    # different handle type and continue through the Triton fallback.
-    if "rtDevBinaryRegister" not in loader or "aclrtBinaryLoadFromData" in loader:
-        _NATIVE_ENV = False
-        return None
+    from triton.backends.ascend import utils as native_utils
+    get_cann_version = getattr(native_utils, "get_cann_version", None)
+    cann_version = get_cann_version() if get_cann_version is not None else None
     executable = _native_shutil.which("ccec")
     if executable is None:
         _NATIVE_ENV = False
@@ -384,12 +380,30 @@ def _native_environment():
         return None
     version = _native_subprocess.run([str(compiler), "--version"], capture_output=True,
                                      text=True, check=True, timeout=30).stdout
-    library = _native_ctypes.CDLL("libruntime.so")
-    launch = library.rtKernelLaunch
-    launch.argtypes = [_native_ctypes.c_void_p, _native_ctypes.c_uint32,
-                       _native_ctypes.c_void_p, _native_ctypes.c_uint32,
-                       _native_ctypes.c_void_p, _native_ctypes.c_void_p]
-    launch.restype = _native_ctypes.c_int
+    if cann_version is not None and cann_version >= (9, 1, 0):
+        if "aclrtBinaryLoadFromData" not in loader:
+            _NATIVE_ENV = False
+            return None
+        library = _native_ctypes.CDLL("libascendcl.so")
+        acl_launch = library.aclrtLaunchKernelWithHostArgs
+        acl_launch.argtypes = [_native_ctypes.c_void_p, _native_ctypes.c_uint32,
+                               _native_ctypes.c_void_p, _native_ctypes.c_void_p,
+                               _native_ctypes.c_void_p, _native_ctypes.c_size_t,
+                               _native_ctypes.c_void_p, _native_ctypes.c_size_t]
+        acl_launch.restype = _native_ctypes.c_int
+
+        def launch(function, blocks, args, size, unused, stream):
+            return acl_launch(function, blocks, stream, None, args, size, None, 0)
+    else:
+        if "rtDevBinaryRegister" not in loader or "aclrtBinaryLoadFromData" in loader:
+            _NATIVE_ENV = False
+            return None
+        library = _native_ctypes.CDLL("libruntime.so")
+        launch = library.rtKernelLaunch
+        launch.argtypes = [_native_ctypes.c_void_p, _native_ctypes.c_uint32,
+                           _native_ctypes.c_void_p, _native_ctypes.c_uint32,
+                           _native_ctypes.c_void_p, _native_ctypes.c_void_p]
+        launch.restype = _native_ctypes.c_int
     _NATIVE_ENV = dict(compiler=str(compiler), include=include, version=version,
                        loader_hash=_native_hashlib.sha256(loader.encode()).hexdigest(),
                        header_stamp=(include / "kernel_operator.h").stat().st_mtime_ns,
