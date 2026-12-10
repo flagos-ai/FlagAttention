@@ -122,18 +122,17 @@ If the environment already supplies Triton or a compatible vendor fork, do not i
 pip install -e ".[test]"
 ```
 
-The current package initialization loads YAML tuning configuration and PyTorch reference helpers. Consequently, every installation currently needs PyYAML and pytest; the `test` extra installs both for editable installs. Triton nightly builds are only recommended when an operator explicitly needs an unreleased feature such as a matching TLE version.
+`PyYAML` is declared as a package dependency for loading YAML tuning configurations (falling back to empty configs when absent), while `flag_attn.testing` is lazily loaded so `pytest` is only needed when running tests (`[test]` extra). Triton nightly builds are only recommended when an operator explicitly needs an unreleased feature such as a matching TLE version.
 
 To build a wheel or source distribution:
 
 ```sh
 pip install -U build setuptools setuptools-scm
 python -m build --no-isolation
-pip install PyYAML pytest
 pip install dist/flag_attn-*.whl
 ```
 
-There is no `setup.py`; packaging uses PEP 517 and setuptools-scm. Debian/RPM runtime notes are in [`packaging/INSTALL.md`](./packaging/INSTALL.md). The current distribution-package metadata and install notes may not supply both PyYAML and pytest, so ensure they are available in the Python environment used to import `flag_attn`.
+There is no `setup.py`; packaging uses PEP 517 and setuptools-scm. Debian/RPM runtime notes are in [`packaging/INSTALL.md`](./packaging/INSTALL.md).
 
 ## Quick start
 

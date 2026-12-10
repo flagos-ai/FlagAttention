@@ -15,7 +15,6 @@
 from importlib import import_module
 
 from flag_attn import runtime
-from flag_attn import testing  # noqa: F401
 
 device = runtime.device.name
 vendor_name = runtime.device.vendor_name
@@ -108,7 +107,11 @@ _OPERATOR_EXPORTS = {
 
 
 def __getattr__(name: str):
-    """Load optional attention kernels only when their public API is used."""
+    """Load optional attention kernels and test helpers only when accessed."""
+    if name == "testing":
+        value = import_module(f"{__name__}.testing")
+        globals()[name] = value
+        return value
     try:
         module, *options = _OPERATOR_EXPORTS[name]
     except KeyError as exc:

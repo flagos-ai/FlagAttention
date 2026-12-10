@@ -17,7 +17,11 @@ from inspect import signature
 from pathlib import Path
 
 import triton
-import yaml
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
 
 from .backend import get_backend_name
 
@@ -25,14 +29,17 @@ from .backend import get_backend_name
 class TunedConfigLoader:
     def __init__(self, backend: str | None = None):
         backend = backend or get_backend_name()
-        config_path = (
-            Path(__file__).parent / "backend" / f"_{backend}" / "tune_configs.yaml"
-        )
-        try:
-            with config_path.open() as config_file:
-                self._configs = yaml.safe_load(config_file) or {}
-        except FileNotFoundError:
+        if yaml is None:
             self._configs = {}
+        else:
+            config_path = (
+                Path(__file__).parent / "backend" / f"_{backend}" / "tune_configs.yaml"
+            )
+            try:
+                with config_path.open() as config_file:
+                    self._configs = yaml.safe_load(config_file) or {}
+            except FileNotFoundError:
+                self._configs = {}
         self._config_parameters = signature(triton.Config).parameters
 
     @lru_cache(maxsize=None)
