@@ -498,3 +498,19 @@ ops:
       - tests/flag_attn/test_infllmv2_attention.py::test_decode_varlen_matches_reference
       - tests/flag_attn/test_infllmv2_attention.py::test_invalid_decode_batch_is_rejected
     benchmark: benchmark/test_infllmv2_attention_benchmark.py
+  - id: parallel_path_attn
+    description: Run parallel PaTH Attention forward, backward, variable-length, and KV-cache key transformation.
+    for:
+      - parallel_path_attn
+    labels:
+      - fused
+      - FLA
+      - Attention
+      - NoCPU
+    kind:
+      - Attention
+    stages:
+      - alpha: 'unreleased'
+    tests:
+      - tests/flag_attn/test_path_attn.py
+    benchmark: benchmark/test_path_attn_benchmark.py

@@ -61,6 +61,10 @@ _OPERATOR_EXPORTS = {
         ".FLA.log_linear_attn.chunk",
         "chunk_log_linear_attn",
     ),
+    "parallel_path_attn": (
+        ".FLA.path_attn.parallel",
+        "parallel_path_attn",
+    ),
 }
 
 

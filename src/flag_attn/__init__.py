@@ -75,6 +75,7 @@ _OPERATOR_EXPORTS = {
     "minimax_m3_sparse_attn": ("minimax_sparse_attention", "minimax_m3_sparse_attn", None),
     "minimax_m3_sparse_attn_decode": ("minimax_sparse_attention.sparse_attn",),
     "parallel_wall_attn": ("FLA.wall_attn",),
+    "parallel_path_attn": ("FLA.path_attn.parallel",),
     "attention_with_kvcache_blocksparse_prefill_fp8": (
         "hpc_ops_attention.prefill.attention_blocksparse_prefill_fp8",
         "attention_with_kvcache_blocksparse_prefill_fp8",
