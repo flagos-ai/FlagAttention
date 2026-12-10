@@ -11,20 +11,25 @@ import triton.language as tl
 
 from flag_attn.diffkv.api import DiffKVBackend, DiffKVPath, unified_attention_diffkv_fallback
 from flag_attn.diffkv.diffkv import REQUESTED_BACKEND, _normalize_path, get_num_par_softmax_segments
+from flag_attn.runtime.backend._mthreads.FLA.utils import backend_opt_kwargs
 
 
 @triton.jit
 def _paged_decode(
     Q, K, V, Lengths, Table, Out, Lse,
-    stride_q_batch: tl.constexpr, stride_q_head: tl.constexpr, stride_q_dim: tl.constexpr,
-    stride_k_page: tl.constexpr, stride_k_token: tl.constexpr,
-    stride_k_head: tl.constexpr, stride_k_dim: tl.constexpr,
-    stride_v_page: tl.constexpr, stride_v_token: tl.constexpr,
-    stride_v_head: tl.constexpr, stride_v_dim: tl.constexpr,
-    stride_length: tl.constexpr, stride_table_batch: tl.constexpr, stride_table_page: tl.constexpr,
-    SCALE, HEADS: tl.constexpr, GROUP: tl.constexpr, PAGE: tl.constexpr,
-    WINDOW: tl.constexpr, SPLITS: tl.constexpr, TILE: tl.constexpr,
+    SCALE, STRIDES: tl.constexpr, HEAD_LAYOUT: tl.constexpr, TILING: tl.constexpr,
 ):
+    stride_q_batch, stride_q_head, stride_q_dim = STRIDES[0]
+    stride_k_page, stride_k_token, stride_k_head, stride_k_dim = STRIDES[1]
+    stride_v_page, stride_v_token, stride_v_head, stride_v_dim = STRIDES[2]
+    stride_length = STRIDES[3]
+    stride_table_batch, stride_table_page = STRIDES[4]
+    HEADS: tl.constexpr = HEAD_LAYOUT[0]
+    GROUP: tl.constexpr = HEAD_LAYOUT[1]
+    PAGE: tl.constexpr = HEAD_LAYOUT[2]
+    WINDOW: tl.constexpr = TILING[0]
+    SPLITS: tl.constexpr = TILING[1]
+    TILE: tl.constexpr = TILING[2]
     b, kv_head, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     length = tl.load(Lengths + b * stride_length).to(tl.int32)
     start = tl.maximum(0, length - WINDOW) if WINDOW > 0 else 0
@@ -40,33 +45,43 @@ def _paged_decode(
     m = tl.full((16,), -float("inf"), tl.float32)
     z = tl.full((16,), 0, tl.float32)
     acc = tl.full((16, 128), 0, tl.float32)
-    for i in range(split * per_split, tl.minimum((split + 1) * per_split, tiles)):
-        pos = start + i * TILE + tl.arange(0, TILE)
-        valid = pos < length
-        table_row = Table + b.to(tl.int64) * stride_table_batch
-        if WINDOW < 0 and TILE % PAGE == 0:
-            # Full-attention tiles start on a page boundary. Load each page ID once.
-            pages_per_tile: tl.constexpr = TILE // PAGE
-            logical_pages = i * pages_per_tile + tl.arange(0, pages_per_tile)
-            page_ids = tl.load(table_row + logical_pages * stride_table_page,
-                               logical_pages < tl.cdiv(length, PAGE), 0)
-            page = tl.gather(page_ids, tl.arange(0, TILE) // PAGE, 0).to(tl.int64)
+    first = split * per_split
+    last = tl.minimum(first + per_split, tiles)
+    # Full attention can read whole tiles without masks. Only its tail needs bounds checks.
+    for phase in tl.static_range(2 if WINDOW < 0 else 1):
+        if WINDOW < 0 and phase == 0:
+            lo, hi = first, tl.minimum(last, length // TILE)
+        elif WINDOW < 0:
+            lo, hi = tl.maximum(first, length // TILE), last
         else:
-            page = tl.load(table_row + (pos // PAGE) * stride_table_page, valid, 0).to(tl.int64)
-        k = K + (page * stride_k_page + (pos % PAGE) * stride_k_token + kv_head * stride_k_head)[:, None]
-        k_lo = tl.load(k + d[None, :] * stride_k_dim, valid[:, None], 0)
-        k_hi = tl.load(k + (128 + e[None, :]) * stride_k_dim, valid[:, None], 0)
-        scores = tl.dot(q_lo, tl.trans(k_lo))
-        scores = tl.dot(q_hi, tl.trans(k_hi), scores)
-        scores = tl.where(valid[None, :], scores * (SCALE * 1.4426950408889634), -float("inf"))
-        next_m = tl.maximum(m, tl.max(scores, 1))
-        alpha = tl.exp2(m - next_m)
-        prob = tl.exp2(scores - next_m[:, None])
-        v = V + (page * stride_v_page + (pos % PAGE) * stride_v_token + kv_head * stride_v_head)[:, None]
-        values = tl.load(v + d[None, :] * stride_v_dim, valid[:, None], 0)
-        acc = tl.dot(prob.to(values.dtype), values, acc * alpha[:, None])
-        z = z * alpha + tl.sum(prob, 1)
-        m = next_m
+            lo, hi = first, last
+        for i in range(lo, hi):
+            pos = start + i * TILE + tl.arange(0, TILE)
+            valid = (WINDOW < 0 and phase == 0) | (pos < length)
+            table_row = Table + b.to(tl.int64) * stride_table_batch
+            if WINDOW < 0 and TILE % PAGE == 0:
+                # Full-attention tiles start on a page boundary. Load each page ID once.
+                pages_per_tile: tl.constexpr = TILE // PAGE
+                logical_pages = i * pages_per_tile + tl.arange(0, pages_per_tile)
+                page_valid = (phase == 0) | (logical_pages < tl.cdiv(length, PAGE))
+                page_ids = tl.load(table_row + logical_pages * stride_table_page, page_valid, 0)
+                page = tl.gather(page_ids, tl.arange(0, TILE) // PAGE, 0).to(tl.int64)
+            else:
+                page = tl.load(table_row + (pos // PAGE) * stride_table_page, valid, 0).to(tl.int64)
+            k = K + (page * stride_k_page + (pos % PAGE) * stride_k_token + kv_head * stride_k_head)[:, None]
+            k_lo = tl.load(k + d[None, :] * stride_k_dim, valid[:, None], 0)
+            k_hi = tl.load(k + (128 + e[None, :]) * stride_k_dim, valid[:, None], 0)
+            scores = tl.dot(q_lo, tl.trans(k_lo))
+            scores = tl.dot(q_hi, tl.trans(k_hi), scores)
+            scores = tl.where(valid[None, :], scores * (SCALE * 1.4426950408889634), -float("inf"))
+            next_m = tl.maximum(m, tl.max(scores, 1))
+            alpha = tl.exp2(m - next_m)
+            prob = tl.exp2(scores - next_m[:, None])
+            v = V + (page * stride_v_page + (pos % PAGE) * stride_v_token + kv_head * stride_v_head)[:, None]
+            values = tl.load(v + d[None, :] * stride_v_dim, valid[:, None], 0)
+            acc = tl.dot(prob.to(values.dtype), values, acc * alpha[:, None])
+            z = z * alpha + tl.sum(prob, 1)
+            m = next_m
     row = (b.to(tl.int64) * HEADS + head) * SPLITS + split
     normalized = acc / tl.where(z > 0, z, 1.0)[:, None]
     tl.store(Out + row[:, None] * 128 + d[None, :], normalized, h[:, None] < GROUP)
@@ -89,9 +104,30 @@ def _merge_decode(Partial, Lse, Out, SPLITS: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @lru_cache(maxsize=8)
+def _decode_options(device):
+    with torch.musa.device(device):
+        return backend_opt_kwargs()
+
+
+@lru_cache(maxsize=8)
 def _mp_count(device):
     properties = getattr(torch.musa, "get_device_properties", None)
     return getattr(properties(device), "multi_processor_count", 1) if properties else 1
+
+
+@lru_cache(maxsize=128)
+def _auto_splits(device, groups, capacity, window, tile):
+    active = min(window, capacity) if window > 0 else capacity
+    tiles = max(1, triton.cdiv(active, tile))
+    # For a short KV walk, another launch to merge partials costs more than splitting saves.
+    if tiles <= 12:
+        return 1
+    mps = _mp_count(device)
+    # Expose more work on sparse grids, but amortize each split over roughly four tiles.
+    fill_grid = min(triton.cdiv(4 * mps, groups), triton.cdiv(tiles, 4))
+    shorten_walk = triton.cdiv(tiles, 16)
+    split_limit = triton.cdiv(32 * mps, groups)
+    return min(tiles, split_limit, max(fill_grid, shorten_walk))
 
 
 def _decode(query, key, value, lengths, table, scale, window, path, splits):
@@ -101,29 +137,21 @@ def _decode(query, key, value, lengths, table, scale, window, path, splits):
     if path == "2d":
         splits = 1
     elif splits is None:
-        capacity = table.shape[1] * page
-        active = min(window, capacity) if window > 0 else capacity
-        groups = batch * kv_heads
-        mps = _mp_count(query.device)
-        tiles = max(1, triton.cdiv(active, tile))
-        # Expose more work on sparse grids, but amortize each split over roughly four tiles.
-        fill_grid = min(triton.cdiv(4 * mps, groups), triton.cdiv(tiles, 4))
-        shorten_walk = triton.cdiv(tiles, 16)
-        split_limit = triton.cdiv(32 * mps, groups)
-        splits = min(tiles, split_limit, max(fill_grid, shorten_walk))
+        splits = _auto_splits(query.device, batch * kv_heads, table.shape[1] * page, window, tile)
     elif splits <= 0:
         raise ValueError("num_segments must be positive for the 3D path")
 
     out = query.new_empty((batch, heads, 128))
-    partial = lse = out
+    partial = out
+    lse = None
     if splits > 1:
         partial = query.new_empty((batch, heads, splits, 128), dtype=torch.float32)
         lse = query.new_empty((batch, heads, splits), dtype=torch.float32)
+    strides = (query.stride(), key.stride(), value.stride(), lengths.stride(0), table.stride())
     _paged_decode[(batch, kv_heads, splits)](
         query, key, value, lengths, table, partial, lse,
-        *query.stride(), *key.stride(), *value.stride(), lengths.stride(0), *table.stride(),
-        scale, heads, heads // kv_heads, page, window, splits, tile,
-        num_stages=1,
+        scale, strides, (heads, heads // kv_heads, page), (window, splits, tile),
+        num_stages=1, **_decode_options(query.device),
     )
     if splits > 1:
         _merge_decode[(batch * heads,)](partial, lse, out, splits, triton.next_power_of_2(splits))
@@ -178,16 +206,20 @@ def diffkv_attention(
     if window_size == 0 or window_size < -1:
         raise ValueError("window_size must be -1 or a positive token count")
 
+    if context_lens.dtype != torch.int32:
+        context_lens = context_lens.to(torch.int32)
+    if block_tables.dtype != torch.int32:
+        block_tables = block_tables.to(torch.int32)
+
     if dqk == 192 and value_cache.shape[-1] == 128 and heads // kv_heads <= 16:
         return _decode(
             query, key_cache, value_cache,
-            context_lens.to(torch.int32), block_tables.to(torch.int32),
+            context_lens, block_tables,
             dqk**-0.5 if attn_scale is None else float(attn_scale),
             window_size, path, num_segments,
         )
 
     device = query.device
-    context_lens = context_lens.to(dtype=torch.int32)
     max_length = int(context_lens.max().item())
     dv = value_cache.shape[-1]
     out = query.new_empty((batch, heads, dv))
@@ -212,7 +244,7 @@ def diffkv_attention(
         softmax_scale=dqk**-0.5 if attn_scale is None else float(attn_scale),
         causal=True,
         window_size=(window_size - 1, 0) if window_size > 0 else (-1, -1),
-        block_table=block_tables.to(dtype=torch.int32),
+        block_table=block_tables,
         softcap=0.0,
         num_par_softmax_segments=num_segments,
         softmax_segm_output=partial,
