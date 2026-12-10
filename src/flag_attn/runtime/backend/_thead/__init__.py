@@ -54,11 +54,11 @@ _OPERATOR_EXPORTS = {
         "parallel_wall_attn",
     ),
     "log_linear_attn": (
-        ".FLA.log_linear_attn.chunk",
+        ".FLA.log_linear_attn.log_linear_attn",
         "log_linear_attn",
     ),
     "chunk_log_linear_attn": (
-        ".FLA.log_linear_attn.chunk",
+        ".FLA.log_linear_attn.log_linear_attn",
         "chunk_log_linear_attn",
     ),
 }
