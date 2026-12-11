@@ -45,7 +45,7 @@ Twenty-six inventory entries are registered in [`conf/operators.yaml`](./conf/op
 | Chunk Gated Delta Rule | `flag_attn.chunk_gated_delta_rule` | Chunked delta-rule recurrence; head-first or sequence-first | Forward | Alpha |
 | GDN2 | `flag_attn.chunk_gdn2` | Chunked GDN2 prefill with native Triton/TLE and vendor paths | Forward/inference | Alpha |
 | Kimi Delta Attention | `flag_attn.chunk_kda` | Specialized chunked KDA inference; constraints depend on the active backend | Inference | Alpha |
-| Log-Linear Attention | `flag_attn.log_linear_attn`, `chunk_log_linear_attn` | Dense log-linear attention with multi-level gate scales; TLE kernels | Forward | Alpha |
+| Log-Linear Attention | `flag_attn.log_linear_attn`, `chunk_log_linear_attn` | Dense log-linear attention with multi-level gate scales; TLE kernels, plus a native Triton kernel on Ascend | Forward | Alpha |
 | Parallax | `flag_attn.parallel_parallax` | Parameterized local linear attention; prefill, decode and KV-cache decode stages | Forward + backward (prefill) | Alpha |
 | Wall Attention | `flag_attn.parallel_wall_attn` | Gated windowed attention with optional sink bias and packed variable lengths | Forward + backward | Alpha |
 
@@ -82,7 +82,7 @@ Vendor packages currently ship overrides for these operator families:
 | `_hygon` | `cuda` | MiniMax M3, SageAttention, NSA, GLA, KDA, AttnRes, and a private `mla` family |
 | `_mthreads` | `musa` | MiniMax M3, SageAttention, NSA, GLA, KDA, GDN2, MoBA |
 | `_enflame` | `gcu` | MiniMax M3, SageAttention, NSA, GLA, KDA, GDN2, AttnRes, Parallax |
-| `_ascend` | `npu` | Gated Delta Rule, Parallax, GDN2, SageAttention |
+| `_ascend` | `npu` | Gated Delta Rule, Parallax, GDN2, SageAttention, Log-Linear Attention |
 | `_thead` | `cuda` | MiniMax M3, Wall Attention |
 | `_iluvatar` | `cuda` | None declared yet |
 
@@ -288,7 +288,7 @@ GLA, GDN2, and KDA use sequence-first `[B,T,H,D]`. Gated Delta Rule defaults to 
 - [`chunk_gated_delta_rule`](./src/flag_attn/FLA/gated_delta_rule/api.py) provides a forward-only delta-rule implementation. `head_first=True` uses `[B,H,T,D]`; `BT` is currently fixed at 64.
 - [`chunk_gdn2`](./src/flag_attn/gdn2/__init__.py) dispatches through the vendor registry. The [generic forward](./src/flag_attn/gdn2/chunk.py) uses standard Triton. The [NVIDIA override](./src/flag_attn/runtime/backend/_nvidia/gdn2/chunk.py) uses the fused path for 16-token chunks on supported GPUs with a compatible TLE compiler.
 - [`chunk_kda`](./src/flag_attn/FLA/chunk_kda.py) is an inference API. The generic CUDA path needs a Triton build providing TLE, and rejects grad-enabled calls, non-BF16 or non-contiguous inputs, `K != 128`, `V != 128`, and GVA. Chunk size defaults to 16; vendor implementations may differ.
-- [`log_linear_attn`](./src/flag_attn/FLA/log_linear_attn/chunk_tle.py) is a dense, forward-only Log-Linear Attention entry built on TLE kernels. It takes `(q, k, v, g, level_scales)`, where `level_scales` supplies the per-level gate scales. `chunk_log_linear_attn` is the same function under its inventory name.
+- [`log_linear_attn`](./src/flag_attn/FLA/log_linear_attn/chunk_tle.py) is a dense, forward-only Log-Linear Attention entry built on TLE kernels. It takes `(q, k, v, g, level_scales)`, where `level_scales` supplies the per-level gate scales. `chunk_log_linear_attn` is the same function under its inventory name. On Ascend the same two names resolve to a [native Triton implementation](./src/flag_attn/runtime/backend/_ascend/FLA/log_linear_attn/chunk.py). It requires BF16 `q/k/v`, FP32 finite `g: [B,T,H]`, and BF16 `level_scales: [B,T,H,ceil(log2(T))+1]`. `g` has no sign restriction. It also requires one shared Q/K head (`q/k: [B,T,1,K]`), `v: [B,T,H,V]`, `T=1` or a power of two `T >= 64`, and `K, V` independently in `{64, 128, 256}`. The implementation is forward-only and does not support autograd.
 - [`parallel_parallax`](./src/flag_attn/FLA/parallax) is parameterized local linear attention with a single public entry and three stages selected by `stage=`. Prefill (`"prefill"`, the default) takes `(q, r, k, v)` with `q/r: [B,T,HQ,D]` and `k/v: [B,T,H,D]`, supports GQA, autograd, an optional `window_size`, and packed variable lengths via `cu_seqlens`. Note that `r` is not pre-scaled by `scale`. The `"decode"` and `"kvcache"` stages route to the KV-cache decode kernels.
 
   Generic kernels use standard Triton only. Hopper tuning, TLE async loads and cluster kernels live in [`runtime/backend/_nvidia/hopper/parallax`](./src/flag_attn/runtime/backend/_nvidia/hopper/parallax). Runtime dispatch selects implementations using the input device and available TLE APIs; unsupported devices and decode without TLE use generic kernels. The `flag_attn.parallax_decode` and `flag_attn.parallax_attn_with_kvcache` aliases retain their arguments and use the same dispatch. Set `FLAG_ATTN_FORCE_GENERIC=1` before pytest to validate portable kernels; normal usage needs no override.

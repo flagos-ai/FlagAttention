@@ -24,6 +24,8 @@ _OPERATOR_EXPORTS = {
     "chunk_gdn2": (".gdn2", "chunk_gdn2"),
     "diffkv_attention": (".diffkv.api", "diffkv_attention"),
     "inkling_fa4_rel_attention": (".inkling_fa4.api", "inkling_fa4_rel_attention"),
+    "log_linear_attn": (".FLA.log_linear_attn.chunk", "log_linear_attn"),
+    "chunk_log_linear_attn": (".FLA.log_linear_attn.chunk", "chunk_log_linear_attn"),
     "parallel_moba": (".FLA.moba.parallel", "parallel_moba"),
     "chunk_gla": (".FLA.gated_linear_attention.api", "chunk_gla"),
     "chunk_gka": (".gka.chunk", "chunk_gka"),
