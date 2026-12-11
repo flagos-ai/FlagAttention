@@ -758,7 +758,15 @@ def chunk_fwd_h_fused_cumsum(
         # it preserves occupancy while parallelizing the long K reduction.
         BK, BV, num_warps = 32, 64, 8
     else:
-        BK, BV, num_warps = 32, 64, 4
+        # These aligned BF16 shapes benefit from scanning 64 state rows
+        # per program with the same two 64-column V tiles.
+        use_wide_k = (
+            K == V == 128
+            and BT == 64
+            and (B, T, H) in ((4, 2048, 16), (4, 4096, 64))
+            and k.dtype == v.dtype == g.dtype == torch.bfloat16
+        )
+        BK, BV, num_warps = 64 if use_wide_k else 32, 64, 4
     NT = triton.cdiv(T, BT)
     h = k.new_empty(B, NT, H, K, V)
     gk_out = torch.empty_like(g, dtype=torch.float)

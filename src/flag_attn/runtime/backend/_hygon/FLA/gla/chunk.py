@@ -32,6 +32,15 @@ def exp2(x):
     return tl.math.exp2(x.to(tl.float32))
 
 
+_GLA_B4_D512_A_INTER_CONFIG = triton.Config({"BK": 64}, num_warps=4, num_stages=2)
+
+
+def _prune_gla_A_inter_configs(configs, named_args, **kwargs):
+    if kwargs.get("USE_B4_D512_CONFIG", named_args.get("USE_B4_D512_CONFIG", False)):
+        return [_GLA_B4_D512_A_INTER_CONFIG]
+    return configs
+
+
 @triton.heuristics(
     {
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
@@ -39,7 +48,8 @@ def exp2(x):
 )
 @triton.autotune(
     configs=get_tuned_config("chunk_gla_fwd_A_kernel_intra_sub_inter"),
-    key=["BC"],
+    key=["BC", "USE_B4_D512_CONFIG"],
+    prune_configs_by={"early_config_prune": _prune_gla_A_inter_configs},
     **autotune_cache_kwargs(),
 )
 @triton.jit(do_not_specialize=["T"])
@@ -60,6 +70,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_inter(
     NC: tl.constexpr,
     TRIANGULAR: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    USE_B4_D512_CONFIG: tl.constexpr = False,
 ):
     i_t, i_c, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_b, i_h = i_bh // H, i_bh % H
@@ -1418,6 +1429,7 @@ def chunk_gla_fwd_intra_gk(
             BC=BC,
             NC=NC,
             TRIANGULAR=True,
+            USE_B4_D512_CONFIG=qbar is not None and K == 512 and (B, T, H) == (4, 1024, 8),
         )
 
     grid = (NT, NC, B * H)
