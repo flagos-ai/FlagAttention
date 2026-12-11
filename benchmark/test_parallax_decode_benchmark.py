@@ -14,9 +14,9 @@
 
 """Benchmark the FlagAttention Parallax decode API with pytest.
 
-Each case is checked against the fp32 reference before it is timed. On NVIDIA
-SM90, the upstream Parallax CuTe decode kernel is timed with the same inputs
-and protocol to provide a speedup baseline.
+Each case is checked against the fp32 reference before it is timed. The FLA
+single-step Parallax decode kernel is timed with the same inputs and protocol
+when available to provide a speedup baseline.
 """
 
 from __future__ import annotations
@@ -145,13 +145,14 @@ def _make_inputs(B, L, HQ, H, D, dtype, seed):
     return q, r, k, v
 
 
-def _load_cute_baseline():
-    if not test_backend.is_nvidia():
-        return None, "Parallax CuTe decode requires NVIDIA CUDA"
+def _load_fla_baseline():
     try:
-        return import_module("parallax.cute.parallax_decode").parallax_decode, None
+        op = import_module("fla.ops.parallax.decode").parallax_decode_one_step
     except Exception as exc:
-        return None, f"Parallax CuTe decode unavailable: {type(exc).__name__}: {exc}"
+        return None, f"FLA Parallax decode unavailable: {type(exc).__name__}: {exc}"
+    if not callable(op):
+        return None, "FLA Parallax decode unavailable: parallax_decode_one_step is not callable"
+    return op, None
 
 
 @pytest.mark.skipif(
@@ -183,10 +184,10 @@ def test_perf_parallax_decode(
     assert CALLS_PER_GRAPH > 0
     assert SAMPLES > 0
 
-    baseline_op, baseline_reason = _load_cute_baseline()
+    baseline_op, baseline_reason = _load_fla_baseline()
     metadata = {
         "phase": "decode",
-        "baseline": "Parallax CuTe SM90" if baseline_op is not None else None,
+        "baseline": "FLA Parallax decode one step" if baseline_op is not None else None,
     }
     if baseline_reason:
         metadata["native_baseline_skip_reason"] = baseline_reason
@@ -212,7 +213,6 @@ def test_perf_parallax_decode(
     )
     scale = 1.0 / math.sqrt(head_dim)
     out_actual = torch.empty_like(q)
-    out_baseline = torch.empty_like(q) if baseline_op is not None else None
 
     def flag_attn_fn():
         return parallel_parallax(
@@ -229,8 +229,7 @@ def test_perf_parallax_decode(
     def baseline_fn():
         return baseline_op(
             q, r, k, v, scale,
-            window_size_left=WINDOW_SIZE_LEFT,
-            out=out_baseline,
+            window_size=None if WINDOW_SIZE_LEFT < 0 else WINDOW_SIZE_LEFT,
         )
 
     # Compile outside the timed region and reject numerically invalid rows.
@@ -241,11 +240,11 @@ def test_perf_parallax_decode(
     assert flag_attn_ref_error < 1e-2
     baseline_ref_error = None
     if baseline_op is not None:
-        baseline_fn()
+        baseline_output = baseline_fn()
         test_backend.device_fn.synchronize()
-        baseline_ref_error = _rel_err(out_baseline, reference)
+        baseline_ref_error = _rel_err(baseline_output, reference)
         assert baseline_ref_error < 1e-2, (
-            f"Parallax CuTe decode differs from FP32 reference: {baseline_ref_error:.3e}"
+            f"FLA Parallax decode differs from FP32 reference: {baseline_ref_error:.3e}"
         )
     else:
         print(f"[baseline] {baseline_reason}", flush=True)
@@ -268,7 +267,7 @@ def test_perf_parallax_decode(
         speedup_text = f"{speedup:.3f}x" if speedup is not None else "N/A"
         print(
             f"B={batch_size} L={sequence_length} dtype={dtype} "
-            f"FlagAttention={flag_attn_ms:.6f} ms CuTe={baseline_text} "
+            f"FlagAttention={flag_attn_ms:.6f} ms FLA={baseline_text} "
             f"speedup={speedup_text} (without graph capture)",
             flush=True,
         )
@@ -306,9 +305,9 @@ def test_perf_parallax_decode(
     print(
         f"B={batch_size} L={sequence_length} HQ={num_query_heads} "
         f"HKV={num_kv_heads} D={head_dim} dtype={dtype} "
-        f"FlagAttention={flag_attn_ms:.6f} ms CuTe={baseline_text} speedup={speedup_text} "
+        f"FlagAttention={flag_attn_ms:.6f} ms FLA={baseline_text} speedup={speedup_text} "
         f"MAD={flag_attn_mad:.3f}% ref={flag_attn_ref_error:.3e} "
-        f"cute_ref={baseline_ref_error if baseline_ref_error is not None else 'N/A'}"
+        f"fla_ref={baseline_ref_error if baseline_ref_error is not None else 'N/A'}"
     )
     recorder.add(shape_detail=shape_detail, latency=flag_attn_ms, latency_base=baseline_ms)
     recorder.record()
