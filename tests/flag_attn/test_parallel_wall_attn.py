@@ -12,7 +12,6 @@ import torch
 from flag_attn.testing import backend as test_backend
 from flag_attn import parallel_wall_attn
 from flag_attn.FLA import wall_attn
-from flag_attn.FLA.cumsum import chunk_global_cumsum
 from flag_attn.FLA.wall_attn import parallel as provider
 from flag_attn.utils import has_triton_tle
 
@@ -69,9 +68,9 @@ def test_parallel_wall_attn_official_helpers_are_exported():
         pytest.param(8, "sink_scalar", id="mha-sink-scalar"),
     ],
 )
-@pytest.mark.skipif(not test_backend.supports_operator("parallel_wall_attn"), reason="naive reference comparison requires accelerator cumsum")
+@pytest.mark.skipif(not test_backend.supports_operator("parallel_wall_attn"), reason=test_backend.skip_reason("parallel_wall_attn"))
 @torch.inference_mode()
-def test_parallel_wall_attn_default_matches_naive(h, option):
+def test_parallel_wall_attn_matches_naive(h, option):
     q, k, v, g = _make_inputs(17, h, 16, torch.float32, seed=7)
     kwargs = {"scale": 16**-0.5}
     if option == "window":
@@ -82,7 +81,7 @@ def test_parallel_wall_attn_default_matches_naive(h, option):
         kwargs["sink_bias"] = torch.randn(8, device=q.device) * 0.1
         kwargs["g_scalar"] = -torch.rand(1, 17, 8, device=q.device) * 0.01
     expected = wall_attn.naive_wall_attn(q, k, v, g, **kwargs)
-    actual = provider._parallel_wall_attn_default(q, k, v, g, **kwargs).float()
+    actual = parallel_wall_attn(q, k, v, g, **kwargs).float()
     assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
 
@@ -102,14 +101,14 @@ def test_parallel_wall_attn_default_matches_naive(h, option):
 def test_parallel_wall_attn_decode_matches_naive(h, dtype, use_extra_gates):
     # One tail query, three cache chunks, including a partial final chunk.
     q, k, v, g = _make_inputs(129, h, 32, dtype, seed=1)
-    prefix = chunk_global_cumsum(g, scale=provider.RCP_LN2)
+    prefix = torch.cumsum(g.float(), dim=1) * provider.RCP_LN2
     k_tilde, anchors = wall_attn.build_wall_kv_cache(k, prefix, chunk_size=64)
     kwargs = {"scale": 32**-0.5}
     scalar_prefix = None
     if use_extra_gates:
         kwargs["sink_bias"] = torch.randn(8, device=q.device) * 0.1
         kwargs["g_scalar"] = -torch.rand(1, 129, 8, device=q.device) * 0.01
-        scalar_prefix = chunk_global_cumsum(kwargs["g_scalar"], scale=provider.RCP_LN2)
+        scalar_prefix = torch.cumsum(kwargs["g_scalar"].float(), dim=1) * provider.RCP_LN2
     expected = wall_attn.naive_wall_attn(q, k, v, g, **kwargs)[:, -1:].contiguous()
     actual, lse = wall_attn.parallel_wall_attn_decode(
         q=q[:, -1:].contiguous(),
@@ -269,14 +268,7 @@ def test_parallel_wall_attn_real_fallback_matches_naive(change):
 
 @pytest.mark.parallel_wall_attn
 @pytest.mark.skipif(not test_backend.supports_operator("parallel_wall_attn"), reason=test_backend.skip_reason("parallel_wall_attn"))
-def test_parallel_wall_attn_real_fallback_gradients_match_naive(monkeypatch):
-    from flag_attn.FLA.wall_attn import naive as naive_provider
-
-    def differentiable_cumsum(x, *, cu_seqlens=None, scale=1.0):
-        assert cu_seqlens is None
-        return torch.cumsum(x.float(), dim=1) * scale
-
-    monkeypatch.setattr(naive_provider, "chunk_global_cumsum", differentiable_cumsum)
+def test_parallel_wall_attn_real_fallback_gradients_match_naive():
     inputs = _make_inputs(128, 2, 64, torch.bfloat16, seed=7)
     reference_inputs = tuple(x.detach().clone().requires_grad_(True) for x in inputs)
     candidate_inputs = tuple(x.detach().clone().requires_grad_(True) for x in inputs)
