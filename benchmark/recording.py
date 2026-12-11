@@ -24,7 +24,7 @@ except ModuleNotFoundError:  # Execution from the benchmark directory.
 BENCHMARK_RESULT_PROPERTY = "flag_attn_benchmark_result"
 BENCHMARK_LOG_PATH_ENV = "FLAG_ATTN_BENCHMARK_LOG_PATH"
 RecordProperty = Callable[[str, object], None]
-_MULTIPHASE_LOG_OPERATORS = {"chunk_gla", "minimax_m3_sparse_attn"}
+_MULTIPHASE_LOG_OPERATORS = {"chunk_gla", "chunk_oja2", "minimax_m3_sparse_attn"}
 _BASE_DATA: Mapping[str, Any] | None = None
 
 
@@ -194,6 +194,19 @@ def record_benchmark_result(
             base_record, miss_reason = lookup_base_record_ex(
                 _BASE_DATA, op_name, dtype, metric.get("shape_detail")
             )
+            phase = metadata.get("phase") or "forward"
+            if op_name == "chunk_oja2" and phase != "forward":
+                config = base_record.get("config") if base_record else None
+                base_phase = config.get("phase") if isinstance(config, Mapping) else None
+                if base_phase != phase:
+                    # Legacy NV shape records describe forward, not training.
+                    reason = f"NV baseline phase {base_phase!r} does not match Oja2 phase {phase!r}"
+                    metric["base_miss_reason"] = reason
+                    metric["compared_speedup"] = None
+                    if metric.get("latency_base") is None:
+                        metadata.setdefault("native_baseline_skip_reason", reason)
+                    print(f"[vs Base][unmatched] {reason}")
+                    continue
             base_ms = base_record.get("latency_ms") if base_record else None
             if isinstance(base_ms, (int, float)) and base_ms > 0:
                 speedup = base_ms / metric["latency"]

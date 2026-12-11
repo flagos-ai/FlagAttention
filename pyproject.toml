@@ -31,7 +31,7 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License",
 ]
 
-dependencies = []
+dependencies = ["packaging"]
 
 [project.optional-dependencies]
 triton = [
@@ -83,6 +83,7 @@ include = [
 namespaces = false
 
 [tool.setuptools.package-data]
+"flag_attn.FLA.gated_oja_rule2" = ["LICENSE"]
 "flag_attn.runtime.backend._nvidia.hopper.hpc_ops_attention.prefill" = ["*.cu"]
 
 [tool.pytest.ini_options]
@@ -98,6 +99,7 @@ pythonpath = [
     "tests/flag_attn",
 ]
 markers = [
+    "chunk_oja2: Oja2 chunk training component of GSA2, validated on NVIDIA H20",
     "fused_recurrent_gated_delta_rule_packed_decode: packed gated delta rule tests and benchmarks",
     "fused_recurrent_gated_delta_rule_fwd: recurrent gated delta rule tests and benchmarks",
     "hy3_attention: Hy3 prefill and BF16/FP8 static/dynamic decode tests and benchmarks",
