@@ -55,6 +55,7 @@ _OPERATOR_EXPORTS = {
     # reaches the prefill path on its own.
     "_minimax_m3_sparse_attn_prefill": (".msa", "minimax_m3_sparse_attn"),
     "minimax_m3_sparse_attn_decode": (".msa", "minimax_m3_sparse_attn_decode"),
+    "diffkv_attention": (".diffkv.api", "diffkv_attention"),
 }
 
 
