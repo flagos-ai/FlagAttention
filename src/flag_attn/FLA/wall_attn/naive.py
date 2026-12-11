@@ -27,9 +27,24 @@
 
 import torch
 
-from flag_attn.FLA.cumsum import chunk_global_cumsum
+RCP_LN2 = 1.4426950216
 
-from .parallel import RCP_LN2
+
+def _reference_cumsum(
+    gate: torch.Tensor,
+    *,
+    cu_seqlens: torch.LongTensor | None = None,
+    scale: float = 1.0,
+) -> torch.Tensor:
+    if cu_seqlens is None:
+        return torch.cumsum(gate.float(), dim=1) * scale
+
+    offsets = cu_seqlens.cpu().tolist()
+    segments = [
+        torch.cumsum(gate[:, start:end].float(), dim=1) * scale
+        for start, end in zip(offsets, offsets[1:])
+    ]
+    return torch.cat(segments, dim=1) if segments else gate.float()[:, :0]
 
 
 def naive_wall_attn(
@@ -53,7 +68,7 @@ def naive_wall_attn(
     if q.shape[2] % k.shape[2] != 0:
         raise ValueError("HQ must be divisible by H (GQA)")
 
-    P = chunk_global_cumsum(g, cu_seqlens=cu_seqlens, scale=RCP_LN2)
+    P = _reference_cumsum(g, cu_seqlens=cu_seqlens, scale=RCP_LN2)
     k_exp = k.repeat_interleave(G, dim=2)
     B, T, HQ, _K = q.shape
     diff = P.unsqueeze(2).float() - P.unsqueeze(1).float()
@@ -85,7 +100,7 @@ def naive_wall_attn(
     scores = scores.masked_fill(~valid_hq, float("-inf")) * (scale * RCP_LN2)
 
     if g_scalar is not None:
-        c = chunk_global_cumsum(g_scalar, cu_seqlens=cu_seqlens, scale=RCP_LN2)
+        c = _reference_cumsum(g_scalar, cu_seqlens=cu_seqlens, scale=RCP_LN2)
         c_hq = c.permute(0, 2, 1).float()
         scores = scores + c_hq.unsqueeze(-1) - c_hq.unsqueeze(-2)
 
