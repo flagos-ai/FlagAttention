@@ -14,6 +14,10 @@
 
 """Public metadata and backend selection regressions; no GPU is required."""
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -151,3 +155,64 @@ def test_missing_triton_driver_does_not_break_metadata(automatic_vendor, monkeyp
     )
     monkeypatch.setattr(triton.runtime, "driver", driver)
     assert device_finder.detect_vendor() == "nvidia"
+
+
+def _run_with_blocked_module(blocked_module: str, script: str) -> None:
+    src_dir = Path(__file__).resolve().parents[2] / "src"
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing}" if existing else str(src_dir)
+    prelude = f"""
+import sys
+from importlib.abc import MetaPathFinder
+
+for name in list(sys.modules):
+    if name == {blocked_module!r} or name.startswith({blocked_module!r} + "."):
+        del sys.modules[name]
+
+class _BlockModule(MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == {blocked_module!r} or fullname.startswith({blocked_module!r} + "."):
+            raise ModuleNotFoundError(f"No module named {{fullname!r}}", name=fullname)
+        return None
+
+sys.meta_path.insert(0, _BlockModule())
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", prelude + "\n" + script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"subprocess failed with blocked {blocked_module!r}:\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+
+def test_import_without_pytest():
+    _run_with_blocked_module(
+        "pytest",
+        """
+import sys
+import flag_attn
+
+assert "flag_attn.testing" not in sys.modules
+from flag_attn import testing
+assert "flag_attn.testing" in sys.modules
+assert callable(testing.piecewise_attention)
+assert callable(flag_attn.testing.piecewise_attention)
+""",
+    )
+
+
+def test_import_without_yaml():
+    _run_with_blocked_module(
+        "yaml",
+        """
+import flag_attn
+
+assert flag_attn.runtime.get_tuned_config("chunk_fwd_kernel_h") == []
+""",
+    )

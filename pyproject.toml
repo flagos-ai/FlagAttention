@@ -31,7 +31,9 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License",
 ]
 
-dependencies = []
+dependencies = [
+    "PyYAML>=6.0",
+]
 
 [project.optional-dependencies]
 triton = [
