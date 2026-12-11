@@ -30,7 +30,7 @@ DEFAULT_WARMUP = 10
 DEFAULT_REP = 20
 
 _fla_chunk_gla = None
-if test_backend.is_nvidia():
+if test_backend.is_nvidia() or test_backend.device == "npu":
     try:
         from fla.ops.gla import chunk_gla as _fla_chunk_gla
     except ImportError:

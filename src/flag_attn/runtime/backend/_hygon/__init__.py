@@ -33,6 +33,7 @@ error = _Error()
 
 
 _OPERATOR_EXPORTS = {
+    "chunk_gdn2": (".FLA.gdn2", "chunk_gdn2"),
     "sage_attention": (".sageattention.attn_qk_int8_per_block", "forward"),
     "sage_attention_forward": (".sageattention.attn_qk_int8_per_block", "forward"),
     "SPARSE_BLOCK_SIZE": (".msa.index_topk", "SPARSE_BLOCK_SIZE"),
