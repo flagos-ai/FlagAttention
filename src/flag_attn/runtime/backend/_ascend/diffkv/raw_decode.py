@@ -3,6 +3,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+import os
 
 import torch
 import triton
@@ -13,12 +14,19 @@ from triton.experimental.tle.raw import dialect
 from triton.experimental.tle.raw.cann.runtime import _find_ccec, _find_llvm_link, _template_include_dirs
 from triton.compiler.errors import CompilationError, MLIRCompilationError
 
+from .diffkv_decode import _diffkv_reduce_kernel
+from .launch import cached_launch
+
 
 _PAGE_SIZE = 16
-_TILE_TOKENS = 256
+_TILE_TOKENS = 512
+_LONG_SPLITS = 8
+_LONG_MIN_TOKENS = 32768
+_LOOP_UNROLL = 1
 _KEY_DIM = 192
 _VALUE_DIM = 128
 _SOURCE = Path(__file__).with_name("raw_gather_pages.cpp")
+_DIRECT_KERNELS = {}
 if not _SOURCE.is_file():
     raise ImportError("DiffKV TLE Raw source is unavailable")
 
@@ -50,15 +58,23 @@ def _load_pages(source, page_ids, zeros, first, end, WIDTH: tl.constexpr,
 
 @triton.jit
 def _decode_raw(
-    q, k, v, tables, lengths, zeros, out, scale,
+    q, k, v, tables, lengths, zeros, out, o_part, m_part, l_part, scale,
     CACHE_ROWS: tl.constexpr, TABLE_WIDTH: tl.constexpr, KV_HEADS: tl.constexpr,
     GROUP: tl.constexpr, TILE: tl.constexpr, K_STRIDES: tl.constexpr,
-    V_STRIDES: tl.constexpr, WINDOW: tl.constexpr,
+    V_STRIDES: tl.constexpr, WINDOW: tl.constexpr, SPLITS: tl.constexpr,
+    UNROLL: tl.constexpr,
 ):
     kv_head = tl.program_id(0)
     batch = tl.program_id(1)
     length = tl.load(lengths + batch)
-    start = tl.maximum(0, length - WINDOW) if WINDOW > 0 else 0
+    if SPLITS > 1:
+        segment = tl.program_id(2)
+        chunk = tl.cdiv(length, SPLITS * TILE) * TILE
+        start = segment * chunk
+        end = tl.minimum(start + chunk, length)
+    else:
+        start = tl.maximum(0, length - WINDOW) if WINDOW > 0 else 0
+        end = length
     first_page = start // 16
     first_token = first_page * 16
 
@@ -80,10 +96,10 @@ def _decode_raw(
     denominator = tl.full((GROUP,), 0, tl.float32)
     accumulator = tl.full((GROUP, 128), 0, tl.float32)
     tokens = tl.arange(0, TILE)
-    for tile in tl.range(tl.cdiv(length - first_token, TILE)):
+    for tile in tl.range(tl.maximum(0, tl.cdiv(end - first_token, TILE)), loop_unroll_factor=UNROLL):
         tile_start = first_token + tile * TILE
         lo = tl.maximum(0, start - tile_start)
-        hi = tl.minimum(TILE, length - tile_start)
+        hi = tl.minimum(TILE, end - tile_start)
         valid = (tokens >= lo) & (tokens < hi)
         page_ids = tl.make_block_ptr(
             table, (TABLE_WIDTH, 1), (1, 1), (first_page + tile * (TILE // 16), 0),
@@ -104,8 +120,14 @@ def _decode_raw(
 
     rows = row + tl.arange(0, GROUP)
     features = tl.arange(0, 128)
-    result = accumulator / tl.where(denominator > 0.0, denominator, 1.0)[:, None]
-    tl.store(out + rows[:, None] * 128 + features[None, :], result)
+    if SPLITS == 1:
+        result = accumulator / tl.where(denominator > 0.0, denominator, 1.0)[:, None]
+        tl.store(out + rows[:, None] * 128 + features[None, :], result)
+    else:
+        partial_row = rows * SPLITS + segment
+        tl.store(o_part + partial_row[:, None] * 128 + features[None, :], accumulator)
+        tl.store(m_part + partial_row, row_max)
+        tl.store(l_part + partial_row, denominator)
 
 
 def supports_raw_decode(query, key_cache, value_cache):
@@ -153,6 +175,14 @@ def try_raw_decode(query, key_cache, value_cache, lengths, tables, out, scale, w
     return True
 
 
+@lru_cache(maxsize=16)
+def _zero_page(device, dtype):
+    zeros = torch.zeros((_PAGE_SIZE, _KEY_DIM), dtype=dtype, device=device)
+    # The page is shared across streams and is never written after initialization.
+    torch.npu.synchronize(device)
+    return zeros
+
+
 def launch_raw_decode(query, key_cache, value_cache, lengths, tables, out, scale, window_size):
     batch, query_heads, _ = query.shape
     cache_pages, _, kv_heads, _ = key_cache.shape
@@ -160,11 +190,43 @@ def launch_raw_decode(query, key_cache, value_cache, lengths, tables, out, scale
         out.zero_()
         return
     # Both operands use this page for lanes outside the active sequence or window.
-    zeros = torch.zeros((_PAGE_SIZE, _KEY_DIM), dtype=query.dtype, device=query.device)
-    _decode_raw[(kv_heads, batch)](
-        query, key_cache, value_cache, tables, lengths, zeros, out, scale,
-        CACHE_ROWS=cache_pages * _PAGE_SIZE, TABLE_WIDTH=tables.shape[1],
-        KV_HEADS=kv_heads, GROUP=query_heads // kv_heads, TILE=_TILE_TOKENS,
-        K_STRIDES=key_cache.stride(), V_STRIDES=value_cache.stride(), WINDOW=window_size,
-        enable_legacy_insert_load_store_for_mix_cv=True,
+    zeros = _zero_page(query.device, query.dtype)
+    splits = _LONG_SPLITS if window_size < 0 and tables.shape[1] * _PAGE_SIZE >= _LONG_MIN_TOKENS else 1
+    if splits == 1:
+        o_part = m_part = l_part = out
+    else:
+        o_part = torch.empty((batch, query_heads, splits, _VALUE_DIM), device=query.device, dtype=torch.float32)
+        m_part = torch.empty((batch, query_heads, splits), device=query.device, dtype=torch.float32)
+        l_part = torch.empty_like(m_part)
+    grid = (kv_heads, batch, splits)
+    tensors = (query, key_cache, value_cache, tables, lengths, zeros, out,
+               o_part, m_part, l_part)
+    key = (query.device.index, batch, query_heads, cache_pages, tables.shape[1],
+           key_cache.stride(), value_cache.stride(), window_size, splits)
+    direct = _DIRECT_KERNELS.get(key)
+    if direct is not None and splits == 1 and os.environ.get("FLAGATTN_DIFFKV_RAW_DIRECT", "1") != "0":
+        from .short_launch import _host_module
+        host = _host_module()
+        if host is not None:
+            compiled, workspace, name = direct
+            host.run_raw(*tensors, scale, *grid, compiled.function, workspace, name)
+            return
+    kernel = cached_launch(
+        _decode_raw, grid,
+        (query, key_cache, value_cache, tables, lengths, zeros, out,
+         o_part, m_part, l_part, scale),
+        (cache_pages * _PAGE_SIZE, tables.shape[1], kv_heads,
+         query_heads // kv_heads, _TILE_TOKENS, key_cache.stride(),
+         value_cache.stride(), window_size, splits, _LOOP_UNROLL),
+        {"enable_legacy_insert_load_store_for_mix_cv": True},
     )
+    if kernel is not None and splits == 1:
+        if len(_DIRECT_KERNELS) >= 128:
+            _DIRECT_KERNELS.clear()
+        _DIRECT_KERNELS[key] = (kernel, kernel.metadata.workspace_size, kernel.name)
+    if splits > 1:
+        cached_launch(
+            _diffkv_reduce_kernel, (batch * query_heads,),
+            (o_part, m_part, l_part, out),
+            (_VALUE_DIM, splits, splits),
+        )

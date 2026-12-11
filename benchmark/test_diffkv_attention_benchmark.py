@@ -217,6 +217,30 @@ def build_runner(inputs, path: str, window_size: int, diffkv_impl):
     return run, impl_name
 
 
+def build_mate_runner(inputs, window_size: int, path: str):
+    """Use one MATE split for 2D and MATE's automatic split policy for 3D."""
+    if path not in SUPPORTED_PATHS:
+        raise ValueError(f"unsupported path: {path}")
+    try:
+        from mate import flash_attn_with_kvcache
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("MUSA DiffKV benchmarks require MATE and its MUSA TVM-FFI dependency") from exc
+
+    query, key_cache, value_cache, context_lens, block_tables = inputs
+    window = (window_size - 1, 0) if window_size > 0 else (-1, -1)
+    num_splits = 1 if path == "2d" else 0
+    scale = query.shape[-1] ** -0.5
+
+    def run():
+        return flash_attn_with_kvcache(
+            query.unsqueeze(1), key_cache, value_cache,
+            cache_seqlens=context_lens, page_table=block_tables,
+            softmax_scale=scale, causal=True, window_size=window, num_splits=num_splits,
+        ).squeeze(1)
+
+    return run
+
+
 def build_vllm_triton_runner(inputs, window_size: int, path: str = "3d"):
     """Build the vLLM Triton DiffKV call with preallocated buffers."""
     if vllm_unified_attention_diffkv is None:
@@ -300,39 +324,48 @@ def _bench_ms(fn, warmup_ms: int, rep_ms: int, samples: int):
     return median, min(values), max(values), cv_pct
 
 
+def _select_baseline():
+    if test_backend.device == "musa":
+        return "mate", "MATE", build_mate_runner
+    if vllm_unified_attention_diffkv is not None:
+        print("vLLM Triton DiffKV baseline provider: vllm.v1.attention.ops.triton_unified_attention_diffkv")
+        return "vllm_triton", "vLLM", build_vllm_triton_runner
+    print(f"vLLM Triton DiffKV baseline unavailable: {VLLM_DIFFKV_IMPORT_ERROR}")
+    return None, "vLLM", None
+
+
 def _print_header(
-    mode: str, scope: str, warmup: int, rep: int, samples: int, vllm_available: bool
+    mode: str, scope: str, warmup: int, rep: int, samples: int, baseline: str | None, label: str
 ) -> None:
     title = "Full Attention" if mode == "full" else "SWA"
     print(f"\n{'=' * TABLE_WIDTH}")
     print(f"  diffkv_attention benchmark - {title}")
     print(f"  device={test_backend.get_device_name()} scope={scope}")
-    baseline = "vllm_triton" if vllm_available else "none"
-    print(f"  warmup={warmup}ms rep={rep}ms samples={samples}; baseline: {baseline}")
+    print(f"  warmup={warmup}ms rep={rep}ms samples={samples}; baseline: {baseline or 'none'}")
     print(f"{'=' * TABLE_WIDTH}")
     print(
         f"{'B':>3} {'KV':>6} {'HQ':>4} {'HKV':>4} {'DQK':>4} {'DV':>4} "
         f"{'dtype':>8} {'path':>5} {'impl':>13} "
         f"{'flag_attn(ms)':>14} "
-        f"{'vLLM(ms)':>10} {'vLLM/flag':>10}"
+        f"{label + '(ms)':>10} {label + '/flag':>10}"
     )
 
 
 def _print_row(
-    batch, length, kv_heads, dtype, path, implementation, measurement, vllm_latency
+    batch, length, kv_heads, dtype, path, implementation, measurement, baseline_latency
 ) -> None:
     latency, _, _, cv_pct = measurement
-    vllm_text = f"{vllm_latency:>10.6f}" if vllm_latency is not None else f"{'n/a':>10}"
+    baseline_text = f"{baseline_latency:>10.6f}" if baseline_latency is not None else f"{'n/a':>10}"
     speedup_text = (
-        f"{vllm_latency / latency:>10.3f}"
-        if vllm_latency is not None else f"{'n/a':>10}"
+        f"{baseline_latency / latency:>10.3f}"
+        if baseline_latency is not None else f"{'n/a':>10}"
     )
     print(
         f"{batch:>3} {length:>6} {DEFAULT_LAYOUT.num_query_heads:>4} {kv_heads:>4} "
         f"{DEFAULT_LAYOUT.head_size_qk:>4} {DEFAULT_LAYOUT.head_size_v:>4} "
         f"{str(dtype).removeprefix('torch.'):>8} {path.upper():>5} {implementation:>13} "
         f"{latency:>14.6f} "
-        f"{vllm_text} {speedup_text}",
+        f"{baseline_text} {speedup_text}",
         flush=True,
     )
     if cv_pct > STABILITY_CV_THRESHOLD_PCT:
@@ -361,11 +394,7 @@ def run_benchmark(
         implementation_name = diffkv_impl.SELECTED_BACKEND
         print(f"DiffKV implementation: {implementation_name}")
 
-    vllm_available = vllm_unified_attention_diffkv is not None
-    if vllm_available:
-        print("vLLM Triton DiffKV baseline provider: vllm.v1.attention.ops.triton_unified_attention_diffkv")
-    else:
-        print(f"vLLM Triton DiffKV baseline unavailable: {VLLM_DIFFKV_IMPORT_ERROR}")
+    baseline, label, baseline_builder = _select_baseline()
 
     # Full and SWA are both decode workloads. Submit one record per dtype so
     # summary readers that group by op_name/dtype retain every measured row.
@@ -375,7 +404,7 @@ def run_benchmark(
             op_name=OP_NAME,
             dtype=str(dtype),
             mode=mode_name,
-            baseline="vllm_triton" if vllm_available else None,
+            baseline=baseline,
             phase="decode",
             benchmark_scope=scope,
             vendor=test_backend.runtime.device.vendor_name,
@@ -386,7 +415,7 @@ def run_benchmark(
     for mode in _MODES:
         window = -1 if mode == "full" else WINDOW_SIZE
         kv_heads = diffkv_impl.num_kv_heads_for_mode(mode)
-        _print_header(mode, scope, warmup, rep, samples, vllm_available)
+        _print_header(mode, scope, warmup, rep, samples, baseline, label)
         for dtype in _DTYPES:
             recorder = recorders[dtype]
             for batch, length in _SHAPES:
@@ -404,17 +433,18 @@ def run_benchmark(
                     device=test_backend.device,
                 )
                 for path in _PATHS:
-                    vllm_latency = None
-                    if vllm_available:
-                        vllm_latency = _bench_ms(
-                            build_vllm_triton_runner(inputs, window, path=path),
+                    baseline_latency = None
+                    if baseline_builder is not None:
+                        baseline_latency = _bench_ms(
+                            baseline_builder(inputs, window, path=path),
                             warmup,
                             rep,
                             samples,
                         )[0]
-                        if not math.isfinite(vllm_latency) or vllm_latency <= 0:
+                        if not math.isfinite(baseline_latency) or baseline_latency <= 0:
+                            provider = "vLLM Triton" if baseline == "vllm_triton" else label
                             raise RuntimeError(
-                                f"Invalid vLLM Triton latency for {mode} B={batch} KV={length} {path}"
+                                f"Invalid {provider} latency for {mode} B={batch} KV={length} {path}"
                             )
                     runner, _ = build_runner(inputs, path, window, diffkv_impl)
                     measurement = _bench_ms(runner, warmup, rep, samples)
@@ -423,7 +453,7 @@ def run_benchmark(
                         raise RuntimeError(f"Invalid DiffKV latency for {mode} B={batch} KV={length} {path}")
                     _print_row(
                         batch, length, kv_heads, dtype, path,
-                        implementation_name, measurement, vllm_latency,
+                        implementation_name, measurement, baseline_latency,
                     )
                     recorder.add(
                         shape_detail={
@@ -438,7 +468,7 @@ def run_benchmark(
                             "path": path,
                         },
                         latency=latency,
-                        latency_base=vllm_latency,
+                        latency_base=baseline_latency,
                         min_ms=minimum,
                         max_ms=maximum,
                         sample_cv_pct=cv_pct,

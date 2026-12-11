@@ -14,9 +14,48 @@ from .diffkv_decode import (
 )
 
 _BLOCK_N = 256
+_DENSE_BLOCK_N = 128
 _PAGES_PER_PROGRAM = 8
 _PAGED_MAX_WORK = 1024
 _MAX_SPLITS = 32
+_LAUNCH_CACHE = {}
+
+try:
+    from torch_npu._C import _npu_getCurrentRawStreamNoWait as _launch_stream
+except ImportError:
+    _launch_stream = None
+
+
+def _launch_cached(fn, grid, args):
+    """Reuse the compiled launcher for repeated short-window calls."""
+    if _launch_stream is None:
+        return fn[grid](*args)
+    runtime = getattr(getattr(triton, "knobs", None), "runtime", None)
+    if runtime is None or runtime.debug or getattr(runtime.launch_enter_hook, "calls", None) or getattr(runtime.launch_exit_hook, "calls", None):
+        return fn[grid](*args)
+    device = args[0].device.index
+    if torch.npu.current_device() != device:
+        return fn[grid](*args)
+    signature = tuple((a.dtype, a.data_ptr() & 15) if isinstance(a, torch.Tensor) else a for a in args)
+    key = (id(fn), device, tuple(grid), signature)
+    try:
+        entry = _LAUNCH_CACHE.get(key)
+    except TypeError:
+        return fn[grid](*args)
+    if entry is None:
+        kernel = fn[grid](*args)
+        if hasattr(kernel, "result"):
+            kernel = kernel.result()
+        try:
+            entry = (kernel, kernel.run.launch, kernel.function, kernel.packed_metadata)
+        except AttributeError:
+            return kernel
+        if len(_LAUNCH_CACHE) >= 256:
+            _LAUNCH_CACHE.clear()
+        _LAUNCH_CACHE[key] = entry
+        return kernel
+    kernel, launch, function, packed = entry
+    return launch(grid[0], grid[1], 1, _launch_stream(device), function, packed, None, None, None, *args)
 
 
 def _validate_inputs(query, key_cache, value_cache, context_lens, block_tables, window_size):
@@ -85,9 +124,7 @@ def _depage(query, key_cache, value_cache, lengths, tables, window_size, head_ma
 def _prefer_raw_decode(batch, max_tokens, window_size):
     if window_size > 0:
         return min(max_tokens, window_size) >= 512
-    if batch == 1:
-        return max_tokens >= 4096
-    return max_tokens >= 2048 or (batch >= 16 and max_tokens >= 512)
+    return max_tokens >= 512
 
 
 @torch.no_grad()
@@ -112,6 +149,25 @@ def diffkv_attention(
     Select ``backend="tle"`` to gather paged BF16 K/V directly into L1
     on supported layouts with a single KV split.
     """
+    if (
+        path in ("2d", "3d")
+        and backend in (None, "auto", "triton")
+        and (path == "2d" or num_segments in (None, 1))
+        and isinstance(window_size, int)
+        and 0 < window_size <= 128
+        and isinstance(query, torch.Tensor)
+        and query.ndim == 3
+    ):
+        from .short_launch import launch as launch_short
+
+        short_scale = query.shape[-1] ** -0.5 if attn_scale is None else float(attn_scale)
+        short_result = launch_short(
+            query, key_cache, value_cache, context_lens, block_tables,
+            short_scale, window_size,
+        )
+        if short_result is not None:
+            return short_result
+
     _validate_inputs(query, key_cache, value_cache, context_lens, block_tables, window_size)
     path = path.strip().lower()
     if path not in ("2d", "3d"):
@@ -155,14 +211,14 @@ def diffkv_attention(
         and page_size == 16
         and head_qk == 192
         and head_v == 128
-        and group in (8, 16)
+        and group == 8
     ):
-        _diffkv_decode_window_kernel[(batch, num_kv_heads)](
-            query, key_cache, value_cache, lengths, tables, out, scale,
-            HQ=num_q_heads, GROUP=group, BS=page_size, BT_STRIDE=tables.stride(0),
-            K_STRIDES=key_cache.stride(), V_STRIDES=value_cache.stride(),
-            WINDOW=window_size, DQK=head_qk, DPAD=256, DV=head_v,
-            BN=max(16, triton.next_power_of_2(window_size)),
+        _launch_cached(
+            _diffkv_decode_window_kernel, (batch, num_kv_heads),
+            (query, key_cache, value_cache, lengths, tables, out, scale,
+             num_q_heads, group, page_size, tables.stride(0),
+             key_cache.stride(), value_cache.stride(), window_size,
+             head_qk, 256, head_v, max(16, triton.next_power_of_2(window_size))),
         )
         return out
 
@@ -216,7 +272,7 @@ def diffkv_attention(
         )
         _diffkv_decode_dense_kernel[grid](
             query, k_dense, v_dense, lengths, o_part, m_part, l_part, scale,
-            BN=_BLOCK_N, BS_PAGE=page_size, LSTRIDE=len_alloc, HEAD_MAJOR=head_major, **decode,
+            BN=_DENSE_BLOCK_N, BS_PAGE=page_size, LSTRIDE=len_alloc, HEAD_MAJOR=head_major, **decode,
         )
     if splits > 1:
         _diffkv_reduce_kernel[(batch * num_q_heads,)](
