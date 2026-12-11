@@ -639,6 +639,8 @@ def chunk_fwd_h(
     chunk_size: int = 64,
     split_size: int | None = None,
     states_in_fp32: bool = False,
+    tune_wide_gla: bool = False,
+    k_pretransformed: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size
@@ -681,6 +683,9 @@ def chunk_fwd_h(
     )
 
     if use_v2:
+        # A wider V group and one pipeline stage reduce the split scan time on BW1000.
+        BV = 128 if tune_wide_gla else 64
+        launch_options = {"num_warps": 8, "num_stages": 1} if tune_wide_gla else {}
         grid_v2 = lambda meta: (
             triton.cdiv(K, meta["BK"]),
             triton.cdiv(V, 2 * meta["BV"]),
@@ -698,9 +703,10 @@ def chunk_fwd_h(
             V=V,
             BT=BT,
             BK=32,
-            BV=64,
+            BV=BV,
             V_GROUP_OFFSET=0,
-            K_PRETRANSFORMED=False,
+            K_PRETRANSFORMED=k_pretransformed,
+            **launch_options,
         )
         return h, ht
 
