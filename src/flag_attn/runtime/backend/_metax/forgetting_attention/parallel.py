@@ -22,64 +22,6 @@ import triton.language as tl
 from flag_attn.forgetting.launch import record_launch
 
 
-# Match the FP32 scan order of this ATen build.
-_MATCHED_SCAN = torch.__version__ == "2.10.0+metax3.8.1.0"
-
-
-@triton.jit
-def _minimum(a, b):
-    return tl.minimum(a, b)
-
-
-@triton.jit
-def _scan_and_find_starts(
-    G, PREFIX, STARTS, threshold,
-    stride_z, stride_h, stride_n,
-    H: tl.constexpr, N: tl.constexpr, LOG_CHUNK: tl.constexpr,
-    GROUP_M: tl.constexpr, BLOCK_N: tl.constexpr,
-    Q_TILES: tl.constexpr, K_TILES: tl.constexpr,
-):
-    h, z = tl.program_id(0), tl.program_id(1)
-    G += z * stride_z + h * stride_h
-    PREFIX += (z * H + h) * N
-    CHUNK: tl.constexpr = 1 << LOG_CHUNK
-    lane = tl.arange(0, CHUNK)
-    carry = 0.
-    for base in range(0, N, CHUNK):
-        x = tl.load(G + (base + lane) * stride_n)
-        # ATen adds the carry to the first element before scanning the tile.
-        x = tl.where(lane == 0, x + carry, x)
-        for level in tl.static_range(LOG_CHUNK):
-            step = 1 << level
-            left = tl.gather(x, (lane & -(2 * step)) + step - 1, 0)
-            x = tl.where((lane & step) != 0, x + left, x)
-        tl.store(PREFIX + base + lane, x)
-        carry = tl.sum(tl.gather(x, tl.full((1,), CHUNK - 1, tl.int32), 0), 0)
-
-    # All prefix stores for this head must be visible before ACP reads them.
-    tl.debug_barrier()
-    queries, keys = tl.arange(0, Q_TILES), tl.arange(0, K_TILES)
-    anchors = tl.load(PREFIX + queries * GROUP_M, queries * GROUP_M < N, other=float("inf"))
-    strictest = tl.associative_scan(tl.where(anchors == anchors, anchors, float("inf")), 0, _minimum)
-    ends = tl.load(PREFIX + tl.minimum((keys + 1) * BLOCK_N, N) - 1)
-    skipped = strictest[:, None] - ends[None, :] < threshold
-    first = tl.min(tl.where(skipped, K_TILES, keys[None, :]), 1)
-    STARTS += (z * H + h) * tl.cdiv(N, GROUP_M)
-    tl.store(STARTS + queries, first * BLOCK_N, queries * GROUP_M < N)
-
-
-@triton.jit
-def _split_dot(a, b):
-    # Split the reduction to limit register pressure while carrying the FP32 accumulator.
-    m: tl.constexpr = a.shape[0]
-    k: tl.constexpr = a.shape[1]
-    n: tl.constexpr = b.shape[1]
-    a0, a1 = tl.split(tl.permute(tl.reshape(a, (m, 2, k // 2)), (0, 2, 1)))
-    b0, b1 = tl.split(tl.permute(tl.reshape(b, (2, k // 2, n)), (1, 2, 0)))
-    partial = tl.dot(a0, b0, input_precision="ieee")
-    return tl.dot(a1, b1, partial, input_precision="ieee")
-
-
 @triton.jit
 def _fwd_kernel(
     Q, K, V, LOG_LAMBDA, SEQ_START, START_INDEX, sm_scale, threshold,
@@ -94,7 +36,6 @@ def _fwd_kernel(
     num_groups,
     BLOCK_M: tl.constexpr, BLOCK_DMODEL: tl.constexpr, BLOCK_N: tl.constexpr, REAL_D: tl.constexpr,
     IS_CAUSAL: tl.constexpr, LARGER_M: tl.constexpr, HAS_SEQ_START: tl.constexpr,
-    ACP_GROUP_M: tl.constexpr, SPLIT_DOT: tl.constexpr,
     HEAD_MINOR: tl.constexpr, IS_ADAPTIVE: tl.constexpr, Q_TILES: tl.constexpr, K_TILES: tl.constexpr,
     DIVISIBLE_M: tl.constexpr, DIVISIBLE_N: tl.constexpr,
 ):
@@ -169,7 +110,7 @@ def _fwd_kernel(
         first = tl.min(tl.where(skipped, K_TILES, key_tiles), 0)
         lo = tl.maximum(lo, first * BLOCK_N)
     elif IS_ADAPTIVE:
-        START_INDEX += off_z * stride_start_index_z + off_h * stride_start_index_h + (start_m * BLOCK_M // ACP_GROUP_M) * stride_start_index_mb
+        START_INDEX += off_z * stride_start_index_z + off_h * stride_start_index_h + start_m * stride_start_index_mb
         start_index = tl.load(START_INDEX)
         lo = tl.maximum(start_index, lo)
     lo = (lo // BLOCK_N) * BLOCK_N
@@ -192,9 +133,7 @@ def _fwd_kernel(
             v = tl.load(v_ptrs, mask=mask_n[:, None] & (offs_k[None, :] < REAL_D), other=0, cache_modifier=".ca")
             log_lambda_in = tl.load(log_lambda_in_ptrs, mask=mask_n, cache_modifier=".ca")
 
-        if SPLIT_DOT:
-            s = _split_dot(q, k) * qk_scale
-        elif BLOCK_M > 1:
+        if BLOCK_M > 1:
             s = tl.dot(q, k, input_precision="ieee") * qk_scale
         else:
             s = tl.sum((q.T * k).to(tl.float32), axis=0, keep_dims=True) * qk_scale
@@ -216,9 +155,7 @@ def _fwd_kernel(
         p_sum = tl.sum(p, 1)
 
         acc *= alpha[:, None]
-        if SPLIT_DOT:
-            acc += _split_dot(p.to(input_dtype), v)
-        elif BLOCK_M > 1:
+        if BLOCK_M > 1:
             acc += tl.dot(p.to(input_dtype), v, input_precision="ieee")
         else:
             acc += tl.sum(p.T * v, axis=0, keep_dims=True)
@@ -343,31 +280,7 @@ def parallel_forgetting_attn(
         fused_acp = adaptive_threshold is not None and max(query_tiles, key_tiles) <= 256
         starts = None
         start_strides = (0, 0, 0)
-        acp_group_m = bm
-        long_prefill = (
-            _MATCHED_SCAN and fused_acp and m == n and m >= 2048 and b * h >= 64
-            and q.dtype == torch.bfloat16 and d in (64, 128) and k.stride(1) == d
-            and not log_fgate.is_neg()
-        )
-        if long_prefill:
-            # Match ATen's get_log_num_threads_x_inner_scan (two elements per thread).
-            log_chunk = 1 + min(9, max(4, (9 + (n - 1).bit_length() - (b * h - 1).bit_length()) // 2))
-            long_prefill = n % (1 << log_chunk) == 0 and m % acp_group_m == 0
-        if long_prefill:
-            prefix = torch.empty((b, h, n), device=q.device, dtype=torch.float32)
-            starts = torch.empty((b, h, query_tiles), device=q.device, dtype=torch.int32)
-            start_strides = starts.stride()
-            _scan_and_find_starts[(h, b)](
-                log_fgate, prefix, starts, float(adaptive_threshold), *log_fgate.stride(),
-                h, n, log_chunk, acp_group_m, bn,
-                triton.next_power_of_2(query_tiles), triton.next_power_of_2(key_tiles),
-                num_warps=4,
-            )
-            # Compute tiles may shrink; ACP groups must keep their original boundaries.
-            bm = 32 if d == 128 else bm
-            num_warps = 2
-        else:
-            prefix = torch.cumsum(log_fgate, dim=-1, dtype=torch.float32)
+        prefix = torch.cumsum(log_fgate, dim=-1, dtype=torch.float32)
         if adaptive_threshold is not None and not fused_acp:
             starts = torch.empty((b, h, query_tiles), device=q.device, dtype=torch.int32)
             start_strides = starts.stride()
@@ -378,18 +291,16 @@ def parallel_forgetting_attn(
             )
         out = torch.empty((b, h, m, d), device=q.device, dtype=q.dtype)
         head_minor = fused_acp and m >= 2048 and h >= 8 and k.stride(1) == d
-        compute_tiles = triton.cdiv(m, bm)
-        grid = (h, compute_tiles, b) if head_minor else (compute_tiles, h, b)
+        grid = (h, query_tiles, b) if head_minor else (query_tiles, h, b)
         compiled = _fwd_kernel[grid](
             q, k, v, prefix, None, starts, float(scale), float(adaptive_threshold or 0.0), out,
             *q.stride(), *k.stride(), *v.stride(), *prefix.stride(), *start_strides, *out.stride(),
             b, h, m, n, n - m, h // hk,
             BLOCK_M=bm, BLOCK_N=bn, BLOCK_DMODEL=block_d, REAL_D=d,
             IS_CAUSAL=True, LARGER_M=False, HAS_SEQ_START=False,
-            ACP_GROUP_M=acp_group_m, SPLIT_DOT=long_prefill and d == 128,
             HEAD_MINOR=head_minor, IS_ADAPTIVE=adaptive_threshold is not None,
-            Q_TILES=triton.next_power_of_2(query_tiles) if fused_acp and not long_prefill else 0,
-            K_TILES=triton.next_power_of_2(key_tiles) if fused_acp and not long_prefill else 0,
+            Q_TILES=triton.next_power_of_2(query_tiles) if fused_acp else 0,
+            K_TILES=triton.next_power_of_2(key_tiles) if fused_acp else 0,
             DIVISIBLE_M=m % bm == 0, DIVISIBLE_N=n % bn == 0,
             num_warps=num_warps, num_stages=num_stages,
         )
