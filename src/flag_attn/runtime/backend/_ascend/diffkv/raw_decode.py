@@ -3,7 +3,6 @@
 
 from functools import lru_cache
 from pathlib import Path
-import os
 
 import torch
 import triton
@@ -26,7 +25,6 @@ _LOOP_UNROLL = 1
 _KEY_DIM = 192
 _VALUE_DIM = 128
 _SOURCE = Path(__file__).with_name("raw_gather_pages.cpp")
-_DIRECT_KERNELS = {}
 if not _SOURCE.is_file():
     raise ImportError("DiffKV TLE Raw source is unavailable")
 
@@ -201,17 +199,7 @@ def launch_raw_decode(query, key_cache, value_cache, lengths, tables, out, scale
     grid = (kv_heads, batch, splits)
     tensors = (query, key_cache, value_cache, tables, lengths, zeros, out,
                o_part, m_part, l_part)
-    key = (query.device.index, batch, query_heads, cache_pages, tables.shape[1],
-           key_cache.stride(), value_cache.stride(), window_size, splits)
-    direct = _DIRECT_KERNELS.get(key)
-    if direct is not None and splits == 1 and os.environ.get("FLAGATTN_DIFFKV_RAW_DIRECT", "1") != "0":
-        from .short_launch import _host_module
-        host = _host_module()
-        if host is not None:
-            compiled, workspace, name = direct
-            host.run_raw(*tensors, scale, *grid, compiled.function, workspace, name)
-            return
-    kernel = cached_launch(
+    cached_launch(
         _decode_raw, grid,
         (query, key_cache, value_cache, tables, lengths, zeros, out,
          o_part, m_part, l_part, scale),
@@ -220,10 +208,6 @@ def launch_raw_decode(query, key_cache, value_cache, lengths, tables, out, scale
          value_cache.stride(), window_size, splits, _LOOP_UNROLL),
         {"enable_legacy_insert_load_store_for_mix_cv": True},
     )
-    if kernel is not None and splits == 1:
-        if len(_DIRECT_KERNELS) >= 128:
-            _DIRECT_KERNELS.clear()
-        _DIRECT_KERNELS[key] = (kernel, kernel.metadata.workspace_size, kernel.name)
     if splits > 1:
         cached_launch(
             _diffkv_reduce_kernel, (batch * query_heads,),
