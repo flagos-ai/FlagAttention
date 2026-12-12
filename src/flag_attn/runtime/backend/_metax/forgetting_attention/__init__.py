@@ -12,4 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-__all__ = []
+
+from .parallel import forgetting_attention, parallel_forgetting_attn
+
+__all__ = ["forgetting_attention", "parallel_forgetting_attn"]

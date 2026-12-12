@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ._utils import _launch_on_device
+
 
 @triton.jit
 def _parallax_fused_short_kernel(
@@ -424,59 +426,26 @@ def staged_parallax_forward(q, r, k, v, scale):
         batch * hq,
         1,
     )
-    _score_tiles[score_grid](
-        q,
-        r,
-        k,
-        score,
-        rk,
-        time,
-        HQ=hq,
-        H=h,
-        G=group_size,
-        D=dim,
-        BM=bm_score,
-        BN=bn_score,
-        BD=bd,
-        SCALE_LOG2=scale * 1.4426950216,
-        COMPACT_CAUSAL=compact_causal,
+    _launch_on_device(
+        _score_tiles, score_grid,
+        (q, r, k, score, rk, time, hq, h, group_size, dim, bm_score, bn_score, bd, scale * 1.4426950216, compact_causal,),
         num_warps=8,
         num_stages=1,
     )
     # Keep the softmax tile within the UB capacity as sequence length grows.
     br = min(8, 8192 // triton.next_power_of_2(time))
-    _softmax_correction[(triton.cdiv(time, br), batch * hq)](
-        score,
-        rk,
-        prob,
-        weighted_rk,
-        d1,
-        bart,
-        m,
-        time,
-        HQ=hq,
-        BR=br,
+    _launch_on_device(
+        _softmax_correction, (triton.cdiv(time, br), batch * hq),
+        (score, rk, prob, weighted_rk, d1, bart, m, time, hq, br,),
         num_warps=4,
         num_stages=1,
     )
     bm_pv = 128
     bn_pv = 128
     bd_pv = triton.next_power_of_2(dim)
-    _pv_tiles[(triton.cdiv(time, bm_pv), batch * hq)](
-        prob,
-        weighted_rk,
-        v,
-        output,
-        barv,
-        time,
-        HQ=hq,
-        H=h,
-        G=group_size,
-        D=dim,
-        BM=bm_pv,
-        BN=bn_pv,
-        BD=bd_pv,
-        SKIP_FUTURE=True,
+    _launch_on_device(
+        _pv_tiles, (triton.cdiv(time, bm_pv), batch * hq),
+        (prob, weighted_rk, v, output, barv, time, hq, h, group_size, dim, bm_pv, bn_pv, bd_pv, True,),
         num_warps=8,
         num_stages=1,
     )
@@ -495,24 +464,9 @@ def staged_parallax_forward_short(q, r, k, v, scale):
     bart = torch.empty_like(d1)
     m = torch.empty_like(d1)
     bm = 16 if dim == 64 else 32
-    _parallax_fused_short_kernel[(triton.cdiv(time, bm), batch * hq)](
-        q,
-        r,
-        k,
-        v,
-        output,
-        barv,
-        d1,
-        bart,
-        m,
-        float(scale) * 1.4426950216,
-        HQ=hq,
-        H=h,
-        G=group_size,
-        D=dim,
-        BM=bm,
-        BD=triton.next_power_of_2(dim),
-        DIRECT_OUTPUT=(dim == 128),
+    _launch_on_device(
+        _parallax_fused_short_kernel, (triton.cdiv(time, bm), batch * hq),
+        (q, r, k, v, output, barv, d1, bart, m, float(scale) * 1.4426950216, hq, h, group_size, dim, bm, triton.next_power_of_2(dim), dim == 128,),
         num_warps=4,
         num_stages=1,
     )
@@ -547,58 +501,23 @@ def staged_parallax_forward_d128(q, r, k, v, scale, window_size_left=-1, block_m
         query_tiles = triton.cdiv(time, bm)
         key_tiles = triton.cdiv(window_size_left + bm + bn - 2, bn)
         score_grid = (query_tiles, key_tiles, batch * hq)
-    _score_tiles_d128[score_grid](
-        q,
-        r,
-        k,
-        score,
-        rk,
-        time,
-        HQ=hq,
-        H=h,
-        G=group_size,
-        D=dim,
-        BM=bm,
-        BN=bn,
-        BD=bd,
-        SCALE_LOG2=scale * 1.4426950216,
-        WINDOW_SIZE_LEFT=window_size_left,
-        COMPACT_CAUSAL=compact_causal,
+    _launch_on_device(
+        _score_tiles_d128, score_grid,
+        (q, r, k, score, rk, time, hq, h, group_size, dim, bm, bn, bd, scale * 1.4426950216, window_size_left, compact_causal,),
         num_warps=8,
         num_stages=1,
     )
     # Keep the softmax tile within the UB capacity as sequence length grows.
     br = min(8, 8192 // triton.next_power_of_2(time))
-    _softmax_correction_d128[(triton.cdiv(time, br), batch * hq)](
-        score,
-        rk,
-        prob,
-        corrected,
-        d1,
-        bart,
-        m,
-        time,
-        HQ=hq,
-        BR=br,
-        WINDOW_SIZE_LEFT=window_size_left,
+    _launch_on_device(
+        _softmax_correction_d128, (triton.cdiv(time, br), batch * hq),
+        (score, rk, prob, corrected, d1, bart, m, time, hq, br, window_size_left,),
         num_warps=4,
         num_stages=1,
     )
-    _pv_tiles_d128[(triton.cdiv(time, bm), batch * hq)](
-        prob,
-        corrected,
-        v,
-        output,
-        barv,
-        time,
-        HQ=hq,
-        H=h,
-        G=group_size,
-        D=dim,
-        BM=bm,
-        BN=bn,
-        BD=bd,
-        WINDOW_SIZE_LEFT=window_size_left,
+    _launch_on_device(
+        _pv_tiles_d128, (triton.cdiv(time, bm), batch * hq),
+        (prob, corrected, v, output, barv, time, hq, h, group_size, dim, bm, bn, bd, window_size_left,),
         num_warps=8,
         num_stages=1,
     )

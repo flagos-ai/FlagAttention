@@ -44,13 +44,26 @@ test = [
     "distro==1.9.0",
 ]
 
+ascend = [
+    "fla-core==0.6.1",
+    "einops==0.8.2",
+]
+
 nvidia = [
-    "flash-linear-attention[cuda]",  # GLA, AttnRes, Parallax prefill, Wall, Log-Linear
+    "flash-linear-attention[cuda]>=0.6.0",  # GDN2, GLA, AttnRes, Parallax prefill, Wall, Log-Linear
     "hpc-ops @ git+https://github.com/Tencent/hpc-ops.git@cf749c826bba95decaf5519620892469a2334569",  # HY3
     # Use the shared CuTe stack below, not Parallax's cutedsl extra with old pins.
     "parallax-kernel @ git+https://github.com/Yifei-Zuo/Parallax.git@987102538da4c831a0b6f2dde03ce3251182a7cf",  # Parallax decode
     "flash-moba @ git+https://github.com/mit-han-lab/flash-moba.git@39d9ac043b271d046a2181a9991e99a26b67bca1",  # MoBA
     "flash-attn-4[cu13] @ git+https://github.com/Dao-AILab/flash-attention.git@54b044c8cf897dfcc2577a665559d1bfda0bfc80#subdirectory=flash_attn/cute",  # Inkling FA4
+]
+
+mthreads = [
+    "mate==0.2.4; python_version == '3.10'",
+    "apache-tvm-ffi==0.1.9.post3+musa.1; python_version == '3.10'",
+    "mate==0.2.8.post2; python_version == '3.12'",
+    "apache-tvm-ffi==0.1.11.post1+musa.1; python_version == '3.12'",
+    "ml-dtypes==0.5.3; python_version == '3.12'",
 ]
 
 [tool.uv]
@@ -61,6 +74,15 @@ exclude-dependencies = [
     "triton",
 ]
 no-build-isolation-package = ["flash-moba", "hpc-ops"]
+
+[[tool.uv.index]]
+name = "mthreads"
+url = "https://dl.mthreads.com/repo/api/pypi/pypi/simple"
+explicit = true
+
+[tool.uv.sources]
+mate = { index = "mthreads", extra = "mthreads" }
+apache-tvm-ffi = { index = "mthreads", extra = "mthreads" }
 
 [project.urls]
 homepage = "https://github.com/FlagOpen/FlagAttention"

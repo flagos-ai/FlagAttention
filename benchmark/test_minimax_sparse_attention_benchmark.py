@@ -127,19 +127,26 @@ class _CachedPlatform:
         return getattr(self._platform, name)
 
 
+def _cache_pdl_support(*operators):
+    cached_platforms = {}
+    for operator in operators:
+        module = sys.modules[operator.__module__]
+        platform = getattr(module, "current_platform", None)
+        if not callable(getattr(platform, "is_arch_support_pdl", None)):
+            continue
+        if isinstance(platform, _CachedPlatform):
+            continue
+        key = id(platform)
+        if key not in cached_platforms:
+            cached_platforms[key] = _CachedPlatform(platform)
+        module.current_platform = cached_platforms[key]
+
+
 if runtime.device.vendor_name != "ascend":
-    _flag_attn_index_module = sys.modules[minimax_m3_index_decode.__module__]
-    _flag_attn_sparse_module = sys.modules[minimax_m3_sparse_attn_decode.__module__]
-    _flag_attn_platform = _CachedPlatform(_flag_attn_index_module.current_platform)
-    _flag_attn_index_module.current_platform = _flag_attn_platform
-    _flag_attn_sparse_module.current_platform = _flag_attn_platform
+    _cache_pdl_support(minimax_m3_index_decode, minimax_m3_sparse_attn_decode)
 
 if VLLM_AVAILABLE and runtime.device.vendor_name in {"nvidia", "hygon"}:
-    _vllm_index_module = sys.modules[vllm_index_decode.__module__]
-    _vllm_sparse_module = sys.modules[vllm_sparse_attn_decode.__module__]
-    _vllm_platform = _CachedPlatform(_vllm_index_module.current_platform)
-    _vllm_index_module.current_platform = _vllm_platform
-    _vllm_sparse_module.current_platform = _vllm_platform
+    _cache_pdl_support(vllm_index_decode, vllm_sparse_attn_decode)
 
 
 BLOCK = SPARSE_BLOCK_SIZE
