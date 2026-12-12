@@ -27,6 +27,7 @@ _OPERATOR_EXPORTS = {
     "log_linear_attn": (".FLA.log_linear_attn.chunk", "log_linear_attn"),
     "chunk_log_linear_attn": (".FLA.log_linear_attn.chunk", "chunk_log_linear_attn"),
     "parallel_moba": (".FLA.moba.parallel", "parallel_moba"),
+    "parallel_forgetting_attn": (".forgetting_attention", "parallel_forgetting_attn"),
     "chunk_gla": (".FLA.gated_linear_attention.api", "chunk_gla"),
     "chunk_gka": (".gka.chunk", "chunk_gka"),
     "fused_recurrent_gka": (".gka.fused_recurrent", "fused_recurrent_gka"),
