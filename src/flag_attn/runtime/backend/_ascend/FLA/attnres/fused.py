@@ -25,72 +25,53 @@ separate passes for better memory access.
 
 from __future__ import annotations
 
-import ctypes as _native_ctypes
-import hashlib as _native_hashlib
-import json as _native_json
-import math as _native_math
-import os as _native_os
-import shutil as _native_shutil
-import subprocess as _native_subprocess
-import tempfile as _native_tempfile
-import threading as _native_threading
+import hashlib
+import math
+import os
+import subprocess
+import tempfile
 from collections.abc import Sequence
-from pathlib import Path as _NativePath
+from functools import lru_cache
+from pathlib import Path
 
 import torch
 import triton
 import triton.experimental.tle as tle
 import triton.experimental.tle.language as tle_language
 import triton.language as tl
-
-try:
-    from torch_npu._C import _npu_getCurrentRawStreamNoWait as _raw_stream
-except ImportError:
-    _raw_stream = None
-
-try:
-    from torch_npu._C import _npu_getCurrentRawStream as _sync_raw_stream
-except ImportError:
-    _sync_raw_stream = None
+from triton.experimental.tle.language import raw
 
 _INT32_MAX = 2**31 - 1
 
 # Two passes trade another launch and source read for larger vector tiles;
 # smaller row counts stay on the single-pass kernel.
 _TWO_PASS_MIN_ROWS = 1024
-
-_BD_CACHE: dict = {}
-
-# Reuse immutable address tables only on their allocation stream. On eviction,
-# the allocator then keeps the table alive until that stream's reads finish;
-# callers never need to manage the lifetime of this internal tensor.
-_PTR_TABLE_CACHE: dict = {}
+_PTR_TABLE_CACHE: dict[tuple, torch.Tensor] = {}
 _MAX_PTR_TABLES = 64
 
-
 def _flat_rows(tensor: torch.Tensor, hidden: int) -> torch.Tensor:
-    """Return a ``(rows, hidden)`` view without copying when already in layout."""
+    """Return contiguous rows without copying an already flat tensor."""
     if tensor.ndim == 2 and tensor.is_contiguous():
         return tensor
     return tensor.reshape(-1, hidden).contiguous()
 
 
 def _flat_1d(tensor: torch.Tensor) -> torch.Tensor:
-    """Return a flat contiguous view without copying when already in layout."""
     if tensor.ndim == 1 and tensor.is_contiguous():
         return tensor
     return tensor.reshape(-1).contiguous()
 
 
 def _residual_ptr_table(flat_residuals: Sequence[torch.Tensor]) -> torch.Tensor:
-    ptrs = tuple(residual.data_ptr() for residual in flat_residuals)
+    pointers = tuple(residual.data_ptr() for residual in flat_residuals)
     device = flat_residuals[0].device
-    stream_key = (_raw_stream(device.index) if _raw_stream is not None
-                  else torch.npu.current_stream(device).npu_stream)
-    key = (device, stream_key, ptrs)
+    if device.type != "npu":
+        return torch.tensor(pointers, dtype=torch.int64, device=device)
+    stream = torch.npu.current_stream(device).npu_stream
+    key = (device, stream, pointers)
     table = _PTR_TABLE_CACHE.get(key)
     if table is None:
-        table = torch.tensor(list(ptrs), dtype=torch.int64, device=device)
+        table = torch.tensor(pointers, dtype=torch.int64, device=device)
         if len(_PTR_TABLE_CACHE) >= _MAX_PTR_TABLES:
             _PTR_TABLE_CACHE.clear()
         _PTR_TABLE_CACHE[key] = table
@@ -98,50 +79,41 @@ def _residual_ptr_table(flat_residuals: Sequence[torch.Tensor]) -> torch.Tensor:
 
 
 _PLANS: dict = {}
+_RAW_LAUNCHERS: dict[tuple, tuple] = {}
 
 
-_LAUNCHERS: dict = {}
-
-
-def _cached_launch(fn, grid, values, constants):
-    """Reuse compiled launch metadata, never tensor values or computed output.
-
-    Dtypes, scalar specializations, pointer alignment and device remain in the
-    key. Profiling/debug hooks and unsupported launchers use Triton's path.
-    """
-    args = (*values, *constants)
-    if _raw_stream is None:
-        return fn[grid](*args)
-    try:
-        runtime = triton.knobs.runtime
-        hooks = (getattr(runtime.launch_enter_hook, "calls", None)
-                 or getattr(runtime.launch_exit_hook, "calls", None)
-                 or getattr(runtime, "debug", False))
-    except AttributeError:
-        return fn[grid](*args)
-    if hooks:
-        return fn[grid](*args)
-    device = values[0].device.index
-    signature = tuple((a.dtype, a.data_ptr() & 15) if isinstance(a, torch.Tensor) else a
-                      for a in args)
-    key = (id(fn), device, grid, signature)
-    entry = _LAUNCHERS.get(key)
-    if entry is None:
-        kernel = fn[grid](*args)
-        if hasattr(kernel, "result"):
-            kernel = kernel.result()
+def _launch_raw(kernel, grid: tuple[int, ...], args: tuple) -> None:
+    """Reuse a compiled Raw launch while retaining tensor and scalar arguments."""
+    runtime = triton.knobs.runtime
+    if (getattr(runtime, "debug", False)
+            or getattr(runtime.launch_enter_hook, "calls", None)
+            or getattr(runtime.launch_exit_hook, "calls", None)):
+        kernel[grid](*args, multibuffer=False)
+        return
+    device = args[0].device.index
+    signature = tuple(
+        (arg.dtype, arg.data_ptr() & 15) if isinstance(arg, torch.Tensor) else arg
+        for arg in args
+    )
+    key = (id(kernel), device, grid, signature)
+    launcher = _RAW_LAUNCHERS.get(key)
+    if launcher is None:
+        compiled = kernel[grid](*args, multibuffer=False)
+        if hasattr(compiled, "result"):
+            compiled = compiled.result()
         try:
-            entry = (kernel.run.launch, kernel.function, kernel.packed_metadata)
+            launcher = (compiled.run.launch, compiled.function, compiled.packed_metadata)
         except AttributeError:
-            return kernel
-        if len(_LAUNCHERS) >= 256:
-            _LAUNCHERS.clear()
-        _LAUNCHERS[key] = entry
-        return kernel
-    launch, function, packed = entry
+            return
+        if len(_RAW_LAUNCHERS) >= 64:
+            _RAW_LAUNCHERS.clear()
+        _RAW_LAUNCHERS[key] = launcher
+        return
+    launch, function, metadata = launcher
+    stream = torch.npu.current_stream(device).npu_stream
     launch(grid[0], grid[1] if len(grid) > 1 else 1,
-           grid[2] if len(grid) > 2 else 1, _raw_stream(device),
-           function, packed, None, None, None, *args)
+           grid[2] if len(grid) > 2 else 1, stream,
+           function, metadata, None, None, None, *args)
 
 
 @triton.jit
@@ -327,301 +299,234 @@ def _launch_two_pass(values, config, *, eps: float, scale: float, has_onorm: boo
     num_rows = values[8]
     score_values = [values[i] for i in (0, 1, 2, 3, 6, 8)]
     mix_values = [values[i] for i in (1, 2, 6, 7, 4, 5, 8)]
-    if not _launch_native_score(values, config, eps, residuals_aligned):
-        _cached_launch(_score_kernel, (config["L"] * triton.cdiv(num_rows, config["BR1"]),),
-                      score_values, (config["D"], config["BR1"], config["BDB1"], eps, config["EVEN1"]))
-    _cached_launch(_mix_kernel, (triton.cdiv(num_rows, config["BR2"]),), mix_values,
-                  (config["L"], config["D"], config["BR2"], config["BDB2"], config["TB"],
-                   scale, eps, has_onorm, config["LP"], config["EVEN2"]))
+    if not try_raw_score(values, config, eps, residuals_aligned):
+        _score_kernel[(config["L"] * triton.cdiv(num_rows, config["BR1"]),)](
+            *score_values, config["D"], config["BR1"], config["BDB1"], eps, config["EVEN1"]
+        )
+    _mix_kernel[(triton.cdiv(num_rows, config["BR2"]),)](
+        *mix_values, config["L"], config["D"], config["BR2"], config["BDB2"],
+        config["TB"], scale, eps, has_onorm, config["LP"], config["EVEN2"]
+    )
 
 
 
 
 
-_NATIVE_SCORE_ROWS = 64
-_NATIVE_SCORE_COLS = 128
-_NATIVE_SCORE_SCRATCH = 512
+_DIRECT_SHAPES = {(2, 1), (5, 128), (5, 1024), (9, 128)}
+_SOURCE_DIR = Path(__file__).resolve().parent
 
-# Standalone native score launch support. No installed package is modified.
 
-_NATIVE_SCORE_CACHE: dict = {}
-_NATIVE_SCORE_FAILURES: dict = {}
-_NATIVE_SCORE_LOCK = _native_threading.RLock()
-_NATIVE_ENV = None
-
-class _NativeScoreArgs(_native_ctypes.Structure):
-    _fields_ = [("query", _native_ctypes.c_uint64), ("weight", _native_ctypes.c_uint64),
-                ("pointers", _native_ctypes.c_uint64), ("logits", _native_ctypes.c_uint64),
-                ("rows", _native_ctypes.c_int32), ("sources", _native_ctypes.c_int32),
-                ("eps", _native_ctypes.c_float)]
-
-def _native_environment():
-    global _NATIVE_ENV
-    if _NATIVE_ENV is False:
+@lru_cache(maxsize=1)
+def _raw_toolchain():
+    try:
+        from triton.experimental.tle.raw import dialect
+        from triton.experimental.tle.raw.cann.runtime import _find_ccec, _find_llvm_link
+    except ImportError:
         return None
-    if _NATIVE_ENV is not None:
-        return _NATIVE_ENV
-    from triton.backends.ascend import driver as native_driver
-    loader = _NativePath(native_driver.__file__).with_name("npu_utils.cpp").read_text()
-    from triton.backends.ascend import utils as native_utils
-    get_cann_version = getattr(native_utils, "get_cann_version", None)
-    cann_version = get_cann_version() if get_cann_version is not None else None
-    executable = _native_shutil.which("ccec")
-    if executable is None:
-        _NATIVE_ENV = False
+
+    try:
+        compiler = Path(_find_ccec()).resolve()
+        _find_llvm_link(str(compiler))
+    except RuntimeError:
         return None
-    compiler = _NativePath(executable).resolve()
+
     root = compiler.parents[3]
-    include = next((p for p in (root / "aarch64-linux/tikcpp/tikcfw",
-                               root / "tikcpp/tikcfw", root / "include/ascendc")
-                    if (p / "kernel_operator.h").is_file()), None)
+    include = next(
+        (path for path in (
+            root / "aarch64-linux/tikcpp/tikcfw",
+            root / "tikcpp/tikcfw",
+            root / "include/ascendc",
+        ) if (path / "kernel_operator.h").is_file()),
+        None,
+    )
     if include is None:
-        _NATIVE_ENV = False
         return None
-    version = _native_subprocess.run([str(compiler), "--version"], capture_output=True,
-                                     text=True, check=True, timeout=30).stdout
-    if cann_version is not None and cann_version >= (9, 1, 0):
-        if "aclrtBinaryLoadFromData" not in loader:
-            _NATIVE_ENV = False
-            return None
-        library = _native_ctypes.CDLL("libascendcl.so")
-        acl_launch = library.aclrtLaunchKernelWithHostArgs
-        acl_launch.argtypes = [_native_ctypes.c_void_p, _native_ctypes.c_uint32,
-                               _native_ctypes.c_void_p, _native_ctypes.c_void_p,
-                               _native_ctypes.c_void_p, _native_ctypes.c_size_t,
-                               _native_ctypes.c_void_p, _native_ctypes.c_size_t]
-        acl_launch.restype = _native_ctypes.c_int
+    return dialect, compiler, (include, include / "interface", include / "impl")
 
-        def launch(function, blocks, args, size, unused, stream):
-            return acl_launch(function, blocks, stream, None, args, size, None, 0)
+
+@lru_cache(maxsize=6)
+def _cached_source(sources: int, has_norm: bool) -> Path:
+    source = (_SOURCE_DIR / "native_cached.cpp").read_text()
+    definitions = (
+        f"#define SOURCES {sources}\n"
+        f"#define HAS_NORM {int(has_norm)}\n"
+        f"#define KEEP_QUERY {int(sources < 9)}\n"
+    )
+    content = definitions + source
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    directory = Path(tempfile.gettempdir()) / "flag_attn_attnres_raw"
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / f"cached_{digest}.cpp"
+    if not destination.is_file():
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".cpp", dir=directory,
+                                         delete=False) as temporary:
+            temporary.write(content)
+            temporary_name = temporary.name
+        os.replace(temporary_name, destination)
+    return destination
+
+
+@lru_cache(maxsize=7)
+def _raw_bitcode(source: Path, compiler: Path, includes: tuple[Path, ...]) -> Path:
+    version = subprocess.run(
+        [str(compiler), "--version"], capture_output=True, check=True
+    ).stdout
+    payload = source.read_bytes() + str(compiler).encode() + version
+    payload += "\0".join(map(str, includes)).encode()
+    digest = hashlib.sha256(payload).hexdigest()
+    directory = Path(tempfile.gettempdir()) / "flag_attn_attnres_raw"
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / f"attnres_{digest}.bc"
+    if destination.is_file():
+        return destination
+
+    command = [
+        str(compiler), "-O2", "-x", "cce", "--cce-auto-sync=off",
+        "--cce-aicore-only", "--cce-generic-addrspace=off",
+        "-mllvm", "-disable-llvm-optzns",
+        "--cce-aicore-arch=dav-c220-vec", "--cce-enable-print",
+        "--cce-enable-sanitizer", "-std=c++17",
+    ]
+    for include in includes:
+        command.extend(("-I", str(include)))
+    with tempfile.NamedTemporaryFile(suffix=".bc", dir=directory,
+                                     delete=False) as temporary:
+        temporary_name = temporary.name
+    try:
+        build = subprocess.run(
+            [*command, str(source), "-emit-llvm", "-c", "-o", temporary_name],
+            capture_output=True, text=True,
+        )
+        if build.returncode:
+            raise RuntimeError(f"AscendC bitcode compilation failed: {build.stderr}")
+        os.replace(temporary_name, destination)
+    finally:
+        if os.path.exists(temporary_name):
+            os.unlink(temporary_name)
+    return destination
+
+
+@lru_cache(maxsize=7)
+def _raw_function(kind: str, sources: int = 0, has_norm: bool = False):
+    toolchain = _raw_toolchain()
+    if toolchain is None:
+        return None
+    dialect, compiler, includes = toolchain
+    if kind == "cached":
+        source = _cached_source(sources, has_norm)
+        symbol = "native_attnres_cached"
     else:
-        if "rtDevBinaryRegister" not in loader or "aclrtBinaryLoadFromData" in loader:
-            _NATIVE_ENV = False
-            return None
-        library = _native_ctypes.CDLL("libruntime.so")
-        launch = library.rtKernelLaunch
-        launch.argtypes = [_native_ctypes.c_void_p, _native_ctypes.c_uint32,
-                           _native_ctypes.c_void_p, _native_ctypes.c_uint32,
-                           _native_ctypes.c_void_p, _native_ctypes.c_void_p]
-        launch.restype = _native_ctypes.c_int
-    _NATIVE_ENV = dict(compiler=str(compiler), include=include, version=version,
-                       loader_hash=_native_hashlib.sha256(loader.encode()).hexdigest(),
-                       header_stamp=(include / "kernel_operator.h").stat().st_mtime_ns,
-                       library=library, launch=launch)
-    return _NATIVE_ENV
+        source = _SOURCE_DIR / "native_score.cpp"
+        symbol = "native_attnres_score"
 
-def _get_native_score(hidden, dtype, device):
-    key = (hidden, dtype, device)
-    with _NATIVE_SCORE_LOCK:
-        if key in _NATIVE_SCORE_CACHE:
-            return _NATIVE_SCORE_CACHE[key]
-        try:
-            env = _native_environment()
-            target = triton.runtime.driver.active.get_current_target()
-            if env is None or not str(target.arch).startswith("Ascend910B"):
-                _NATIVE_SCORE_CACHE[key] = None
-                return None
-            utils = triton.runtime.driver.active.utils
-            cores = int(utils.get_device_properties(device)["num_vectorcore"])
-            if cores <= 0:
-                raise RuntimeError("No vector-core count reported")
-            flags = ["-O2", "--cce-auto-sync=off", "-x", "cce", "--cce-aicore-only",
-                     "--cce-aicore-arch=dav-c220-vec", "-std=c++17", f"-DHD={hidden}"]
-            if dtype == torch.float16:
-                flags.append("-DINPUT_HALF=1")
-            for path in (env["include"], env["include"] / "interface", env["include"] / "impl"):
-                flags += ["-I", str(path)]
-            source_path = _NativePath(__file__).with_name("native_score.cpp")
-            source_text = source_path.read_text()
-            payload = _native_json.dumps([source_text, env["compiler"], env["version"],
-                                          env["header_stamp"], env["loader_hash"], flags])
-            digest = _native_hashlib.sha256(payload.encode()).hexdigest()
-            cache = _NativePath(_native_os.environ.get("TRITON_CACHE_DIR",
-                                str(_NativePath.home() / ".triton/cache"))) / "attnres_native" / digest
-            cache.mkdir(parents=True, exist_ok=True)
-            binary_path = cache / "kernel.o"
-            if not binary_path.is_file():
-                with _native_tempfile.TemporaryDirectory(dir=cache) as temporary:
-                    object_path = _NativePath(temporary) / "kernel.o"
-                    build = _native_subprocess.run([env["compiler"], *flags, str(source_path),
-                                                    "-c", "-o", str(object_path)],
-                                                   capture_output=True, text=True, timeout=180)
-                    if build.returncode or not object_path.is_file():
-                        raise RuntimeError("Native score compilation failed: " + build.stderr)
-                    if not object_path.read_bytes().startswith(b"\x7fELF"):
-                        raise RuntimeError("Native score compiler did not emit ELF")
-                    _native_os.replace(object_path, binary_path)
-                    (cache / "kernel.cpp").write_text(source_text)
-            binary = binary_path.read_bytes()
-            loaded = utils.load_binary("native_attnres_score", binary, 0, device, "aiv")
-            if not loaded[0] or not loaded[1]:
-                raise RuntimeError("Native score binary registration failed")
-            record = dict(module=loaded[0], function=loaded[1], binary=binary,
-                          launch=env["launch"], cores=cores, path=str(binary_path))
-            _NATIVE_SCORE_CACHE[key] = record
-            return record
-        except (OSError, RuntimeError, ValueError, KeyError, AttributeError,
-                _native_subprocess.SubprocessError) as error:
-            _NATIVE_SCORE_FAILURES[key] = str(error)
-            _NATIVE_SCORE_CACHE[key] = None
-            return None
+    bitcode = _raw_bitcode(source, compiler, includes)
 
-def _native_score_on_device(values, config, eps):
-    device = values[0].device.index
-    record = _get_native_score(config["D"], values[0].dtype, device)
-    if record is None:
+    @dialect(
+        name="cann",
+        file=str(bitcode),
+        format="bitcode",
+        extern_func_name=symbol,
+        pipeline={"core": "vector", "pipe": "PIPE_V"},
+        extra_buffers=(tl.uint8, 0),
+    )
+    def ascendc_function(*args):
+        ...
+
+    return ascendc_function
+
+
+@lru_cache(maxsize=8)
+def _vector_cores(device: int) -> int:
+    properties = triton.runtime.driver.active.utils.get_device_properties(device)
+    return max(1, int(properties["num_vectorcore"]))
+
+
+@triton.jit
+def _cached_kernel(query, weight, pointers, output_weight, output,
+                   N: tl.constexpr, L: tl.constexpr, D: tl.constexpr,
+                   EPS: tl.constexpr, SCALE: tl.constexpr,
+                   RAW_IMPL: tl.constexpr, GRID_SIZE: tl.constexpr,
+                   BD: tl.constexpr, LP: tl.constexpr,
+                   AUX_WORDS: tl.constexpr):
+    raw.call(
+        RAW_IMPL,
+        [query.to(tl.uint64), weight.to(tl.uint64), pointers.to(tl.uint64),
+         output_weight.to(tl.uint64), output.to(tl.uint64),
+         tl.full((), N, tl.int64), tl.full((), L, tl.int64),
+         tl.full((), EPS, tl.float32), tl.full((), SCALE, tl.float32),
+         tl.program_id(0).to(tl.int64), tl.full((), GRID_SIZE, tl.int64),
+         tl.full((32768,), 0, tl.int32),
+         tl.full((AUX_WORDS,), 0, tl.int32)],
+        output_indices=[11, 12],
+    )
+
+
+@triton.jit
+def _raw_score_kernel(query, weight, pointers, logits,
+                  N: tl.constexpr, L: tl.constexpr, D: tl.constexpr,
+                  EPS: tl.constexpr, RAW_IMPL: tl.constexpr,
+                  GRID_SIZE: tl.constexpr, BD: tl.constexpr,
+                  LP: tl.constexpr):
+    raw.call(
+        RAW_IMPL,
+        [query.to(tl.uint64), weight.to(tl.uint64), pointers.to(tl.uint64),
+         logits.to(tl.uint64),
+         tl.full((), N, tl.int64), tl.full((), L, tl.int64),
+         tl.full((), EPS, tl.float32), tl.program_id(0).to(tl.int64),
+         tl.full((), GRID_SIZE, tl.int64),
+         tl.full((32768,), 0, tl.int32),
+         tl.full((16384,), 0, tl.int32)],
+        output_indices=[9, 10],
+    )
+
+
+def try_raw_cached(query, weight, pointers, output_weight, output,
+                   rows: int, sources: int, hidden: int, eps: float,
+                   scale: float, aligned: bool) -> bool:
+    if ((sources, rows) not in _DIRECT_SHAPES or hidden != 7168
+            or query.dtype != torch.bfloat16 or not aligned
+            or not math.isfinite(eps) or not math.isfinite(scale)):
         return False
-    args = _NativeScoreArgs(values[0].data_ptr(), values[3].data_ptr(),
-                            values[2].data_ptr(), values[6].data_ptr(),
-                            values[8], config["L"], eps)
-    # Public stream access submits pending Torch work before the raw launch.
-    stream = torch.npu.current_stream(device).npu_stream
-    blocks = min(record["cores"], config["L"] * (values[8] // _NATIVE_SCORE_ROWS))
-    status = record["launch"](record["function"], blocks, _native_ctypes.byref(args),
-                               _native_ctypes.sizeof(args), None, stream)
-    if status:
-        raise RuntimeError(f"Native AttnRes score launch failed: {status}")
+    tensors = (query, weight, pointers, output)
+    if any(tensor.data_ptr() & 31 for tensor in tensors):
+        return False
+    if output_weight is not None and output_weight.data_ptr() & 31:
+        return False
+    implementation = _raw_function("cached", sources, output_weight is not None)
+    if implementation is None:
+        return False
+    grid_size = min(rows, _vector_cores(query.device.index))
+    _launch_raw(
+        _cached_kernel, (grid_size,),
+        (query, weight, pointers, output_weight if output_weight is not None else query,
+         output, rows, sources, hidden, eps, scale, implementation, grid_size,
+         triton.next_power_of_2(hidden), triton.next_power_of_2(sources),
+         16384 if sources == 9 else 8192),
+    )
     return True
 
-def _launch_native_score(values, config, eps, residuals_aligned):
+
+def try_raw_score(values, config: dict, eps: float, aligned: bool) -> bool:
+    rows = values[8]
     hidden = config["D"]
-    if not residuals_aligned or values[8] % _NATIVE_SCORE_ROWS or hidden % _NATIVE_SCORE_COLS:
+    if (not aligned or hidden != 7168 or rows % 64 or hidden % 128
+            or values[0].dtype != torch.bfloat16 or not math.isfinite(eps)
+            or not 1.1754943508222875e-38 <= eps <= 3.4028234663852886e38):
         return False
-    # Account for the four fp32 tiles, two bf16/fp16 staging tiles, query cache,
-    # reduction workspace, row scalars and the output queue.
-    required = 20 * _NATIVE_SCORE_ROWS * _NATIVE_SCORE_COLS + 4 * hidden
-    required += 4 * _NATIVE_SCORE_SCRATCH + 12 * _NATIVE_SCORE_ROWS
-    if required > 192 * 1024 or not isinstance(eps, (float, int)):
+    if any(values[index].data_ptr() & 31 for index in (0, 2, 3, 6)):
         return False
-    if not _native_math.isfinite(eps) or not 1.1754943508222875e-38 <= eps <= 3.4028234663852886e38:
+    implementation = _raw_function("score")
+    if implementation is None:
         return False
-    if any(values[i].data_ptr() & 31 for i in (0, 2, 3, 6)):
-        return False
-    runtime = getattr(getattr(triton, "knobs", None), "runtime", None)
-    if runtime is not None and (getattr(runtime, "debug", False)
-            or getattr(getattr(runtime, "launch_enter_hook", None), "calls", None)
-            or getattr(getattr(runtime, "launch_exit_hook", None), "calls", None)):
-        return False
-    device = values[0].device.index
-    if torch.npu.current_device() != device:
-        with torch.npu.device(device):
-            return _native_score_on_device(values, config, eps)
-    return _native_score_on_device(values, config, eps)
-
-
-_NATIVE_CACHED_CACHE: dict = {}
-_NATIVE_CACHED_FAILURES: dict = {}
-_NATIVE_CACHED_LOCK = _native_threading.RLock()
-
-
-class _NativeCachedArgs(_native_ctypes.Structure):
-    _fields_ = [(name, _native_ctypes.c_uint64) for name in
-                ("query", "weight", "pointers", "output_weight", "output", "logits")]
-    _fields_ += [("rows", _native_ctypes.c_int32), ("sources", _native_ctypes.c_int32),
-                 ("eps", _native_ctypes.c_float), ("scale", _native_ctypes.c_float),
-                 ("want_logits", _native_ctypes.c_int32)]
-
-
-def _get_native_cached(hidden: int, sources: int, has_onorm: bool, dtype, device: int):
-    key = (hidden, sources, has_onorm, dtype, device)
-    with _NATIVE_CACHED_LOCK:
-        if key in _NATIVE_CACHED_CACHE:
-            return _NATIVE_CACHED_CACHE[key]
-        try:
-            env = _native_environment()
-            target = triton.runtime.driver.active.get_current_target()
-            if env is None or not str(target.arch).startswith("Ascend910B"):
-                _NATIVE_CACHED_CACHE[key] = None
-                return None
-            utils = triton.runtime.driver.active.utils
-            cores = int(utils.get_device_properties(device)["num_vectorcore"])
-            if cores <= 0:
-                raise RuntimeError("No vector-core count reported")
-            flags = ["-O2", "--cce-auto-sync=off", "-x", "cce", "--cce-aicore-only",
-                     "--cce-aicore-arch=dav-c220-vec", "-std=c++17", f"-DHD={hidden}",
-                     f"-DSOURCES={sources}", f"-DHAS_NORM={int(has_onorm)}",
-                     f"-DKEEP_QUERY={int(sources < 9)}"]
-            if dtype == torch.float16:
-                flags.append("-DINPUT_HALF=1")
-            for path in (env["include"], env["include"] / "interface", env["include"] / "impl"):
-                flags += ["-I", str(path)]
-            source_path = _NativePath(__file__).with_name("native_cached.cpp")
-            source_text = source_path.read_text()
-            payload = _native_json.dumps([source_text, env["compiler"], env["version"],
-                                          env["header_stamp"], env["loader_hash"], flags])
-            digest = _native_hashlib.sha256(payload.encode()).hexdigest()
-            cache = _NativePath(_native_os.environ.get("TRITON_CACHE_DIR",
-                                str(_NativePath.home() / ".triton/cache"))) / "attnres_cached" / digest
-            cache.mkdir(parents=True, exist_ok=True)
-            binary_path = cache / "kernel.o"
-            if not binary_path.is_file():
-                with _native_tempfile.TemporaryDirectory(dir=cache) as temporary:
-                    object_path = _NativePath(temporary) / "kernel.o"
-                    build = _native_subprocess.run([env["compiler"], *flags, str(source_path),
-                                                    "-c", "-o", str(object_path)],
-                                                   capture_output=True, text=True, timeout=180)
-                    if build.returncode or not object_path.is_file():
-                        raise RuntimeError("Native cached compilation failed: " + build.stderr)
-                    if not object_path.read_bytes().startswith(b"\x7fELF"):
-                        raise RuntimeError("Native cached compiler did not emit ELF")
-                    _native_os.replace(object_path, binary_path)
-                    (cache / "kernel.cpp").write_text(source_text)
-            binary = binary_path.read_bytes()
-            loaded = utils.load_binary("native_attnres_cached", binary, 0, device, "aiv")
-            if not loaded[0] or not loaded[1]:
-                raise RuntimeError("Native cached binary registration failed")
-            record = dict(module=loaded[0], function=loaded[1], binary=binary,
-                          launch=env["launch"], cores=cores, path=str(binary_path))
-            _NATIVE_CACHED_CACHE[key] = record
-            return record
-        except (OSError, RuntimeError, ValueError, KeyError, AttributeError,
-                _native_subprocess.SubprocessError) as error:
-            _NATIVE_CACHED_FAILURES[key] = str(error)
-            _NATIVE_CACHED_CACHE[key] = None
-            return None
-
-
-def _launch_native_cached(query, weight, pointers, output_weight, output,
-                          rows: int, sources: int, hidden: int, eps: float,
-                          scale: float, aligned: bool) -> bool:
-    has_onorm = output_weight is not None
-    supported_shape = ((sources == 2 and rows == 1)
-                       or (sources == 5 and rows in (128, 1024))
-                       or (sources == 9 and rows == 128))
-    if (not supported_shape
-            or hidden != 7168 or query.dtype != torch.bfloat16
-            or not aligned or not _native_math.isfinite(eps)
-            or not _native_math.isfinite(scale)):
-        return False
-    if any(t.data_ptr() & 31 for t in (query, weight, pointers, output)):
-        return False
-    if has_onorm and output_weight.data_ptr() & 31:
-        return False
-    runtime = getattr(getattr(triton, "knobs", None), "runtime", None)
-    if runtime is not None and (getattr(runtime, "debug", False)
-            or getattr(getattr(runtime, "launch_enter_hook", None), "calls", None)
-            or getattr(getattr(runtime, "launch_exit_hook", None), "calls", None)):
-        return False
-    device = query.device.index
-    def submit():
-        record = _get_native_cached(hidden, sources, has_onorm, query.dtype, device)
-        if record is None:
-            return False
-        args = _NativeCachedArgs(query.data_ptr(), weight.data_ptr(), pointers.data_ptr(),
-                                 output_weight.data_ptr() if has_onorm else 0,
-                                 output.data_ptr(), 0, rows, sources, eps, scale, 0)
-        stream = (_sync_raw_stream(device) if _sync_raw_stream is not None
-                  else torch.npu.current_stream(device).npu_stream)
-        status = record["launch"](record["function"], min(record["cores"], rows),
-                                   _native_ctypes.byref(args), _native_ctypes.sizeof(args),
-                                   None, stream)
-        if status:
-            raise RuntimeError(f"Native cached AttnRes launch failed: {status}")
-        return True
-    if torch.npu.current_device() != device:
-        with torch.npu.device(device):
-            return submit()
-    return submit()
+    jobs = config["L"] * triton.cdiv(rows, 64)
+    grid_size = min(jobs, _vector_cores(values[0].device.index))
+    _launch_raw(
+        _raw_score_kernel, (grid_size,),
+        (values[0], values[3], values[2], values[6],
+         rows, config["L"], hidden, eps, implementation, grid_size,
+         triton.next_power_of_2(hidden), triton.next_power_of_2(config["L"])),
+    )
+    return True
 
 
 @triton.jit
@@ -811,7 +716,7 @@ def fused_attnres(
         )
 
     output = torch.empty_like(flat_residuals[0])
-    if (num_rows and not return_weights and _launch_native_cached(
+    if (num_rows and not return_weights and try_raw_cached(
             _flat_1d(query), _flat_1d(rms_weight), residual_ptrs,
             None if output_rms_weight is None else _flat_1d(output_rms_weight),
             output, num_rows, len(residuals), hidden_size, rms_eps, scale,
@@ -827,10 +732,7 @@ def fused_attnres(
         logit = lse = None
 
     if num_rows > 0:
-        bd = _BD_CACHE.get(hidden_size)
-        if bd is None:
-            bd = triton.next_power_of_2(hidden_size)
-            _BD_CACHE[hidden_size] = bd
+        bd = triton.next_power_of_2(hidden_size)
         values = [
             _flat_1d(query),
             flat_residuals[0],
@@ -867,7 +769,7 @@ def fused_attnres(
                 residuals_aligned=all((tensor.data_ptr() & 31) == 0 for tensor in flat_residuals),
             )
         else:
-            _cached_launch(_fused_attnres_fwd_kernel, (num_rows,), values, tuple(constexprs.values()))
+            _fused_attnres_fwd_kernel[(num_rows,)](*values, *constexprs.values())
 
     if output.shape != output_shape:
         output = output.view(output_shape)

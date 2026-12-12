@@ -3,6 +3,14 @@
 
 #include "kernel_operator.h"
 using namespace AscendC;
+
+template <typename T, int Dim> struct memref_t {
+    T *allocated;
+    T *aligned;
+    int64_t offset;
+    int64_t sizes[Dim];
+    int64_t strides[Dim];
+};
 #ifndef HD
 #define HD 7168
 #endif
@@ -25,6 +33,17 @@ constexpr int LP=next_power(SOURCES),SLOTS=LP*8;
 constexpr int WORK=((HD/8+63)/64)*64;
 constexpr int CACHE_SOURCES=SOURCES<2?2:SOURCES;
 constexpr int ROW_POWER=next_power(HD)==HD?HD:next_power(HD)/2;
+template <typename T>
+__aicore__ __attribute__((always_inline)) LocalTensor<T> local_at(__ubuf__ int32_t *scratch,
+                                   uint32_t offset, uint32_t count) {
+    TBuffAddr addr{};
+    addr.bufferAddr = static_cast<uint32_t>(reinterpret_cast<uint64_t>(scratch)) + offset;
+    addr.dataLen = count * sizeof(T);
+    addr.logicPos = static_cast<uint8_t>(TPosition::VECCALC);
+    LocalTensor<T> tensor;
+    tensor.SetAddr(addr);
+    return tensor;
+}
 __aicore__ void reduce_full(LocalTensor<float> dst,LocalTensor<float> src,
                            LocalTensor<float> work,LocalTensor<float> groups){
     // First sum each 32-byte block, then combine 64-block groups.
@@ -44,34 +63,56 @@ __aicore__ void inverse_rms(LocalTensor<float> variance,LocalTensor<float> tempo
         Mul(variance,variance,temporary[count],count);PipeBarrier<PIPE_V>();
     }
 }
-extern "C" __global__ __aicore__ void native_attnres_cached(
+__aicore__ __attribute__((always_inline)) void native_attnres_cached_impl(
     GM_ADDR query,GM_ADDR weight,GM_ADDR pointers,GM_ADDR output_weight,
-    GM_ADDR output,GM_ADDR logits,int N,int L,float eps,float scale,int want_logits){
+    GM_ADDR output,GM_ADDR logits,int N,int L,float eps,float scale,int want_logits,
+    int block_id,int grid_size,__ubuf__ int32_t *scratch,
+    __ubuf__ int32_t *aux_scratch){
     if(L!=SOURCES)return;
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> cache_buf,product_buf,temp_buf,variance_buf,dot_buf,
-        work_buf,groups_buf,softmax_buf,small_buf;
-    pipe.InitBuffer(cache_buf,CACHE_SOURCES*HD*sizeof(InputType));
-    pipe.InitBuffer(product_buf,HD*sizeof(float));
-    pipe.InitBuffer(temp_buf,HD*sizeof(float));
-    pipe.InitBuffer(variance_buf,SLOTS*sizeof(float));
-    pipe.InitBuffer(dot_buf,SLOTS*sizeof(float));
-    pipe.InitBuffer(work_buf,WORK*sizeof(float));
-    pipe.InitBuffer(groups_buf,32*sizeof(float));
-    pipe.InitBuffer(softmax_buf,LP*sizeof(float));
-    pipe.InitBuffer(small_buf,32*sizeof(float));
-#if KEEP_QUERY
-    TBuf<TPosition::VECCALC> accumulator_buf;
-    pipe.InitBuffer(accumulator_buf,HD*sizeof(float));
-    auto acc=accumulator_buf.Get<float>();
+    constexpr uint32_t cache_bytes = CACHE_SOURCES * HD * sizeof(InputType);
+    constexpr uint32_t vector_bytes = HD * sizeof(float);
+    constexpr uint32_t slot_bytes = SLOTS * sizeof(float);
+    constexpr uint32_t work_bytes = WORK * sizeof(float);
+    constexpr uint32_t group_bytes = 32 * sizeof(float);
+    constexpr uint32_t score_bytes = ((LP * sizeof(float) + 31) / 32) * 32;
+    auto cached = local_at<InputType>(scratch, 0, CACHE_SOURCES * HD);
+#if SOURCES == 9
+    auto product = local_at<float>(aux_scratch, 0, HD);
+    auto temp = local_at<float>(aux_scratch, vector_bytes, HD);
+    constexpr uint32_t main_base = 2 * vector_bytes;
+    auto variance = local_at<float>(aux_scratch, main_base, SLOTS);
+    auto dots = local_at<float>(aux_scratch, main_base + slot_bytes, SLOTS);
+    auto work = local_at<float>(aux_scratch, main_base + 2 * slot_bytes, WORK);
+    constexpr uint32_t tail_base = main_base + 2 * slot_bytes + work_bytes;
+    auto groups = local_at<float>(aux_scratch, tail_base, 32);
+    auto scores = local_at<float>(aux_scratch, tail_base + group_bytes, LP);
+    auto small = local_at<float>(aux_scratch, tail_base + group_bytes + score_bytes, 32);
+    auto variance_bits = local_at<uint32_t>(aux_scratch, vector_bytes, HD);
+    auto acc = product;
 #else
-    auto acc=product_buf.Get<float>();
+    auto product = local_at<float>(scratch, cache_bytes, HD);
+    auto temp = local_at<float>(scratch, cache_bytes + vector_bytes, HD);
+    auto variance = local_at<float>(scratch, cache_bytes + 2 * vector_bytes, SLOTS);
+    auto dots = local_at<float>(scratch, cache_bytes + 2 * vector_bytes + slot_bytes, SLOTS);
+#if SOURCES == 5
+    auto work = local_at<float>(aux_scratch, 0, WORK);
+    constexpr uint32_t tail_base = cache_bytes + 2 * vector_bytes + 2 * slot_bytes;
+#else
+    auto work = local_at<float>(scratch, cache_bytes + 2 * vector_bytes + 2 * slot_bytes, WORK);
+    constexpr uint32_t tail_base = cache_bytes + 2 * vector_bytes + 2 * slot_bytes + work_bytes;
 #endif
-    auto cached=cache_buf.Get<InputType>();auto product=product_buf.Get<float>();
-    auto temp=temp_buf.Get<float>();auto variance=variance_buf.Get<float>();
-    auto dots=dot_buf.Get<float>();auto work=work_buf.Get<float>();
-    auto groups=groups_buf.Get<float>();auto scores=softmax_buf.Get<float>();
-    auto small=small_buf.Get<float>();
+    auto groups = local_at<float>(scratch, tail_base, 32);
+    auto scores = local_at<float>(scratch, tail_base + group_bytes, LP);
+    auto small = local_at<float>(scratch, tail_base + group_bytes + score_bytes, 32);
+    auto variance_bits = local_at<uint32_t>(scratch, cache_bytes + vector_bytes, HD);
+#if SOURCES == 5
+    auto acc = local_at<float>(aux_scratch, work_bytes, HD);
+#elif KEEP_QUERY
+    auto acc = local_at<float>(scratch, tail_base + group_bytes + score_bytes + group_bytes, HD);
+#else
+    auto acc = product;
+#endif
+#endif
     GlobalTensor<InputType> q,w,residual,norm,out;
     GlobalTensor<uint64_t> table;GlobalTensor<float> logit_out;
     q.SetGlobalBuffer((__gm__ InputType*)query);w.SetGlobalBuffer((__gm__ InputType*)weight);
@@ -86,7 +127,7 @@ extern "C" __global__ __aicore__ void native_attnres_cached(
     Cast(temp,cached[HD],RoundMode::CAST_NONE,HD);PipeBarrier<PIPE_V>();
     Mul(product,product,temp,HD);PipeBarrier<PIPE_ALL>();
 #endif
-    for(int row=GetBlockIdx();row<N;row+=GetBlockNum()*GetTaskRatio()){
+    for(int row=block_id;row<N;row+=grid_size){
 #if !KEEP_QUERY
         DataCopy(cached,q,HD);DataCopy(cached[HD],w,HD);PipeBarrier<PIPE_ALL>();
         Cast(product,cached,RoundMode::CAST_NONE,HD);
@@ -120,7 +161,7 @@ extern "C" __global__ __aicore__ void native_attnres_cached(
         Muls(variance,variance,1.f/HD,SLOTS);PipeBarrier<PIPE_V>();
         Adds(variance,variance,eps,SLOTS);PipeBarrier<PIPE_V>();
         inverse_rms(variance,temp,SLOTS);PipeBarrier<PIPE_ALL>();
-        auto variance_bits=temp_buf.Get<uint32_t>();bool infinity=false;
+        bool infinity=false;
         for(int source=0;source<SOURCES;++source){
             if(variance_bits.GetValue(source*8)==0x7f800000u){variance.SetValue(source*8,0.f);infinity=true;}
         }
@@ -165,4 +206,18 @@ extern "C" __global__ __aicore__ void native_attnres_cached(
         Cast(cached,acc,RoundMode::CAST_RINT,HD);PipeBarrier<PIPE_ALL>();
         DataCopy(out[row*HD],cached,HD);PipeBarrier<PIPE_ALL>();
     }
+}
+
+extern "C" __aicore__ __attribute__((always_inline)) void _mlir_ciface_native_attnres_cached(
+    uint64_t query, uint64_t weight, uint64_t pointers,
+    uint64_t output_weight, uint64_t output,
+    int64_t N, int64_t L, float eps, float scale,
+    int64_t block_id, int64_t grid_size,
+    memref_t<__ubuf__ int32_t, 1> *status,
+    memref_t<__ubuf__ int32_t, 1> *aux) {
+    native_attnres_cached_impl(
+        (GM_ADDR)query, (GM_ADDR)weight, (GM_ADDR)pointers,
+        (GM_ADDR)output_weight, (GM_ADDR)output, (GM_ADDR)output,
+        (int)N, (int)L, eps, scale, 0,
+        (int)block_id, (int)grid_size, status->aligned, aux->aligned);
 }
