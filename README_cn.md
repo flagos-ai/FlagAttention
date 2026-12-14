@@ -98,7 +98,7 @@ FlagAttention 是一个使用 [Triton](https://github.com/triton-lang/triton) �
 | `_hygon` | `cuda` | MiniMax M3、SageAttention、NSA、GLA、KDA、AttnRes，以及私有的 `mla` 算子族 |
 | `_mthreads` | `musa` | MiniMax M3、SageAttention、NSA、GLA、KDA、GDN2、MoBA |
 | `_enflame` | `gcu` | MiniMax M3、SageAttention、NSA、GLA、KDA、GDN2、AttnRes、Parallax |
-| `_ascend` | `npu` | Gated Delta Rule、Parallax、GDN2、SageAttention、Log-Linear Attention |
+| `_ascend` | `npu` | Gated Delta Rule、Parallax、GDN2、SageAttention、Log-Linear Attention、InfLLM-V2 |
 | `_thead` | `cuda` | MiniMax M3、Wall Attention |
 | `_iluvatar` | `cuda` | 尚未声明覆盖 |
 
@@ -324,6 +324,7 @@ GLA、GDN2 和 KDA 使用 sequence-first `[B,T,H,D]`。Gated Delta Rule 默认 `
 ### 其他稀疏与融合算子
 
 - [`infllmv2_attention`](./src/flag_attn/infllmv2) 默认执行连续 packed 因果 prefill，`stage="decode"` 时执行变长 decode。Prefill 接收 packed 的 `q/k/v` 以及 `cu_seqlens_q`、`cu_seqlens_k` 和两个最大长度；每个 Q 序列都是其 KV 序列的后缀，因此 KV 必须包含已缓存前缀和当前 chunk。块选择参数位于 `InfLLMV2Config`，目前仅支持因果模式。梯度可以回传到传入的所有 Q/K/V。该算子不执行 paged cache 或原地 cache 更新。
+  Ascend 在原生 Triton-Ascend 3.6.0.post2 上支持 FP16 和 BF16 的 packed 因果 prefill、反向和 decode。请在当前 NPU 上使用从零开始、非递减且终点等于 packed 总 token 数的 int32 偏移。softmax scale 必须有限。公开入口会将非连续输入转为连续张量。稀疏选块支持不超过 2048 的二次幂 TopK 和不超过 4096 个 KV 块。满足条件的 dense 和 sparse 推理按各序列的真实 KV 长度分配临时 CANN 页面。其他推理形状、超出 [-1, 1] 的 scale 以及训练均使用原生内核。Eager decode 仅读取一次 packed KV 偏移，并从 batch 形状推导查询长度。图捕获支持长度精确的单序列 dense 推理。回放按形状寻址，偏移非法时产生 NaN。超过 128 个查询时，反向使用 FP32 原子累加。反向在编译前拒绝 `max(16, next_pow2(block_size)) * next_pow2(head_dim) > 8192` 的 tile，例如 block size 96 且 head dimension 128。前向 K/V tile 上限为 `block_size * next_pow2(head_dim) <= 16384`；`block_size` 必须是正二次幂且为 `k1_stride` 的整数倍，不支持的值会在公开入口、任何分配或发射之前被拒绝。prefill、decode 与反向要求 query tile 至多 4096 个元素，即 `max(16, next_pow2(Hq/Hkv)) * next_pow2(head_dim) <= 4096`，且每个 KV head 至多对应 32 个查询 head。稀疏选块支持的最大 head dimension 为 128；dense 路径在 16 行 tile 下接受 256。更大的比例或 tile 会在公开入口、任何发射之前被拒绝。
 - [`parallel_moba`](./src/flag_attn/FLA/moba/parallel.py) 是面向 packed `[seqlen, heads, head_dim]` 张量的因果变长 MoBA，接收 `cu_seqlens`、`max_seqlen`、`moba_chunk_size` 和 `moba_topk`。`moba_topk` 包含当前因果 chunk，与 FlashMoBA 一致。支持 MHA/GQA/MQA、最大 256 的 head dimension 以及最大 64 的 top-k。推理路径有意跳过对依赖具体数值的元数据的 host 侧校验，autograd 路径仍保留该校验。
 - [`hy3_attention`](./src/flag_attn/hpc_ops_attention) 提供 FP8 paged 块稀疏 prefill（`stage="prefill"`）以及由 `variant=` 选择的六种 decode 实现：`bf16_static`、`bf16_dynamic`、`fp8_qk_static`、`fp8_qk_dynamic`、`fp8_kv_static`、`fp8_kv_dynamic`。其中 `qk` 表示逐 token 量化 Q/K 并逐 head 量化 V，`kv` 表示逐 token 量化 Q 并逐 tensor 量化 K/V；`static` 与 `dynamic` 选择调度策略。Decode 会原样转发 `(inputs, workspace)`；通过 `flag_attn.hy3_attention_prepare(inputs, variant=...)` 准备 workspace，输入类型由顶层 `flag_attn.Hy3StaticBF16Inputs`、`flag_attn.Hy3DynamicBF16Inputs` 和 `flag_attn.Hy3FP8DecodeInputs` 提供。运行时自动选择可用的后端实现。通用内核使用标准 Triton，包括 E4M3 软件转换；NVIDIA Hopper 特化内核位于 `runtime/backend/_nvidia/hopper/hpc_ops_attention`。启动 Python 前设置 `FLAG_ATTN_FORCE_GENERIC=1`，即可使用相同顶层 API 和 `pytest -m hy3_attention` 验证通用实现。该算子族要求 PyTorch 2.7.0。
 - [`inkling_fa4_rel_attention`](./src/flag_attn/inkling_fa4) 是仅用于推理的 paged varlen 注意力，并叠加相对位置 logits，参数与同名 vLLM 算子一致。Cache 使用 `[num_blocks, block_size, num_kv_heads, head_dim]` 布局。`backend=` 接受 `"auto"`（默认）、`"triton"` 或 `"tle"`，环境变量 `INKLING_FA4_BACKEND` 可做同样选择；auto 优先使用 TLE，当 TLE 不可用或布局不支持时回落到 Triton。
