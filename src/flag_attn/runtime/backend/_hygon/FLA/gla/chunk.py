@@ -32,15 +32,6 @@ def exp2(x):
     return tl.math.exp2(x.to(tl.float32))
 
 
-_GLA_B4_D512_A_INTER_CONFIG = triton.Config({"BK": 64}, num_warps=4, num_stages=2)
-
-
-def _prune_gla_A_inter_configs(configs, named_args, **kwargs):
-    if kwargs.get("USE_B4_D512_CONFIG", named_args.get("USE_B4_D512_CONFIG", False)):
-        return [_GLA_B4_D512_A_INTER_CONFIG]
-    return configs
-
-
 @triton.heuristics(
     {
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
@@ -48,8 +39,7 @@ def _prune_gla_A_inter_configs(configs, named_args, **kwargs):
 )
 @triton.autotune(
     configs=get_tuned_config("chunk_gla_fwd_A_kernel_intra_sub_inter"),
-    key=["BC", "USE_B4_D512_CONFIG"],
-    prune_configs_by={"early_config_prune": _prune_gla_A_inter_configs},
+    key=["BC"],
     **autotune_cache_kwargs(),
 )
 @triton.jit(do_not_specialize=["T"])
@@ -70,7 +60,6 @@ def chunk_gla_fwd_A_kernel_intra_sub_inter(
     NC: tl.constexpr,
     TRIANGULAR: tl.constexpr,
     IS_VARLEN: tl.constexpr,
-    USE_B4_D512_CONFIG: tl.constexpr = False,
 ):
     i_t, i_c, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_b, i_h = i_bh // H, i_bh % H
@@ -1434,7 +1423,6 @@ def chunk_gla_fwd_intra_gk(
             BC=BC,
             NC=NC,
             TRIANGULAR=True,
-            USE_B4_D512_CONFIG=qbar is not None and K == 512 and (B, T, H) == (4, 1024, 8),
         )
 
     grid = (NT, NC, B * H)
@@ -1521,8 +1509,13 @@ def chunk_gla_fwd_o_gk(
 
     o = torch.empty_like(v)
 
-    # Neighboring workgroups read neighboring heads in the dense D128 path.
-    head_first = tune_wide_output and K == V == 128 and cu_seqlens is None
+    # Schedule neighboring heads together when a single value tile owns the output.
+    head_first = (
+        tune_wide_output
+        and cu_seqlens is None
+        and K == V
+        and (V == 128 or (V == 256 and q_pretransformed))
+    )
 
     def grid(meta):
         value_tiles = triton.cdiv(V, meta["BV"])
@@ -1823,7 +1816,17 @@ def chunk_gla_fwd(
     # The dense D128 output tiles spill on FlagTree gfx936 when both
     # contractions are fused. Materialize BF16 A and keep the FP32 dot.
     use_staged_output = fuse_intra and v.shape[-1] == 128
-    if use_fused_h_cumsum and not tune_wide_gla:
+    # A small batch-head grid benefits from preparing gate/key tiles in
+    # parallel across chunks before starting the sequential state scan.
+    preprocess_d128 = (
+        use_fused_h_cumsum
+        and use_staged_output
+        and chunk_size == 64
+        and k.shape[1] % chunk_size == 0
+        and k.shape[0] * k.shape[2]
+        < torch.cuda.get_device_properties(k.device).multi_processor_count
+    )
+    if use_fused_h_cumsum and not (tune_wide_gla or preprocess_d128):
         g_cumsum, h = chunk_fwd_h_fused_cumsum(
             k=k,
             v=v,
@@ -1832,8 +1835,9 @@ def chunk_gla_fwd(
         )
         ht = None
     else:
+        preprocess_k = reuse_gated_k or preprocess_d128
         k_for_state = k
-        if reuse_gated_k:
+        if preprocess_k:
             g_cumsum, k_for_state = chunk_local_cumsum_kbar(k, g, scale=RCP_LN2)
         elif g_cumsum is None:
             g_cumsum = chunk_local_cumsum(
@@ -1855,8 +1859,8 @@ def chunk_gla_fwd(
             chunk_size=chunk_size,
             states_in_fp32=False,
             state_v_first=state_v_first,
-            tune_wide_gla=tune_wide_gla,
-            k_pretransformed=reuse_gated_k,
+            tune_wide_gla=tune_wide_gla or preprocess_d128,
+            k_pretransformed=preprocess_k,
         )
         del k_for_state
 

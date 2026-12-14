@@ -683,12 +683,12 @@ def chunk_fwd_h(
         and not state_v_first
         and not states_in_fp32
         and cu_seqlens is None
-        and V >= 256
+        and (V >= 256 or (V == 128 and tune_wide_gla and k_pretransformed))
     )
 
     if use_v2:
         # A wider V group and one pipeline stage reduce the split scan time on BW1000.
-        BV = 128 if tune_wide_gla else 64
+        BV = 128 if tune_wide_gla and V >= 256 else 64
         launch_options = (
             {"num_warps": 4, "num_stages": 1} if tune_wide_gla else {}
         )
@@ -766,15 +766,7 @@ def chunk_fwd_h_fused_cumsum(
         # it preserves occupancy while parallelizing the long K reduction.
         BK, BV, num_warps = 32, 64, 8
     else:
-        # These aligned BF16 shapes benefit from scanning 64 state rows
-        # per program with the same two 64-column V tiles.
-        use_wide_k = (
-            K == V == 128
-            and BT == 64
-            and (B, T, H) in ((4, 2048, 16), (4, 4096, 64))
-            and k.dtype == v.dtype == g.dtype == torch.bfloat16
-        )
-        BK, BV, num_warps = 64 if use_wide_k else 32, 64, 4
+        BK, BV, num_warps = 32, 64, 4
     NT = triton.cdiv(T, BT)
     h = k.new_empty(B, NT, H, K, V)
     gk_out = torch.empty_like(g, dtype=torch.float)
