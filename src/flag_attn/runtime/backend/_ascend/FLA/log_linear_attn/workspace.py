@@ -5,6 +5,7 @@
 
 import triton
 import triton.language as tl
+import triton.experimental.tle as tle
 
 
 @triton.jit
@@ -15,20 +16,21 @@ def _local_qk(
     T: tl.constexpr,
     K: tl.constexpr,
     NT: tl.constexpr,
-    NK: tl.constexpr,
+    KEY_TILES: tl.constexpr,
     WORK: tl.constexpr,
     GRID: tl.constexpr,
 ):
     lanes = tl.arange(0, 64)
     for work_index in range(tl.program_id(0), WORK, GRID):
         pid = work_index.to(tl.int64)
-        batch = pid // (NT * NK)
-        chunk = (pid // NK) % NT
-        key_tile = pid % NK
+        batch = pid // NT
+        chunk = pid % NT
         tokens = chunk * 64 + lanes
-        keys = key_tile * 64 + lanes
-        offsets = (batch * T + tokens[:, None]) * K + keys[None, :]
-        score = tl.dot(tl.load(q + offsets), tl.trans(tl.load(k + offsets)))
+        score = tl.zeros((64, 64), dtype=tl.float32)
+        for key_tile in tl.static_range(KEY_TILES):
+            keys = key_tile * 64 + lanes
+            offsets = (batch * T + tokens[:, None]) * K + keys[None, :]
+            score = tl.dot(tl.load(q + offsets), tl.trans(tl.load(k + offsets)), acc=score)
         tl.store(raw + pid * 4096 + lanes[:, None] * 64 + lanes[None, :], score)
 
 
@@ -41,9 +43,7 @@ def _local_weight_qk(
     weights,
     T: tl.constexpr,
     H: tl.constexpr,
-    L: tl.constexpr,
     NT: tl.constexpr,
-    NK: tl.constexpr,
     WORK: tl.constexpr,
     GRID: tl.constexpr,
 ):
@@ -51,18 +51,25 @@ def _local_weight_qk(
     row = lanes[:, None]
     col = lanes[None, :]
     tile_offsets = row * 64 + col
-    level = tl.load(lut + tile_offsets)
+    # Stage the invariant topology once per program. Only the lower triangle is live.
+    lut_ub = tle.dsa.alloc([64, 64], dtype=tl.int32, mem_addr_space=tle.dsa.ascend.UB)
+    tle.dsa.copy(lut + tile_offsets, lut_ub, [64, 64])
+    level = tle.dsa.to_tensor(lut_ub)
     for work_index in range(tl.program_id(0), WORK, GRID):
         pid = work_index.to(tl.int64)
-        batch = pid // (NT * H * NK)
-        chunk = (pid // (H * NK)) % NT
-        head = (pid // NK) % H
-        key_tile = pid % NK
+        batch = pid // (NT * H)
+        chunk = (pid // H) % NT
+        head = pid % H
         token_heads = (batch * T + chunk * 64 + lanes) * H + head
         gate = tl.load(g + token_heads)
-        scale = tl.load(scales + token_heads[:, None] * L + level)
+        # Each of the seven loads reads a contiguous vector, independent of the LUT.
+        base = ((batch * NT + chunk) * H + head) * (7 * 64)
+        scale = tl.zeros((64, 64), dtype=tl.float32)
+        for layer in tl.static_range(7):
+            row_scale = tl.load(scales + base + layer * 64 + lanes).to(tl.float32)
+            scale = tl.where(level == layer, row_scale[:, None], scale)
         weight = tl.exp(gate[:, None] - gate[None, :]) * scale
-        raw_pid = (batch * NT + chunk) * NK + key_tile
+        raw_pid = batch * NT + chunk
         score = tl.load(raw + raw_pid * 4096 + tile_offsets) * weight
         tl.store(weights + pid * 4096 + tile_offsets, tl.where(row >= col, score, 0.0))
 
@@ -109,20 +116,22 @@ def _local_product(
     K: tl.constexpr,
     V: tl.constexpr,
     NT: tl.constexpr,
-    NK: tl.constexpr,
+    STATE_KEY_TILES: tl.constexpr,
     NV: tl.constexpr,
     STATE: tl.constexpr,
     WORK: tl.constexpr,
     GRID: tl.constexpr,
 ):
+    key_count: tl.constexpr = STATE_KEY_TILES if STATE else 1
     lanes = tl.arange(0, 64)
     for work_index in range(tl.program_id(0), WORK, GRID):
         pid = work_index.to(tl.int64)
         score_pid = pid // NV
-        batch = score_pid // (NT * H * NK)
-        chunk = (score_pid // (H * NK)) % NT
-        head = (score_pid // NK) % H
-        key_tile = score_pid % NK
+        # Only a state tile has a key-row coordinate. W @ V owns its full reduction.
+        batch = score_pid // (NT * H * key_count)
+        chunk = (score_pid // (H * key_count)) % NT
+        head = (score_pid // key_count) % H
+        key_tile = score_pid % key_count
         value_tile = pid % NV
         tokens = batch * T + chunk * 64 + lanes
         token_heads = tokens * H + head
@@ -133,7 +142,7 @@ def _local_product(
             dst_rows = (((batch * NT + chunk) * H + head) * K + keys) * V
         else:
             a = tl.load(lhs + score_pid * 4096 + lanes[:, None] * 64 + lanes[None, :])
-            dst_rows = (token_heads * NK + key_tile) * V
+            dst_rows = token_heads * V
         b = tl.load(rhs + token_heads[:, None] * V + values[None, :])
         tl.store(dst + dst_rows[:, None] + values[None, :], tl.dot(a, b))
 
@@ -167,16 +176,18 @@ def _inter_query(
         pid = work_index.to(tl.int64)
         active = pid % active_count
         batch_head = (pid // active_count) % BH
-        key_tile = pid // (active_count * BH)
         chunk = _active_chunk(active, LEVEL)
         tokens = (batch_head // H) * T + chunk * 64 + lanes
         token_heads = tokens * H + batch_head % H
         gate = tl.load(g + token_heads)
         scale = tl.load(scales + token_heads * L + 7 + LEVEL).to(tl.float32)
         decay = tl.load(decays + (LEVEL * BH + batch_head) * NT + chunk)
-        queried = tl.load(q + tokens[:, None] * K + key_tile * 64 + lanes[None, :]).to(tl.float32)
-        dst_offsets = pid * 4096 + lanes[:, None] * 64 + lanes[None, :]
-        tl.store(dst + dst_offsets, queried * (scale * tl.exp(gate + decay))[:, None])
+        alpha = scale * tl.exp(gate + decay)
+        for key_tile in tl.static_range(K // 64):
+            keys = key_tile * 64 + lanes
+            queried = tl.load(q + tokens[:, None] * K + keys[None, :]).to(tl.float32)
+            dst_offsets = (pid * (K // 64) + key_tile) * 4096 + lanes[:, None] * 64 + lanes[None, :]
+            tl.store(dst + dst_offsets, queried * alpha[:, None])
 
 
 @triton.jit
@@ -204,18 +215,20 @@ def _inter_dot(
         active = pid % count
         batch_head = (pid // count) % BH
         tile = pid // (count * BH)
-        key_tile = tile // NV
         value_tile = tile % NV
         chunk = _active_chunk(active, LEVEL)
         node = chunk // width - 1
-        state = (batch_head // H * nodes + node) * H + batch_head % H
-        base = tl.full((), 2 * (NT - nodes) * BH * K * V, tl.int64)
-        keys = key_tile * 64 + lanes
+        compact = NT - nodes + node // 2
+        state = (batch_head // H * (NT - 1) + compact) * H + batch_head % H
         values = value_tile * 64 + lanes
-        q_pid = (key_tile * BH + batch_head) * count + active
-        a = tl.load(query + q_pid * 4096 + tile_offsets)
-        b = tl.load(states + base + (state * K + keys[:, None]) * V + values[None, :])
-        tl.store(contribution + pid * 4096 + tile_offsets, tl.dot(a, b))
+        acc = tl.zeros((64, 64), dtype=tl.float32)
+        for key_tile in tl.static_range(K // 64):
+            keys = key_tile * 64 + lanes
+            q_pid = (batch_head * count + active) * (K // 64) + key_tile
+            a = tl.load(query + q_pid * 4096 + tile_offsets)
+            b = tl.load(states + (state * K + keys[:, None]) * V + values[None, :])
+            acc = tl.dot(a, b, acc=acc)
+        tl.store(contribution + pid * 4096 + tile_offsets, acc)
 
 
 @triton.jit
