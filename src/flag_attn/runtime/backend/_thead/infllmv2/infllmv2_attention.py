@@ -1,19 +1,27 @@
 # Copyright 2026 FlagOS Contributors
-# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """InfLLM-V2 packed prefill and decode dispatch."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import torch
 
+import flag_attn
 from flag_attn import runtime
 
 from .forward import compress_k, pool_scores, select_blocks, sparse_attention, stage1
-
-if TYPE_CHECKING:
-    from flag_attn.infllmv2.operator import InfLLMV2Config
 
 
 def _validate_packed_inputs(
@@ -27,6 +35,8 @@ def _validate_packed_inputs(
 ) -> None:
     if q.ndim != 3 or k.ndim != 3 or v.ndim != 3 or k.shape != v.shape:
         raise ValueError("q, k and v must use packed [tokens, heads, head_dim] layout")
+    if q.shape[1] == 0 or k.shape[1] == 0:
+        raise ValueError("Q and KV head counts must be positive")
     if q.shape[-1] != k.shape[-1] or q.shape[1] % k.shape[1]:
         raise ValueError("Q/K/V head dimensions must match and Hq must be divisible by Hkv")
     if q.dtype != k.dtype or q.dtype != v.dtype:
@@ -53,29 +63,65 @@ def _run_sparse_pipeline(
     cu_seqlens_k: torch.Tensor,
     max_seqlen_q: int,
     max_seqlen_k: int,
-    config: InfLLMV2Config,
+    config: flag_attn.InfLLMV2Config,
     softmax_scale: float | None,
 ) -> torch.Tensor:
     # Top-k selection is discrete. Gradients flow through Stage-2 Q/K/V only.
     with torch.no_grad():
-        k1, cu_k1 = compress_k(k, cu_seqlens_k, config.k1_kernel_size, config.k1_stride)
-        k2, cu_k2 = compress_k(k, cu_seqlens_k, config.k2_kernel_size, config.k2_stride)
+        k1, cu_k1 = compress_k(k, cu_seqlens_k, config.k1_kernel_size, config.k1_stride, max_seqlen_k)
+        k2, cu_k2 = compress_k(k, cu_seqlens_k, config.k2_kernel_size, config.k2_stride, max_seqlen_k)
+        max_k1 = max(0, (max_seqlen_k - config.k1_kernel_size) // config.k1_stride + 1)
         token_score = stage1(
-            q, k1, k2, cu_seqlens_q, cu_k1, cu_k2, max_seqlen_q,
-            config.k1_stride, config.k2_stride, softmax_scale, config.causal, cu_seqlens_k,
+            q,
+            k1,
+            k2,
+            cu_seqlens_q,
+            cu_k1,
+            cu_k2,
+            max_seqlen_q,
+            config.k1_stride,
+            config.k2_stride,
+            softmax_scale,
+            config.causal,
+            cu_seqlens_k,
+            max_k1=max_k1,
         )
+        del k1, k2, cu_k2
         block_score = pool_scores(
-            token_score, cu_seqlens_q, cu_k1, max_seqlen_q,
-            config.k1_kernel_size, config.k1_stride, config.block_size,
-            config.init_blocks, config.local_blocks, cu_seqlens_k, max_seqlen_k,
+            token_score,
+            cu_seqlens_q,
+            cu_k1,
+            max_seqlen_q,
+            config.k1_kernel_size,
+            config.k1_stride,
+            config.block_size,
+            config.init_blocks,
+            config.local_blocks,
+            cu_seqlens_k,
+            max_seqlen_k,
             _valid_only=True,
         )
+        del token_score, cu_k1
         selected = select_blocks(
-            block_score, cu_seqlens_q, config.topk, config.block_size, cu_seqlens_k,
+            block_score,
+            cu_seqlens_q,
+            config.topk,
+            config.block_size,
+            cu_seqlens_k,
+            max_q=max_seqlen_q,
         )
+        del block_score
     return sparse_attention(
-        q, k, v, selected, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
-        config.block_size, softmax_scale, config.causal,
+        q,
+        k,
+        v,
+        selected,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        config.block_size,
+        softmax_scale,
+        config.causal,
     )
 
 
@@ -87,20 +133,41 @@ def _dispatch(
     cu_seqlens_k: torch.Tensor,
     max_seqlen_q: int,
     max_seqlen_k: int,
-    config: InfLLMV2Config,
+    config: flag_attn.InfLLMV2Config | None,
     softmax_scale: float | None,
 ) -> torch.Tensor:
+    if config is None:
+        config = flag_attn.InfLLMV2Config()
+    config.validate()
+    _validate_packed_inputs(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k)
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    cu_seqlens_q, cu_seqlens_k = cu_seqlens_q.contiguous(), cu_seqlens_k.contiguous()
     # Batch-wide decision from the LONGEST per-sequence KV, never sum(KV).
     # Match the model's strict boundary: KV < dense_len is dense; equality sparse.
     if max_seqlen_k < config.dense_len:
         # None selects implicit sequential KV blocks in the PPU kernel.
         return sparse_attention(
-            q, k, v, None, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
-            64, softmax_scale, config.causal,
+            q,
+            k,
+            v,
+            None,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            64,
+            softmax_scale,
+            config.causal,
         )
     return _run_sparse_pipeline(
-        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
-        config, softmax_scale,
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        config,
+        softmax_scale,
     )
 
 
@@ -113,7 +180,7 @@ def infllmv2_attention(
     max_seqlen_q: int,
     max_seqlen_k: int,
     *,
-    config: InfLLMV2Config | None = None,
+    config: flag_attn.InfLLMV2Config | None = None,
     softmax_scale: float | None = None,
 ) -> torch.Tensor:
     """Continuous packed full, prefix-cache, or chunked causal prefill.
@@ -126,17 +193,16 @@ def infllmv2_attention(
     supported. No paged cache or in-place cache updates are performed here.
     """
     with runtime.torch_device_fn.device(q.device):
-        if config is None:
-            from flag_attn.infllmv2.operator import InfLLMV2Config
-
-            config = InfLLMV2Config()
-        config.validate()
-        _validate_packed_inputs(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k)
-        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-        cu_seqlens_q, cu_seqlens_k = cu_seqlens_q.contiguous(), cu_seqlens_k.contiguous()
         return _dispatch(
-            q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
-            config, softmax_scale,
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            config,
+            softmax_scale,
         )
 
 
@@ -147,7 +213,7 @@ def infllmv2_decode(
     cu_seqlens_k: torch.Tensor,
     max_seqlen_k: int,
     *,
-    config: InfLLMV2Config | None = None,
+    config: flag_attn.InfLLMV2Config | None = None,
     softmax_scale: float | None = None,
 ) -> torch.Tensor:
     """One-token decode over a continuous packed KV cache.
@@ -157,19 +223,18 @@ def infllmv2_decode(
     This API intentionally excludes paged KV and in-place cache updates.
     """
     with runtime.torch_device_fn.device(q.device):
-        if config is None:
-            from flag_attn.infllmv2.operator import InfLLMV2Config
-
-            config = InfLLMV2Config()
-        config.validate()
         batch = cu_seqlens_k.numel() - 1
         if q.ndim != 3 or q.shape[0] != batch:
             raise ValueError("decode q must have [batch, Hq, D] layout")
         cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
-        _validate_packed_inputs(q, k_cache, v_cache, cu_seqlens_q, cu_seqlens_k, 1, max_seqlen_k)
-        q, k_cache, v_cache = q.contiguous(), k_cache.contiguous(), v_cache.contiguous()
-        cu_seqlens_q, cu_seqlens_k = cu_seqlens_q.contiguous(), cu_seqlens_k.contiguous()
         return _dispatch(
-            q, k_cache, v_cache, cu_seqlens_q, cu_seqlens_k, 1, max_seqlen_k,
-            config, softmax_scale,
+            q,
+            k_cache,
+            v_cache,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            1,
+            max_seqlen_k,
+            config,
+            softmax_scale,
         )

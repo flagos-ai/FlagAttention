@@ -1,5 +1,16 @@
 # Copyright 2026 FlagOS Contributors
-# Licensed under the Apache License, Version 2.0.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Forward implementation for continuous-packed InfLLM-V2 attention."""
 
@@ -12,6 +23,8 @@ import triton
 import triton.language as tl
 
 from flag_attn import runtime
+
+from .backward import sparse_backward
 
 
 def compressed_lengths(
@@ -76,18 +89,28 @@ def compress_k(
     cu_seqlens_k: torch.Tensor,
     kernel_size: int,
     stride: int,
+    max_seqlen_k: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Triton mean-pooling compression for packed ``[Tk, Hkv, D]`` keys."""
     _check_device_contiguous(k, cu_seqlens_k)
     if cu_seqlens_k.dtype != torch.int32:
         raise TypeError("cu_seqlens_k must be int32")
-    cu_out = compressed_lengths(cu_seqlens_k, kernel_size, stride)
-    total_out = int(cu_out[-1].item())
+    batch = cu_seqlens_k.numel() - 1
+    if max_seqlen_k is not None and k.shape[0] == batch * max_seqlen_k:
+        # Every sequence reaches the declared maximum. No device scalar reads.
+        max_chunks = max(0, (max_seqlen_k - kernel_size) // stride + 1)
+        total_out = batch * max_chunks
+        if max_chunks:
+            cu_out = torch.arange(0, total_out + 1, max_chunks, device=k.device, dtype=torch.int32)
+        else:
+            cu_out = torch.zeros_like(cu_seqlens_k)
+    else:
+        cu_out = compressed_lengths(cu_seqlens_k, kernel_size, stride)
+        total_out = int(cu_out[-1].item())
+        max_chunks = int((cu_out[1:] - cu_out[:-1]).max().item()) if total_out else 0
     out = torch.empty((total_out, k.shape[1], k.shape[2]), device=k.device, dtype=k.dtype)
-    if total_out == 0:
+    if not total_out:
         return out, cu_out
-    counts = cu_out[1:] - cu_out[:-1]
-    max_chunks = int(counts.max().item())
     block_window = triton.next_power_of_2(kernel_size)
     block_d = triton.next_power_of_2(k.shape[2])
     _compress_k_kernel[(max_chunks, k.shape[1], cu_seqlens_k.numel() - 1)](
@@ -110,6 +133,7 @@ def compress_k(
 @triton.autotune(
     configs=[
         triton.Config({"block_q": 1, "block_n": 128}, num_warps=4, num_stages=1),
+        triton.Config({"block_q": 1, "block_n": 128}, num_warps=4, num_stages=2),
         triton.Config({"block_q": 4, "block_n": 64}, num_warps=4, num_stages=1),
         triton.Config({"block_q": 4, "block_n": 32}, num_warps=2, num_stages=1),
         triton.Config({"block_q": 4, "block_n": 32}, num_warps=2, num_stages=2),
@@ -126,7 +150,6 @@ def _stage1_kernel(
     cu_q_ptr,
     cu_k1_ptr,
     cu_k2_ptr,
-    cu_k_ptr,
     hq: tl.constexpr,
     hkv: tl.constexpr,
     group: tl.constexpr,
@@ -164,17 +187,10 @@ def _stage1_kernel(
 
     offs_g = tl.arange(0, block_g)
     offs_d = tl.arange(0, block_d)
-    q_ptrs = (
-        q_ptr
-        + q_index[:, None, None] * hq * d
-        + (hk * group + offs_g[None, :, None]) * d
-        + offs_d[None, None, :]
-    )
+    q_ptrs = q_ptr + q_index[:, None, None] * hq * d + (hk * group + offs_g[None, :, None]) * d + offs_d[None, None, :]
     q = tl.load(
         q_ptrs,
-        mask=q_mask[:, None, None]
-        & (offs_g[None, :, None] < group)
-        & (offs_d[None, None, :] < d),
+        mask=q_mask[:, None, None] & (offs_g[None, :, None] < group) & (offs_d[None, None, :] < d),
         other=0.0,
     )
     q = tl.reshape(q, [block_q * block_g, block_d])
@@ -186,6 +202,8 @@ def _stage1_kernel(
     coarse_stride = tl.where(k1_len == k2_len, k1_stride, k2_stride)
     coarse_q_len = tl.maximum(0, q_len - coarse_stride + 1) // coarse_stride
     coarse_right = tl.maximum(0, (q_local + 1) // coarse_stride - 1 + k2_len - coarse_q_len)
+    # A single suffix query sees all compressed keys, even in mixed-length batches.
+    coarse_right = tl.where(q_len == 1, k2_len, coarse_right)
     coarse_limit = k2_len
     if causal:
         coarse_limit = tl.minimum(k2_len, tl.max(tl.where(q_mask, coarse_right, 0), axis=0))
@@ -217,6 +235,7 @@ def _stage1_kernel(
 
     fine_q_len = tl.maximum(0, q_len - k1_stride + 1) // k1_stride
     fine_right = tl.maximum(0, (q_local + 1) // k1_stride - 1 + k1_len - fine_q_len)
+    fine_right = tl.where(q_len == 1, k1_len, fine_right)
     fine_limit = k1_len
     if causal:
         fine_limit = tl.minimum(k1_len, tl.max(tl.where(q_mask, fine_right, 0), axis=0))
@@ -235,7 +254,7 @@ def _stage1_kernel(
             tl.exp(logits - lse[:, :, None]),
             0.0,
         )
-        score = tl.sum(probs, axis=1).to(q_ptr.dtype.element_ty).to(tl.float32)
+        score = tl.sum(probs, axis=1)
         out_ptrs = out_ptr + hk * total_q * max_k1 + q_index[:, None] * max_k1 + pos[None, :]
         tl.store(out_ptrs, score, mask=q_mask[:, None] & (pos[None, :] < k1_len))
 
@@ -253,6 +272,7 @@ def stage1(
     softmax_scale: float | None = None,
     causal: bool = True,
     cu_seqlens_k: torch.Tensor | None = None,
+    max_k1: int | None = None,
 ) -> torch.Tensor:
     cu_seqlens_k = cu_seqlens_q if cu_seqlens_k is None else cu_seqlens_k
     _check_device_contiguous(q, k1, k2, cu_seqlens_q, cu_seqlens_k1, cu_seqlens_k2, cu_seqlens_k)
@@ -261,52 +281,22 @@ def stage1(
     if hq % hkv:
         raise ValueError("number of query heads must be divisible by KV heads")
     group = hq // hkv
-    max_k1 = int(torch.max(cu_seqlens_k1[1:] - cu_seqlens_k1[:-1]).item())
-    # Stage1 probabilities are already rounded to the Q dtype in the kernel.
-    # Storing them as FP32 only doubles traffic and capacity without retaining
-    # additional information.
+    if max_k1 is None:
+        max_k1 = int(torch.max(cu_seqlens_k1[1:] - cu_seqlens_k1[:-1]).item())
+    # Accumulate in FP32 and round once when storing scores in the query dtype.
     out = torch.zeros((hkv, total_q, max_k1), dtype=q.dtype, device=q.device)
     if max_k1 == 0:
         return out
     scale = softmax_scale if softmax_scale is not None else d**-0.5
-    # Short chunks need the untiled Q=1 grid to expose enough independent CTAs.
-    # Autotune only the long-prefill regime where K reuse amortizes the smaller grid.
     tune_key = triton.next_power_of_2(max_seqlen_q)
-    if max_seqlen_q < 1024:
-        _stage1_kernel.fn[(max_seqlen_q, hkv, cu_seqlens_q.numel() - 1)](
-            q,
-            k1,
-            k2,
-            out,
-            cu_seqlens_q,
-            cu_seqlens_k1,
-            cu_seqlens_k2,
-            cu_seqlens_k,
-            hq=hq,
-            hkv=hkv,
-            group=group,
-            d=d,
-            total_q=total_q,
-            max_k1=max_k1,
-            scale=scale,
-            k1_stride=k1_stride,
-            k2_stride=k2_stride,
-            causal=causal,
-            tune_key=tune_key,
-            block_q=1,
-            block_g=max(16, triton.next_power_of_2(group)),
-            block_d=triton.next_power_of_2(d),
-            block_n=128,
-            num_warps=4,
-            num_stages=2,
-        )
-        return out
+
     def grid(meta):
         return (
             triton.cdiv(max_seqlen_q, meta["block_q"]),
             hkv,
             cu_seqlens_q.numel() - 1,
         )
+
     _stage1_kernel[grid](
         q,
         k1,
@@ -315,7 +305,6 @@ def stage1(
         cu_seqlens_q,
         cu_seqlens_k1,
         cu_seqlens_k2,
-        cu_seqlens_k,
         hq=hq,
         hkv=hkv,
         group=group,
@@ -343,7 +332,6 @@ def _pool_scores_kernel(
     total_q,
     max_k1,
     max_blocks,
-    hkv: tl.constexpr,
     block_size: tl.constexpr,
     block_stride: tl.constexpr,
     pool_window: tl.constexpr,
@@ -367,9 +355,7 @@ def _pool_scores_kernel(
     offs_b = tl.arange(0, block_b)
     active = offs_b < max_blocks
     if valid_only:
-        # Production TopK never reads blocks to the right of the current
-        # causal position. Avoid pooling and writing that dead suffix. Debug
-        # keeps the complete tensor for private debug/reference checks.
+        # TopK reads only the visible prefix of each row.
         valid_blocks = tl.minimum(
             max_blocks,
             tl.minimum(
@@ -428,7 +414,6 @@ def pool_scores(
         total_q,
         max_k1,
         max_blocks,
-        hkv=hkv,
         block_size=block_size,
         block_stride=block_size // kernel_stride,
         pool_window=pool_window,
@@ -470,7 +455,6 @@ def _select_blocks_streaming_kernel(
     cu_k_ptr,
     total_q,
     max_blocks,
-    hkv: tl.constexpr,
     block_size: tl.constexpr,
     topk: tl.constexpr,
     block_b: tl.constexpr,
@@ -549,6 +533,7 @@ def select_blocks(
     topk: int,
     block_size: int = 64,
     cu_seqlens_k: torch.Tensor | None = None,
+    max_q: int | None = None,
 ) -> torch.Tensor:
     """Exact streaming TopK with stable block-id ties."""
     cu_seqlens_k = cu_seqlens_q if cu_seqlens_k is None else cu_seqlens_k
@@ -556,12 +541,13 @@ def select_blocks(
     hkv, total_q, max_blocks = block_score.shape
     if max_blocks > 4096:
         raise ValueError("TopK currently supports at most 4096 KV blocks")
-    if topk > 2048 or (topk & (topk - 1)) != 0:
+    if topk <= 0 or topk > 2048 or (topk & (topk - 1)) != 0:
         raise ValueError("TopK must be a power of two no greater than 2048")
-    out = torch.full((hkv, total_q, topk), -1, dtype=torch.int32, device=block_score.device)
+    out = torch.empty((hkv, total_q, topk), dtype=torch.int32, device=block_score.device)
     if max_blocks == 0:
-        return out
-    max_q = int(torch.max(cu_seqlens_q[1:] - cu_seqlens_q[:-1]).item())
+        return out.fill_(-1)
+    if max_q is None:
+        max_q = int(torch.max(cu_seqlens_q[1:] - cu_seqlens_q[:-1]).item())
     grid = (max_q, hkv, cu_seqlens_q.numel() - 1)
     block_b = max(64, topk, triton.next_power_of_2(min(max_blocks, 1024)))
     num_warps = 2 if block_b <= 64 else (4 if block_b <= 128 else 8)
@@ -572,7 +558,6 @@ def select_blocks(
         cu_seqlens_k,
         total_q,
         max_blocks,
-        hkv=hkv,
         block_size=block_size,
         topk=topk,
         block_b=block_b,
@@ -583,6 +568,66 @@ def select_blocks(
 
 
 @triton.jit
+def _shared_tail_kernel(
+    q,
+    k,
+    v,
+    selected,
+    partial,
+    stats,
+    length,
+    prefix,
+    scale,
+    hq: tl.constexpr,
+    hkv: tl.constexpr,
+    d: tl.constexpr,
+    topk: tl.constexpr,
+    window: tl.constexpr,
+    rows: tl.constexpr,
+    tile: tl.constexpr,
+):
+    # Adjacent suffix queries see the same causal KV block. Their selected
+    # indices are sorted and unique. Check both ends before sharing a range.
+    first = tl.program_id(0) * rows
+    hk = tl.program_id(1)
+    last = (prefix + first) // 64
+    count = tl.minimum(topk, last + 1)
+    take = tl.minimum(count, window)
+    qi = first + tl.arange(0, rows)
+    ids = selected + (hk * length + qi) * topk
+    left = tl.load(ids + count - take)
+    right = tl.load(ids + count - 1)
+    common = tl.min(((left == last - take + 1) & (right == last)).to(tl.int32), 0)
+    m = tl.arange(0, rows * 16)
+    tid = first + m // 16
+    head = hk * 16 + m % 16
+    col = tl.arange(0, d)
+    offset = tid * hq + head
+    if common == 0:
+        tl.store(stats + offset, float("-inf"))
+        return
+    query = tl.load(q + offset[:, None] * d + col[None, :])
+    maxval = tl.full((rows * 16,), float("-inf"), tl.float32)
+    denom = tl.zeros((rows * 16,), tl.float32)
+    acc = tl.zeros((rows * 16, d), tl.float32)
+    for start in tl.range((last + 1 - take) * 64, (last + 1) * 64, tile):
+        pos = start + tl.arange(0, tile)
+        addr = (pos[:, None] * hkv + hk) * d + col[None, :]
+        keys = tl.load(k + addr)
+        values = tl.load(v + addr)
+        scores = tl.dot(query, tl.trans(keys)) * (scale * 1.4426950408889634)
+        scores = tl.where(pos[None, :] <= prefix + tid[:, None], scores, float("-inf"))
+        new_max = tl.maximum(maxval, tl.max(scores, axis=1))
+        alpha = tl.exp2(maxval - new_max)
+        p = tl.exp2(scores - new_max[:, None])
+        acc = tl.dot(p.to(values.dtype), values, acc * alpha[:, None])
+        denom = denom * alpha + tl.sum(p, axis=1)
+        maxval = new_max
+    tl.store(partial + offset[:, None] * d + col[None, :], acc / denom[:, None])
+    tl.store(stats + offset, maxval + tl.log2(denom))
+
+
+@triton.jit
 def _sparse_attention_gqa_kernel(
     q_ptr,
     k_ptr,
@@ -590,6 +635,9 @@ def _sparse_attention_gqa_kernel(
     selected_ptr,
     out_ptr,
     lse_ptr,
+    tail_ptr,
+    stats_ptr,
+    window: tl.constexpr,
     cu_q_ptr,
     cu_k_ptr,
     hq: tl.constexpr,
@@ -606,10 +654,13 @@ def _sparse_attention_gqa_kernel(
     block_n: tl.constexpr,
     block_d: tl.constexpr,
     store_lse: tl.constexpr,
+    full_tiles: tl.constexpr = False,
     prefill_softmax: tl.constexpr = False,
+    splits: tl.constexpr = 1,
 ):
     """Tensor-Core Stage-2: one query token and one complete GQA group."""
-    q_local = tl.program_id(0)
+    q_local = tl.program_id(0) // splits
+    part = tl.program_id(0) % splits
     hk = tl.program_id(1)
     batch = tl.program_id(2)
     q_start = tl.load(cu_q_ptr + batch)
@@ -645,9 +696,20 @@ def _sparse_attention_gqa_kernel(
         # visible ranks.
         rank_count = tl.minimum(rank_count, tl.cdiv(causal_limit, sparse_block))
 
+    if window > 0:
+        row = q_index * hq + heads
+        m_i = tl.load(stats_ptr + row)
+        valid_tail = tl.load(stats_ptr + q_index * hq + hk * group) != float("-inf")
+        rank_count = tl.where(valid_tail, tl.maximum(rank_count - window, 0), rank_count)
+        acc = tl.load(tail_ptr + row[:, None] * d + offs_d[None, :], mask=valid_tail, other=0.0)
+        l_acc = tl.where((offs_n[None, :] == 0) & valid_tail, 1.0, l_acc)
+
     tl.static_assert(sparse_block % block_n == 0)
     subtiles: tl.constexpr = sparse_block // block_n
-    for tile in tl.range(0, rank_count * subtiles):
+    ranks_per_part = tl.cdiv(rank_count, splits)
+    begin = tl.minimum(part * ranks_per_part, rank_count)
+    end = tl.minimum(begin + ranks_per_part, rank_count)
+    for tile in tl.range(begin * subtiles, end * subtiles):
         rank = tile // subtiles
         suboffset = (tile % subtiles) * block_n
         if dense:
@@ -660,9 +722,11 @@ def _sparse_attention_gqa_kernel(
         if causal:
             n_mask = n_mask & (pos < causal_limit)
 
-        kv_mask = n_mask[:, None] & d_mask[None, :]
+        # Full physical tiles can be fetched unmasked. The causal mask
+        # still applies to the probabilities, including the final tile.
+        kv_mask = None if full_tiles else n_mask[:, None] & d_mask[None, :]
         k_ptrs = k_ptr + (k_start + pos[:, None]) * hkv * d + hk * d + offs_d[None, :]
-        kval = tl.load(k_ptrs, mask=kv_mask, other=0.0)
+        kval = tl.load(k_ptrs) if full_tiles else tl.load(k_ptrs, mask=kv_mask, other=0.0)
         logits = tl.dot(qv, tl.trans(kval), out_dtype=tl.float32) * scale
         logits = tl.where(m_mask[:, None] & n_mask[None, :], logits, float("-inf"))
 
@@ -670,14 +734,12 @@ def _sparse_attention_gqa_kernel(
         new_m = tl.maximum(m_i, tile_m)
         if prefill_softmax:
             alpha = tl.where(new_m == float("-inf"), 0.0, tl.exp2(m_i - new_m))
-            probs = tl.where(m_mask[:, None] & n_mask[None, :],
-                             tl.exp2(logits - new_m[:, None]), 0.0)
+            probs = tl.where(m_mask[:, None] & n_mask[None, :], tl.exp2(logits - new_m[:, None]), 0.0)
         else:
             alpha = tl.where(new_m == float("-inf"), 0.0, tl.exp(m_i - new_m))
-            probs = tl.where(m_mask[:, None] & n_mask[None, :],
-                             tl.exp(logits - new_m[:, None]), 0.0)
+            probs = tl.where(m_mask[:, None] & n_mask[None, :], tl.exp(logits - new_m[:, None]), 0.0)
         v_ptrs = v_ptr + (k_start + pos[:, None]) * hkv * d + hk * d + offs_d[None, :]
-        vval = tl.load(v_ptrs, mask=kv_mask, other=0.0)
+        vval = tl.load(v_ptrs) if full_tiles else tl.load(v_ptrs, mask=kv_mask, other=0.0)
         acc = acc * alpha[:, None] + tl.dot(probs.to(vval.dtype), vval, out_dtype=tl.float32)
         l_acc = l_acc * alpha[:, None] + probs
         m_i = new_m
@@ -686,12 +748,31 @@ def _sparse_attention_gqa_kernel(
     if prefill_softmax:
         # Backward consumes the same natural-log LSE as the original kernel.
         m_i = m_i * 0.6931471805599453
+    out_index = q_index * splits + part
     result = tl.where(l_i[:, None] > 0.0, acc / l_i[:, None], 0.0)
-    tl.store(out_ptr + q_index * hq * d + heads[:, None] * d + offs_d[None, :], result,
-             mask=m_mask[:, None] & d_mask[None, :])
+    tl.store(
+        out_ptr + out_index * hq * d + heads[:, None] * d + offs_d[None, :],
+        result,
+        mask=m_mask[:, None] & d_mask[None, :],
+    )
     if store_lse:
-        tl.store(lse_ptr + q_index * hq + heads, tl.where(l_i > 0.0, m_i + tl.log(l_i), float("-inf")),
-                 mask=m_mask)
+        tl.store(lse_ptr + out_index * hq + heads, tl.where(l_i > 0.0, m_i + tl.log(l_i), float("-inf")), mask=m_mask)
+
+
+@triton.jit
+def _merge_decode_kernel(partial, log_norm, output, heads: tl.constexpr, d: tl.constexpr, splits: tl.constexpr):
+    # Merge independently normalized KV partitions using their log normalizers.
+    row = tl.program_id(0)
+    part = tl.arange(0, splits)
+    col = tl.arange(0, d)
+    idx = (row // heads * splits + part) * heads + row % heads
+    lse = tl.load(log_norm + idx)
+    peak = tl.max(lse, 0)
+    w = tl.where(peak == float("-inf"), 0.0, tl.exp(lse - peak))
+    denom = tl.sum(w, 0)
+    values = tl.load(partial + idx[:, None] * d + col[None, :])
+    result = tl.sum(w[:, None] * values, 0) / tl.where(denom > 0, denom, 1.0)
+    tl.store(output + row * d + col, result)
 
 
 @triton.jit
@@ -745,10 +826,8 @@ def _sparse_attention_gqa_backward_kernel(
     q_ptrs = q_ptr + q_index * hq * d + heads[:, None] * d + offs_d[None, :]
     md_mask = m_mask[:, None] & d_mask[None, :]
     qv = tl.load(q_ptrs, mask=md_mask, other=0.0)
-    outv = tl.load(out_ptr + q_index * hq * d + heads[:, None] * d + offs_d[None, :],
-                   mask=md_mask, other=0.0)
-    dov = tl.load(do_ptr + q_index * hq * d + heads[:, None] * d + offs_d[None, :],
-                  mask=md_mask, other=0.0)
+    outv = tl.load(out_ptr + q_index * hq * d + heads[:, None] * d + offs_d[None, :], mask=md_mask, other=0.0)
+    dov = tl.load(do_ptr + q_index * hq * d + heads[:, None] * d + offs_d[None, :], mask=md_mask, other=0.0)
     lse = tl.load(lse_ptr + q_index * hq + heads, mask=m_mask, other=float("-inf"))
     delta = tl.sum(outv.to(tl.float32) * dov.to(tl.float32), axis=1)
     dq = tl.zeros((block_m, block_d), tl.float32)
@@ -816,9 +895,7 @@ def _sparse_attention_forward(
     hkv = k.shape[1]
     if hq % hkv:
         raise ValueError("number of query heads must be divisible by KV heads")
-    if selected_blocks is not None and (
-        selected_blocks.ndim != 3 or selected_blocks.shape[:2] != (hkv, total_q)
-    ):
+    if selected_blocks is not None and (selected_blocks.ndim != 3 or selected_blocks.shape[:2] != (hkv, total_q)):
         raise ValueError(
             "selected_blocks must have [Hkv, total_q_tokens, topk] layout; "
             "all query heads in one GQA group share the per-token Hkv selection"
@@ -831,26 +908,63 @@ def _sparse_attention_forward(
     lse = torch.empty((total_q, hq), dtype=torch.float32, device=q.device) if store_lse else out
     scale = softmax_scale if softmax_scale is not None else d**-0.5
     block_m = max(16, triton.next_power_of_2(hq // hkv))
-    # A 16-token transfer tile and three stages generate two K/V buffer slots
-    # on PPU.
+    # Wider transfers amortize the loop overhead for smaller head dimensions.
     num_warps, num_stages, block_n = 4, 1, block_size
     prefill_softmax = False
-    if (
-        max_seqlen_q > 1
-        and q.dtype == torch.bfloat16
-        and d in (64, 128)
-        and hq // hkv == 16
-        and block_size == 64
-    ):
-        num_warps, num_stages, block_n = 1, 3, 16
+    if max_seqlen_q > 1 and q.dtype == torch.bfloat16 and d in (64, 128) and hq // hkv == 16 and block_size == 64:
+        num_warps, num_stages, block_n = 1, 3, 32 if d == 64 and not store_lse else 16
         prefill_softmax = True
-    _sparse_attention_gqa_kernel[(max_seqlen_q, hkv, cu_seqlens_q.numel() - 1)](
+    # Decode has only one query per sequence. Parallelize over selected blocks
+    # below 64 batch/head groups, targeting 128 partitions with at most 32 per group.
+    splits = 1
+    if max_seqlen_q == 1 and not store_lse and topk >= 16 and d in (64, 128):
+        groups = (cu_seqlens_q.numel() - 1) * hkv
+        if 0 < groups < 64:
+            splits = min(topk, 32, triton.next_power_of_2(triton.cdiv(128, groups)))
+    partial, log_norm = out, lse
+    if splits > 1:
+        partial = torch.empty((total_q, splits, hq, d), device=q.device, dtype=torch.float32)
+        log_norm = torch.empty((total_q, splits, hq), device=q.device, dtype=torch.float32)
+    # Only full, aligned GQA tiles can share a contiguous suffix. The selector
+    # still determines the exact block list for every query.
+    full_tiles = prefill_softmax and not store_lse and cu_seqlens_k.numel() == 2 and k.shape[0] % block_size == 0
+    window = 0
+    tail = stats = out
+    if full_tiles and causal and topk >= 32 and total_q % block_size == 0 and 0 < total_q <= k.shape[0]:
+        window = min(32, topk // 2)
+        tile = 64 if d == 64 else 32
+        tail = torch.empty_like(q, dtype=torch.float32)
+        stats = torch.empty((total_q, hq), device=q.device, dtype=torch.float32)
+        _shared_tail_kernel[(total_q // 4, hkv)](
+            q,
+            k,
+            v,
+            selected_blocks,
+            tail,
+            stats,
+            total_q,
+            k.shape[0] - total_q,
+            scale,
+            hq,
+            hkv,
+            d,
+            topk,
+            window,
+            4,
+            tile,
+            num_warps=4,
+            num_stages=2,
+        )
+    _sparse_attention_gqa_kernel[(max_seqlen_q * splits, hkv, cu_seqlens_q.numel() - 1)](
         q,
         k,
         v,
         selected_blocks,
-        out,
-        lse,
+        partial,
+        log_norm,
+        tail,
+        stats,
+        window,
         cu_seqlens_q,
         cu_seqlens_k,
         hq=hq,
@@ -866,11 +980,15 @@ def _sparse_attention_forward(
         block_m=block_m,
         block_n=block_n,
         block_d=triton.next_power_of_2(d),
-        store_lse=store_lse,
+        store_lse=store_lse or splits > 1,
+        splits=splits,
         prefill_softmax=prefill_softmax,
+        full_tiles=full_tiles,
         num_warps=num_warps,
         num_stages=num_stages,
     )
+    if splits > 1:
+        _merge_decode_kernel[(total_q * hq,)](partial, log_norm, out, hq, d, splits, num_warps=1)
     return out, lse
 
 
@@ -916,11 +1034,20 @@ class _SparseAttentionFunction(torch.autograd.Function):
             # Keep short decode/chunks on the lower-overhead fused path below.
             # Long queries amortize reverse-index construction and benefit from
             # grouping dK/dV contributions before updating shared KV gradients.
-            from .backward import sparse_backward
-
             dq, dk, dv = sparse_backward(
-                q, k, v, out, dout, lse, selected, cu_q, cu_k,
-                ctx.max_seqlen_q, ctx.block_size, ctx.softmax_scale, ctx.causal,
+                q,
+                k,
+                v,
+                out,
+                dout,
+                lse,
+                selected,
+                cu_q,
+                cu_k,
+                ctx.max_seqlen_q,
+                ctx.block_size,
+                ctx.softmax_scale,
+                ctx.causal,
             )
             return dq, dk, dv, None, None, None, None, None, None, None
         total_q, hq, d = q.shape
@@ -1012,4 +1139,3 @@ def sparse_attention(
         softmax_scale,
         causal,
     )
-
