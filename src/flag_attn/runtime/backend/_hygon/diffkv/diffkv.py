@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
-from functools import lru_cache, partial as _hcu_partial
+from functools import lru_cache
 from typing import Any, Final, Literal, cast
 
 import torch
@@ -2875,11 +2875,9 @@ def swa_window_attention(
         (b, 8, 1), stream,
         query, key_cache, value_cache, context_lens, block_tables, out,
         *tail)
-    _launch = _HCU_ENTRY_CACHE.get(kernel)
-    if _launch is None:
-        _launch = _make_hcu_entry(kernel)
-    _launch(
-        b, 8, 1, stream, _launch.function, None, _launch.packed_metadata, launch_metadata,
+    launch, function, packed_metadata = _compiled_launch_entry(kernel)
+    launch(
+        b, 8, 1, stream, function, packed_metadata, launch_metadata,
         enter_hook, exit_hook, query, key_cache, value_cache, context_lens, block_tables, out,
         *tail,
     )
@@ -2990,11 +2988,9 @@ def full_vector_attention(query, key_cache, value_cache, context_lens,
     stream = driver.active.get_current_stream(device)
     enter_hook, exit_hook = _current_launch_hooks()
     metadata = None if enter_hook is None else kernel.launch_metadata((b, 64, 1), stream, *args, *tail)
-    _launch = _HCU_ENTRY_CACHE.get(kernel)
-    if _launch is None:
-        _launch = _make_hcu_entry(kernel)
-    _launch(
-        b, 64, 1, stream, _launch.function, None, _launch.packed_metadata, metadata, enter_hook,
+    launch, function, packed_metadata = _compiled_launch_entry(kernel)
+    launch(
+        b, 64, 1, stream, function, packed_metadata, metadata, enter_hook,
         exit_hook, *args, *tail,
     )
     return out
@@ -3144,21 +3140,17 @@ def full_split_attention(query, key_cache, value_cache, context_lens,
     stream = driver.active.get_current_stream(current_device)
     enter_hook, exit_hook = _current_launch_hooks()
     metadata = None if enter_hook is None else mk.launch_metadata((b, 4, segments), stream, *main_args, *mt)
-    _launch = _HCU_ENTRY_CACHE.get(mk)
-    if _launch is None:
-        _launch = _make_hcu_entry(mk)
-    _launch(
-        b, 4, segments, stream, _launch.function, None, _launch.packed_metadata, metadata,
+    launch, function, packed_metadata = _compiled_launch_entry(mk)
+    launch(
+        b, 4, segments, stream, function, packed_metadata, metadata,
         enter_hook, exit_hook, *main_args, *mt,
     )
     stream = driver.active.get_current_stream(current_device)
     enter_hook, exit_hook = _current_launch_hooks()
     metadata = None if enter_hook is None else rk.launch_metadata((b, reduce_heads, 1), stream, *reduce_args, *rt)
-    _launch = _HCU_ENTRY_CACHE.get(rk)
-    if _launch is None:
-        _launch = _make_hcu_entry(rk)
-    _launch(
-        b, reduce_heads, 1, stream, _launch.function, None, _launch.packed_metadata, metadata,
+    launch, function, packed_metadata = _compiled_launch_entry(rk)
+    launch(
+        b, reduce_heads, 1, stream, function, packed_metadata, metadata,
         enter_hook, exit_hook, *reduce_args, *rt,
     )
     return out
@@ -3334,11 +3326,9 @@ def full_single_attention(query, key_cache, value_cache, context_lens,
     stream = driver.active.get_current_stream(current_device)
     enter_hook, exit_hook = _current_launch_hooks()
     metadata = None if enter_hook is None else kernel.launch_metadata((b, head_blocks, 1), stream, *args, *tail)
-    _launch = _HCU_ENTRY_CACHE.get(kernel)
-    if _launch is None:
-        _launch = _make_hcu_entry(kernel)
-    _launch(
-        b, head_blocks, 1, stream, _launch.function, None, _launch.packed_metadata, metadata,
+    launch, function, packed_metadata = _compiled_launch_entry(kernel)
+    launch(
+        b, head_blocks, 1, stream, function, packed_metadata, metadata,
         enter_hook, exit_hook, *args, *tail,
     )
     return out
@@ -3365,22 +3355,7 @@ def _current_launch_hooks():
     return None, None
 
 
-_HCU_ENTRY_CACHE: dict = {}
-
-
-def _make_hcu_entry(kernel):
-    """Bind the stock HCU launcher when profiling needs no scratch."""
-    original = kernel.run
-    raw = (type(original).__module__ == "triton.backends.hcu.driver"
-           and type(original).__name__ == "HIPLauncher"
-           and original.profile_scratch_size == 0)
-    if raw:
-        entry = _hcu_partial(original.launch, original.launch_cooperative_grid)
-    else:
-        # The standard wrapper handles scratch allocation.
-        def entry(grid_x, grid_y, grid_z, stream, function, _unused_scratch, *args):
-            original(grid_x, grid_y, grid_z, stream, function, *args)
-    entry.function = kernel.function
-    entry.packed_metadata = kernel.packed_metadata
-    _HCU_ENTRY_CACHE[kernel] = entry
-    return entry
+@lru_cache(maxsize=None)
+def _compiled_launch_entry(kernel):
+    """Cache compiled handles and leave native argument packing to Triton."""
+    return kernel.run, kernel.function, kernel.packed_metadata
