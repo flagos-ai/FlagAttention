@@ -11,3 +11,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+"""Lazy NVIDIA attention backend exports."""
+
+import importlib
+
+_OPERATOR_EXPORTS = {
+    "parallel_nsa": (".parallel_nsa", "parallel_nsa"),
+    "parallel_nsa_compression": (".parallel_nsa", "parallel_nsa_compression"),
+}
+
+
+def __getattr__(name: str):
+    try:
+        module_name, symbol = _OPERATOR_EXPORTS[name]
+    except KeyError as exc:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+    value = getattr(importlib.import_module(module_name, __name__), symbol)
+    globals()[name] = value
+    return value
+
+
+__all__ = sorted(_OPERATOR_EXPORTS)
