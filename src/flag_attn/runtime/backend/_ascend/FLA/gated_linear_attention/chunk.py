@@ -189,7 +189,7 @@ def _prepare_gates(
     BT: tl.constexpr,
     BK: tl.constexpr,
 ):
-    """Prepare gated queries and keys for reuse across value tiles."""
+    """Prepare gated keys for the state scan and optional queries for the output."""
     ik = tl.program_id(0)
     bh = tl.program_id(1).to(tl.int64)
     it = tl.program_id(2)
@@ -200,7 +200,8 @@ def _prepare_gates(
     cg = tl.cumsum(bg * RCP_LN2, axis=0)
     tl.store(g_cum + off, cg)
     bq = tl.load(q + off)
-    tl.store(qg + off, (bq * exp2(cg) * scale).to(tl.bfloat16))
+    if qg is not None:
+        tl.store(qg + off, (bq * exp2(cg) * scale).to(tl.bfloat16))
     if BK == 128:
         last = tl.reshape(extract_slice(cg, [BT - 1, 0], [1, BK], [1, 1]), (BK,))
     else:
@@ -215,7 +216,10 @@ def _prepare_gates(
     span = tl.max(tl.max(tl.abs(cg - mid[None, :]), axis=0), axis=0)
     bad = ~(_wide_operand_safe(bq) & _wide_operand_safe(bk))
     safe = (span <= WIDE_LOG_SPAN_MAX) & (tl.max(tl.max(bad.to(tl.float32), axis=0), axis=0) == 0)
-    tl.store(ok + (bh * (T // BT) + it) * tl.cdiv(K, BK) + ik, safe)
+    if K == BK:
+        tl.store(ok + (bh // H * (T // BT) + it) * H + bh % H, safe)
+    else:
+        tl.store(ok + (bh * (T // BT) + it) * tl.cdiv(K, BK) + ik, safe)
 
 
 @triton.jit(do_not_specialize=["T", "NT"])
@@ -395,14 +399,17 @@ def _chunk_gla_A_tile(
             if c0 < T:
                 o_c = c0 + o_r
                 m_c = o_c < T
-                c_mid = tl.minimum(c0 + BC // 2, T - 1)
+                c_last = tl.minimum(c0 + BC - 1, T - 1)
                 # Mask earlier queries before exponentiation to avoid overflow above the panel.
                 m_q = m_t & (o_t >= c0)
                 b_A = tl.zeros([BT, BC], dtype=tl.float32)
                 for i_k in range(tl.cdiv(K, BK)):
                     o_k = i_k * BK + tl.arange(0, BK)
                     m_k = o_k < K
-                    b_ref = tl.load(g_cum + base_k + c_mid * (H * K) + o_k, mask=m_k, other=0.0)
+                    # Center the log range even when a single gate drops sharply.
+                    first = tl.load(g_cum + base_k + c0 * (H * K) + o_k, mask=m_k, other=0.0)
+                    last = tl.load(g_cum + base_k + c_last * (H * K) + o_k, mask=m_k, other=0.0)
+                    b_ref = (first + last) * 0.5
                     b_q = tl.load(q + base_k + o_t[:, None] * (H * K) + o_k[None, :],
                                   mask=m_q[:, None] & m_k[None, :], other=0.0)
                     b_g = tl.load(g_cum + base_k + o_t[:, None] * (H * K) + o_k[None, :],
@@ -550,14 +557,17 @@ def _chunk_gla_A_panel(
     c0 = i_t * BT + i_p * BC
     o_c = c0 + o_r
     m_c = o_c < T
-    c_mid = tl.minimum(c0 + BC // 2, T - 1)
+    c_last = tl.minimum(c0 + BC - 1, T - 1)
     # Mask earlier queries before exponentiation to avoid overflow above the panel.
     m_q = m_t & (o_t >= c0)
     b_A = tl.zeros([BT, BC], dtype=tl.float32)
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
-        b_ref = tl.load(g_cum + base_k + c_mid * (H * K) + o_k, mask=m_k, other=0.0)
+        # Center the log range even when a single gate drops sharply.
+        first = tl.load(g_cum + base_k + c0 * (H * K) + o_k, mask=m_k, other=0.0)
+        last = tl.load(g_cum + base_k + c_last * (H * K) + o_k, mask=m_k, other=0.0)
+        b_ref = (first + last) * 0.5
         b_q = tl.load(q + base_k + o_t[:, None] * (H * K) + o_k[None, :],
                       mask=m_q[:, None] & m_k[None, :], other=0.0)
         b_g = tl.load(g_cum + base_k + o_t[:, None] * (H * K) + o_k[None, :],
@@ -878,7 +888,9 @@ def chunk_gla_fwd_chunked(
     )
     # Narrow panels limit the exponent range under steep gate decay.
     panel = BC // 2 if fast_bf16 else BC
-    prepared = fast_bf16 and K > STATE_BK
+    prepared = fast_bf16 and (
+        K > STATE_BK or (K == STATE_BK == PREP_BK and nt > 1)
+    )
     bkc = min(STATE_BK if fast_bf16 else BK, triton.next_power_of_2(K))
     bkw = min(BK_W, triton.next_power_of_2(K))
     state_shape = (V, K) if state_v_first else (K, V)
@@ -897,10 +909,25 @@ def chunk_gla_fwd_chunked(
     wide_tiles = None
     qg, kg = q, k
     if prepared:
-        qg, kg = torch.empty_like(q), torch.empty_like(k)
-        wide_tiles = torch.empty((B * H, nt, K // PREP_BK), device=q.device, dtype=torch.int32)
+        # Gated keys are consumed by the state scan before the output is written.
+        kg = o
+        qg = None if fused_output else torch.empty_like(q)
+        if not fused_output:
+            wide_tiles = torch.empty((B * H, nt, K // PREP_BK), device=q.device, dtype=torch.int32)
         _prepare_gates[(K // PREP_BK, B * H, nt)](
-            q, k, g, g_cum, qg, kg, wide_tiles, scale, T, H, K, bt, PREP_BK,
+            q,
+            k,
+            g,
+            g_cum,
+            qg,
+            kg,
+            wide_ok if fused_output else wide_tiles,
+            scale,
+            T,
+            H,
+            K,
+            bt,
+            PREP_BK,
         )
     elif fused_output:
         chunk_gla_fwd_cumsum_wide_kernel[(B * H, nt)](
