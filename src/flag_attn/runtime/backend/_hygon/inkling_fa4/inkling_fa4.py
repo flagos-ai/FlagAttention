@@ -112,7 +112,8 @@ def get_auto_num_splits(
 
 # This launcher ABI and PyTorch's static TensorGuards are version-specific.
 # Keep at most one descriptor per scalar key, with no tensor or workspace reuse.
-_runtime = triton.knobs.runtime if triton.__version__ == "3.7.0" else None
+_flagtree_hcu = triton.__version__ == "3.6.0" and hasattr(triton.knobs, "hcu")
+_runtime = triton.knobs.runtime if _flagtree_hcu or triton.__version__ == "3.7.0" else None
 _tensor_guards = None
 if _runtime is not None and torch.__version__.startswith("2.13."):
     _guards = getattr(getattr(torch._C, "_dynamo", None), "guards", None)
@@ -123,6 +124,15 @@ _plans = {}
 def _launcher(compiled, grid):
     """Bind HCU's no-scratch launcher, keeping the compiled module live."""
     runner = compiled.run
+    if _flagtree_hcu:
+        # FlagTree's HIPLauncher supplies its own scratch pointer.
+        if (
+            type(runner).__name__ != "HIPLauncher"
+            or runner.profile_scratch_size or runner.launch_cooperative_grid
+        ):
+            return None
+        suffix = (compiled.function, compiled.packed_metadata, None, None, None)
+        return runner, grid, suffix, compiled
     if (
         type(runner).__name__ != "HCULauncher"
         or runner.global_scratch_size or runner.profile_scratch_size
@@ -346,11 +356,19 @@ def _forward(
         and batch_size * num_kv_heads < 65536 and (not is_local or window_left <= 65536)
         and torch.cuda.get_device_properties(q.device).gcnArchName.startswith("gfx936")
     ):
-        m, n = 32, 64
-        # Avoid a reduction on tiny KV ranges or when Q already fills the CUs.
-        # Otherwise interleave KV blocks over four programs sharing one row.
         large_grid = max_scheduler_rows >= 1024
+        m, n = 32, 64
+        warps = 2 if large_grid else 4
         parts = 1 if max_seqlen_k_bound <= 128 or large_grid else 4
+        if _flagtree_hcu:
+            # A single wave per smaller tile reduces LDS use on long prefill.
+            if large_grid:
+                m, n, warps = 16, 32, 1
+            # Increase KV parallelism only when four splits still underfill the CUs.
+            elif max_seqlen_k_bound >= 512:
+                programs = batch_size * num_kv_heads * triton.cdiv(max_scheduler_rows, m)
+                if programs * parts < get_sm_count():
+                    parts = 8
         size = q.shape[0] * num_heads
         # 128 FP32 accumulators, max, sum and padding for 16-byte alignment.
         shape = (size, parts, 132)
@@ -361,7 +379,7 @@ def _forward(
         compiled = _dense_paged_kernel[grid](
             q, key_cache, value_cache, rel_logits, temp, block_table,
             cache_seqlens, cu_seqlens_q, softmax_scale, *params,
-            num_warps=2 if large_grid else 4, num_stages=1,
+            num_warps=warps, num_stages=1,
         )
         reduce = None
         if parts > 1:
