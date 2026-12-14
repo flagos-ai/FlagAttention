@@ -19,6 +19,7 @@ from __future__ import annotations
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "chunk_gdn2": (".FLA.gdn2", "chunk_gdn2"),
     "fused_attnres": (".FLA.attnres", "fused_attnres"),
     "diffkv_attention": (".diffkv.diffkv_attention", "diffkv_attention"),
     "chunk_gla": (".FLA.gated_linear_attention", "chunk_gla"),
