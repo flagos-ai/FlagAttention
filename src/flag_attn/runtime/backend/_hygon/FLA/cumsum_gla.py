@@ -604,7 +604,7 @@ def chunk_local_cumsum_kbar(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Scan aligned D512 gates and precompute the keys shared by the state V groups."""
     B, T, H, K = k.shape
-    BT, BK = 64, 128
+    BT, BK = 64, 64
     g_cumsum = torch.empty_like(g, dtype=torch.float32)
     kbar = torch.empty_like(k)
     grid = (K // BK, T // BT, B * H)
@@ -619,7 +619,7 @@ def chunk_local_cumsum_kbar(
         K=K,
         BT=BT,
         BK=BK,
-        num_warps=8,
+        num_warps=4,
         num_stages=1,
     )
     return g_cumsum, kbar

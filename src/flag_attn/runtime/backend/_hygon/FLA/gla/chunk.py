@@ -505,10 +505,11 @@ def chunk_gla_fwd_A_kernel_intra_sub_fused(
 
 _GLA_OUTPUT_CONFIGS = get_tuned_config("chunk_gla_fwd_kernel_o")
 _GLA_WIDE_OUTPUT_CONFIGS = {
+    (128, False): triton.Config({"BK": 128, "BV": 128}, num_warps=8, num_stages=1),
     (256, False): triton.Config({"BK": 32, "BV": 128}, num_warps=2, num_stages=1),
     (512, False): triton.Config({"BK": 32, "BV": 128}, num_warps=4, num_stages=2),
     (256, True): triton.Config({"BK": 64, "BV": 256}, num_warps=8, num_stages=2),
-    (512, True): triton.Config({"BK": 128, "BV": 128}, num_warps=8, num_stages=2),
+    (512, True): triton.Config({"BK": 128, "BV": 128}, num_warps=8, num_stages=1),
 }
 
 
@@ -553,8 +554,12 @@ def chunk_gla_fwd_kernel_o(
     IS_VARLEN: tl.constexpr,
     Q_PRETRANSFORMED: tl.constexpr = False,
     TUNE_WIDE_OUTPUT: tl.constexpr = False,
+    HEAD_FIRST: tl.constexpr = False,
 ):
-    i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    if HEAD_FIRST:
+        i_bh, i_t, i_v = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    else:
+        i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -1516,8 +1521,12 @@ def chunk_gla_fwd_o_gk(
 
     o = torch.empty_like(v)
 
+    # Neighboring workgroups read neighboring heads in the dense D128 path.
+    head_first = tune_wide_output and K == V == 128 and cu_seqlens is None
+
     def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), NT, B * HV)
+        value_tiles = triton.cdiv(V, meta["BV"])
+        return (B * HV, NT, value_tiles) if head_first else (value_tiles, NT, B * HV)
 
     chunk_gla_fwd_kernel_o[grid](
         q=q,
@@ -1538,6 +1547,7 @@ def chunk_gla_fwd_o_gk(
         STATE_V_FIRST=state_v_first,
         Q_PRETRANSFORMED=q_pretransformed,
         TUNE_WIDE_OUTPUT=tune_wide_output,
+        HEAD_FIRST=head_first,
     )
     return o
 
@@ -1590,8 +1600,11 @@ def chunk_gla_fwd_o_fused_intra(
         BV=BV,
         NC=NC,
         STATE_V_FIRST=state_v_first,
+        num_warps=2 if K == V == 64 and T % BT == 0 else 4,
     )
     return o
+
+
 def chunk_gla_bwd_dA(
     v: torch.Tensor,
     do: torch.Tensor,
@@ -1789,10 +1802,11 @@ def chunk_gla_fwd(
         and not output_final_state
         and not state_v_first
         and cu_seqlens is None
-        # The synchronized fused H path is beneficial for V=128 as well;
-        # keep V=64 on the general kernel because its tiny state is launch
-        # bound and the fused variant regresses there.
-        and v.shape[-1] >= 128
+        # The specialized D64 scan requires full tiles and dense BF16 inference.
+        and (
+            v.shape[-1] >= 128
+            or (fuse_intra and k.shape[-1] == v.shape[-1] == 64 and k.shape[1] % chunk_size == 0)
+        )
     )
     use_aligned_wide_gla = (
         use_fused_h_cumsum
@@ -1806,6 +1820,9 @@ def chunk_gla_fwd(
         and k.shape[-1] == v.shape[-1] == 256
         and k.shape[2] <= 32
     )
+    # The dense D128 output tiles spill on FlagTree gfx936 when both
+    # contractions are fused. Materialize BF16 A and keep the FP32 dot.
+    use_staged_output = fuse_intra and v.shape[-1] == 128
     if use_fused_h_cumsum and not tune_wide_gla:
         g_cumsum, h = chunk_fwd_h_fused_cumsum(
             k=k,
@@ -1843,7 +1860,7 @@ def chunk_gla_fwd(
         )
         del k_for_state
 
-    if fuse_intra and v.shape[-1] <= 128:
+    if fuse_intra and not use_staged_output:
         A = None
         o = chunk_gla_fwd_o_fused_intra(
             q=q,
@@ -1868,7 +1885,7 @@ def chunk_gla_fwd(
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
-            a_dtype=torch.bfloat16 if tune_wide_gla else torch.float32,
+            a_dtype=torch.bfloat16 if tune_wide_gla or use_staged_output else torch.float32,
             qbar=qbar,
         )
         o = chunk_gla_fwd_o_gk(
@@ -1882,7 +1899,7 @@ def chunk_gla_fwd(
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
             state_v_first=state_v_first,
-            tune_wide_output=tune_wide_gla,
+            tune_wide_output=tune_wide_gla or use_staged_output,
             q_pretransformed=qbar is not None,
         )
     return g_cumsum, A, h, ht, o
@@ -2044,7 +2061,15 @@ class ChunkGLAFunction(torch.autograd.Function):
             and cu_seqlens is None
             and not any(x is not None and x.requires_grad for x in (q, k, v, g))
         )
-        if use_fused_state:
+        # With enough batch-head pairs, parallel output tiles can
+        # amortize publishing the chunk-start states for full chunks.
+        use_parallel_d64 = (
+            use_fused_state and q.shape[-1] == v.shape[-1] == 64
+            and q.shape[1] % chunk_size == 0 and stream_fused_chunks >= 8
+            and 2 * q.shape[0] * q.shape[2]
+            >= torch.cuda.get_device_properties(q.device).multi_processor_count
+        )
+        if use_fused_state and not use_parallel_d64:
             o = chunk_gla_fwd_o_fused_state(
                 q=q,
                 k=k,
@@ -2111,8 +2136,7 @@ class ChunkGLAFunction(torch.autograd.Function):
         else:
             g = None
         if use_fused_intra:
-            # No input can require a backward graph on this path, so the
-            # materialized A is intentionally absent.
+            # This inference route does not require a backward graph.
             ctx.fused_intra = True
             return o, ht
         ctx.fused_intra = False
