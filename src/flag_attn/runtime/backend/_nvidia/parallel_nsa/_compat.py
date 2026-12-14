@@ -10,6 +10,17 @@ import functools
 import inspect
 import os
 
+if not os.environ.get("TRITON_PTXAS_PATH") and os.path.isfile("/usr/local/cuda/bin/ptxas"):
+    os.environ["TRITON_PTXAS_PATH"] = "/usr/local/cuda/bin/ptxas"
+
+if os.path.isfile("/usr/local/cuda/include/cuda.h"):
+    cuda_include = "/usr/local/cuda/include"
+    include_paths = os.environ.get("CPATH", "").split(os.pathsep)
+    if cuda_include not in include_paths:
+        os.environ["CPATH"] = os.pathsep.join([p for p in include_paths if p] + [cuda_include])
+    if not os.environ.get("CUDA_HOME"):
+        os.environ["CUDA_HOME"] = "/usr/local/cuda"
+
 import torch
 import triton
 import triton.language as tl
@@ -56,7 +67,9 @@ autotune_cache_kwargs = (
 maxnreg_kwargs = {'maxnreg': 255} if _CAPABILITY[0] else {}
 
 
+@functools.cache
 def get_multiprocessor_count(tensor_idx=0):
+    tensor_idx = 0 if tensor_idx is None else int(tensor_idx)
     if not _cuda_available():
         return 1
     try:

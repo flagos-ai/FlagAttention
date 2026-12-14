@@ -15,7 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_attn.parallel_nsa.bwd_preprocess import parallel_attn_bwd_preprocess
+from .ops import parallel_attn_bwd_preprocess
 from .utils import (
     _env_flag,
     LN2,
@@ -36,6 +36,7 @@ from ._compat import exp2, log2, make_tensor_descriptor, unflatten_program_id
 from ._compat import (
     IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_SM100,
+    TRITON_ABOVE_3_8_0,
     autocast_custom_bwd,
     autocast_custom_fwd,
     autotune_cache_kwargs,
@@ -44,6 +45,10 @@ from ._compat import (
     get_multiprocessor_count,
     maxnreg_kwargs,
 )
+
+
+
+
 
 
 def _select_compression_bq(
@@ -62,8 +67,8 @@ def _select_compression_bq(
     if fused_topk:
         target_m = 64
     else:
-        # B200 profiling: M=128 (BQ=8) is optimal for BK<=128, while K=192 (SPLIT_K) runs
-        # 1.61x faster at M=64 (BQ=4, BC=64) by avoiding register/SMEM spills (395+ TFLOPS).
+        # SM100 profiling favors M=128 for BK<=128. K=192 still favors M=64
+        # after late-V staging: BQ=8 increases register pressure and remains slower.
         target_m = 128 if (IS_NVIDIA_SM100 and BK <= 128 and BV <= 128) else 64
     bq = max(1, target_m // G)
     bq = min(bq, 8, BS, triton.next_power_of_2(TQ))
@@ -87,18 +92,38 @@ def _prune_warp_spec_configs(configs, nargs, **kwargs):
     return kept or configs[:1]
 
 
+def _prune_compression_fwd_configs(configs, nargs, **kwargs):
+    args = {**(nargs or {}), **kwargs}
+    configs = _prune_warp_spec_configs(configs, nargs, **kwargs)
+    if (IS_NVIDIA_SM100 and args.get('G') == 16
+            and args.get('K') in (128, 192) and args.get('V') == 128
+            and args.get('BV') == 128 and args.get('BS') == 64
+            and args.get('TQ', 0) >= (32768 if args.get('K') == 128 else 8192)
+            and args['q'].shape[0] * args.get('H', 0) * args.get('TQ', 0)
+                >= (131072 if args.get('K') == 128 else 32768)
+            and args.get('BQ') == (8 if args.get('K') == 128 else 4)
+            and args.get('T_BUCKET', 0) > 0 and args.get('USE_TMA', False)
+            and not args.get('IS_VARLEN', False) and not args.get('FUSED_TOPK', False)
+            and not args.get('USE_QO_TMA', False)):
+        # GPU 0 sweeps favor four warps and two stages; two warps spill heavily.
+        return [c for c in configs if c.num_warps == 4 and c.num_stages == 2
+                and not c.kwargs.get('WARP_SPECIALIZE', False)]
+    return configs
+
+
 def _build_fwd_dq_configs():
     warps = nsa_num_warps((2, 4, 8) if IS_NVIDIA_BLACKWELL else (1, 2, 4))
     stages = [2, 3, 4] if IS_NVIDIA_BLACKWELL else [2, 3]
     configs = [
-        triton.Config({'WARP_SPECIALIZE': False}, num_warps=w, num_stages=s, **maxnreg_kwargs)
+        triton.Config({'WARP_SPECIALIZE': False}, num_warps=w, num_stages=s, **regs)
         for w in warps
         for s in stages
+        for regs in ({}, maxnreg_kwargs)
     ]
-    if SUPPORTS_NSA_WARP_SPEC:
+    if SUPPORTS_NSA_WARP_SPEC and os.environ.get("FLAG_ATTN_NSA_CMP_WARP_SPEC", "0") == "1":
         ws_warps = [w for w in warps if w >= 4]
         configs += [
-            triton.Config({'WARP_SPECIALIZE': True}, num_warps=w, num_stages=s, **maxnreg_kwargs)
+            triton.Config({'WARP_SPECIALIZE': True}, num_warps=w, num_stages=s)
             for w in ws_warps
             for s in [2, 3, 4]
         ]
@@ -109,13 +134,14 @@ def _build_pingpong_configs():
     warps = nsa_num_warps((4, 8) if IS_NVIDIA_BLACKWELL else (4,))
     stages = [2, 3]
     configs = [
-        triton.Config({'WARP_SPECIALIZE': False}, num_warps=w, num_stages=s, **maxnreg_kwargs)
+        triton.Config({'WARP_SPECIALIZE': False}, num_warps=w, num_stages=s, **regs)
         for w in warps
         for s in stages
+        for regs in ({}, maxnreg_kwargs)
     ]
     if SUPPORTS_NSA_WARP_SPEC:
         configs += [
-            triton.Config({'WARP_SPECIALIZE': True}, num_warps=w, num_stages=s, **maxnreg_kwargs)
+            triton.Config({'WARP_SPECIALIZE': True}, num_warps=w, num_stages=s)
             for w in warps
             for s in stages
         ]
@@ -130,12 +156,12 @@ def _prune_pingpong_configs(configs, nargs, **kwargs):
 
 
 @triton.jit
-def _compression_fwd_softmax_update(
+def _compression_fwd_softmax_prepare(
     b_s_raw,
-    b_v,
     b_o,
     b_m,
     b_acc,
+    b_m_s,
     scale_log2,
     COND_RESCALE: tl.constexpr,
     EXP2_MODE: tl.constexpr,
@@ -148,22 +174,22 @@ def _compression_fwd_softmax_update(
         if scalar_max_1d((m_new - b_m) * scale_log2) > NSA_RESCALE_THRESHOLD:
             b_mp = b_m
             b_m = m_new
-            b_r = exp2((b_mp - b_m) * scale_log2)
+            b_mp_s = b_m_s
+            b_m_s = b_m * scale_log2
+            b_r = exp2(b_mp_s - b_m_s)
             b_acc = b_acc * b_r
             b_o = b_o * b_r[:, None]
-        b_m_s = b_m * scale_log2
         b_p = nsa_exp2(b_s_raw * scale_log2 - b_m_s[:, None], EXP2_MODE)
         b_acc = b_acc + tl.sum(b_p, 1)
     else:
-        b_mp = b_m
+        b_mp_s = b_m_s
         b_m = m_new
         b_m_s = b_m * scale_log2
-        b_r = exp2(b_mp * scale_log2 - b_m_s)
+        b_r = exp2(b_mp_s - b_m_s)
         b_p = nsa_exp2(b_s_raw * scale_log2 - b_m_s[:, None], EXP2_MODE)
         b_acc = b_acc * b_r + tl.sum(b_p, 1)
         b_o = b_o * b_r[:, None]
-    b_o = tl.dot(b_p.to(b_v.dtype), b_v, b_o)
-    return b_o, b_m, b_acc
+    return b_p, b_o, b_m, b_acc, b_m_s
 
 
 @triton.autotune(
@@ -447,8 +473,8 @@ def parallel_nsa_compression_fwd_pingpong_kernel(
 })
 @triton.autotune(
     configs=_build_fwd_dq_configs(),
-    key=['BC', 'BS', 'BK', 'BV', 'G', 'BQ', 'S', 'SPLIT_K', 'USE_TMA', 'FUSED_TOPK', 'COND_RESCALE', 'EXP2_MODE'],
-    prune_configs_by={'early_config_prune': _prune_warp_spec_configs},
+    key=['BC', 'BS', 'BK', 'BV', 'G', 'BQ', 'S', 'SPLIT_K', 'USE_TMA', 'FUSED_TOPK', 'COND_RESCALE', 'EXP2_MODE', 'T_BUCKET', 'DIRECT_GRID', 'USE_QO_TMA', 'UNIFIED_LOOP', 'LATE_V'],
+    prune_configs_by={'early_config_prune': _prune_compression_fwd_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['TQ', 'TK', 'TC_TOTAL', 'NTQ'])
@@ -468,6 +494,11 @@ def parallel_nsa_compression_fwd_kernel(
     TK,
     TC_TOTAL,
     NTQ,
+    T_BUCKET: tl.constexpr,
+    DIRECT_GRID: tl.constexpr,
+    USE_QO_TMA: tl.constexpr,
+    UNIFIED_LOOP: tl.constexpr,
+    LATE_V: tl.constexpr,
     H: tl.constexpr,
     HQ: tl.constexpr,
     G: tl.constexpr,
@@ -504,6 +535,13 @@ def parallel_nsa_compression_fwd_kernel(
     o_v = (i_v * BV).to(tl.int32) + tl.arange(0, BV)
     i_v_off = (i_v * BV).to(tl.int32)
 
+    if USE_QO_TMA:
+        tq_all = (TQ * tl.num_programs(2) // H).to(tl.int32)
+        qd = make_tensor_descriptor(q + i_h * G * K, [tq_all, G, K], [HQ * K, K, 1], [BQ, G, 128 if SPLIT_K else BK])
+        if SPLIT_K:
+            qd2 = make_tensor_descriptor(q + i_h * G * K, [tq_all, G, K], [HQ * K, K, 1], [BQ, G, 64])
+        od = make_tensor_descriptor(o + i_h * G * V, [tq_all, G, V], [HQ * V, V, 1], [BQ, G, BV])
+
     # Hoist TMA descriptors outside the persistent loop so each CTA builds tensormaps once.
     if IS_VARLEN:
         k_base_global = k + i_h * K
@@ -535,7 +573,8 @@ def parallel_nsa_compression_fwd_kernel(
     # FlashAttention-4 LPT (Longest-Processing-Time-First) strided persistent loop:
     # schedule the heaviest causal tiles (largest i_tb) first while keeping a strictly positive scf.for step.
     NTQ64 = NTQ.to(tl.int64)
-    for i_iter in range(pid_t, NTQ64, num_pid_t):
+    for i_step in range(1 if DIRECT_GRID else tl.cdiv(NTQ64 - pid_t, num_pid_t)):
+        i_iter = pid_t + i_step * num_pid_t
         i_tb_flat = NTQ64 - 1 - i_iter
         if IS_VARLEN:
             i_n = tl.load(chunk_indices_q + i_tb_flat * 2).to(tl.int32)
@@ -563,11 +602,17 @@ def parallel_nsa_compression_fwd_kernel(
         m_row = (o_q < TQ_seq) & (o_g < HQ)
         q_row_base = q + (bos_q + o_q[:, None].to(tl.int64)) * (HQ * K) + o_g[:, None].to(tl.int64) * K
         # [BQ*G, BK] — stays resident across both compression fwd and optional fused top-k!
-        if SPLIT_K:
-            b_q1 = tl.load(q_row_base + o_d1[None, :], mask=m_row[:, None], other=0.0)
-            b_q2 = tl.load(q_row_base + o_d2[None, :], mask=m_row[:, None] & (o_d2[None, :] < K), other=0.0)
+        if USE_QO_TMA:
+            b_q = qd.load([(bos_q + t_first).to(tl.int32), 0, 0]).reshape([BQ * G, 128 if SPLIT_K else BK])
+            if SPLIT_K:
+                b_q1 = b_q
+                b_q2 = qd2.load([(bos_q + t_first).to(tl.int32), 0, 128]).reshape([BQ * G, 64])
         else:
-            b_q = tl.load(q_row_base + o_d[None, :], mask=m_row[:, None] & (o_d[None, :] < K), other=0.0)
+            if SPLIT_K:
+                b_q1 = tl.load(q_row_base + o_d1[None, :], mask=m_row[:, None], other=0.0)
+                b_q2 = tl.load(q_row_base + o_d2[None, :], mask=m_row[:, None] & (o_d2[None, :] < K), other=0.0)
+            else:
+                b_q = tl.load(q_row_base + o_d[None, :], mask=m_row[:, None] & (o_d[None, :] < K), other=0.0)
 
         m_o = m_row[:, None] & (o_v[None, :] < V)
         p_o = o + (bos_q + o_q[:, None].to(tl.int64)) * (HQ * V) + o_g[:, None].to(tl.int64) * V + o_v[None, :]
@@ -581,35 +626,25 @@ def parallel_nsa_compression_fwd_kernel(
 
         b_o = tl.zeros([BQ * G, BV], dtype=tl.float32)
         b_m = tl.full([BQ * G], float('-inf'), dtype=tl.float32)
+        b_m_s = tl.full([BQ * G], float('-inf'), dtype=tl.float32)
         b_acc = tl.zeros([BQ * G], dtype=tl.float32)
 
         # 1. Full-visibility main loop: zero causal/bounds mask, TMA + SM100 warp specialization.
         # Keep WARP_SPECIALIZE branchless (COND_RESCALE=False) to avoid SM100 TMEM+if hoisting hazards.
-        if WARP_SPECIALIZE:
-            for i_c in tl.range(0, nc_full_end, BC, warp_specialize=True):
-                if SPLIT_K:
-                    b_k1 = k_desc1.load([boc_tma + i_c, 0])
-                    b_k2 = k_desc2.load([boc_tma + i_c, 128])
-                    b_v = v_desc.load([boc_tma + i_c, i_v_off])
-                    b_s = tl.dot(b_q1, tl.trans(b_k1))
-                    b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
-                else:
-                    b_k = k_desc.load([boc_tma + i_c, 0])
-                    b_v = v_desc.load([boc_tma + i_c, i_v_off])
-                    b_s = tl.dot(b_q, tl.trans(b_k))
-                b_o, b_m, b_acc = _compression_fwd_softmax_update(b_s, b_v, b_o, b_m, b_acc, scale_log2, False, EXP2_MODE)
-        else:
+        if not WARP_SPECIALIZE and not UNIFIED_LOOP:
             for i_c in range(0, nc_full_end, BC):
                 if USE_TMA:
                     if SPLIT_K:
                         b_k1 = k_desc1.load([boc_tma + i_c, 0])
                         b_k2 = k_desc2.load([boc_tma + i_c, 128])
-                        b_v = v_desc.load([boc_tma + i_c, i_v_off])
+                        if not LATE_V:
+                            b_v = v_desc.load([boc_tma + i_c, i_v_off])
                         b_s = tl.dot(b_q1, tl.trans(b_k1))
                         b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
                     else:
                         b_k = k_desc.load([boc_tma + i_c, 0])
-                        b_v = v_desc.load([boc_tma + i_c, i_v_off])
+                        if not LATE_V:
+                            b_v = v_desc.load([boc_tma + i_c, i_v_off])
                         b_s = tl.dot(b_q, tl.trans(b_k))
                 else:
                     o_c = i_c + tl.arange(0, BC)
@@ -623,21 +658,27 @@ def parallel_nsa_compression_fwd_kernel(
                     else:
                         b_k = tl.load(k_base + o_c64[:, None] * (H * K) + o_d[None, :], mask=(o_d[None, :] < K), other=0.0)
                         b_s = tl.dot(b_q, tl.trans(b_k))
-                b_o, b_m, b_acc = _compression_fwd_softmax_update(b_s, b_v, b_o, b_m, b_acc, scale_log2, COND_RESCALE, EXP2_MODE)
+                b_p, b_o, b_m, b_acc, b_m_s = _compression_fwd_softmax_prepare(b_s, b_o, b_m, b_acc, b_m_s, scale_log2, COND_RESCALE, EXP2_MODE)
+                # Stage V after QK and softmax, once the K tiles are no longer live.
+                if USE_TMA and LATE_V:
+                    b_v = v_desc.load([boc_tma + i_c, i_v_off])
+                b_o = tl.dot(b_p.to(b_v.dtype), b_v, b_o)
 
-        # 2. Boundary tail (0 or 1 iteration): per-row causal visibility mask `o_c < nc_r`.
-        for i_c in range(nc_full_end, NC_max, BC):
+        # Masked loop: one boundary tile after the full loop, or all tiles when unified.
+        for i_c in tl.range(0 if WARP_SPECIALIZE or UNIFIED_LOOP else nc_full_end, NC_max, BC, warp_specialize=WARP_SPECIALIZE):
             o_c = i_c + tl.arange(0, BC)
             if USE_TMA:
                 if SPLIT_K:
                     b_k1 = k_desc1.load([boc_tma + i_c, 0])
                     b_k2 = k_desc2.load([boc_tma + i_c, 128])
-                    b_v = v_desc.load([boc_tma + i_c, i_v_off])
+                    if not LATE_V:
+                        b_v = v_desc.load([boc_tma + i_c, i_v_off])
                     b_s = tl.dot(b_q1, tl.trans(b_k1))
                     b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
                 else:
                     b_k = k_desc.load([boc_tma + i_c, 0])
-                    b_v = v_desc.load([boc_tma + i_c, i_v_off])
+                    if not LATE_V:
+                        b_v = v_desc.load([boc_tma + i_c, i_v_off])
                     b_s = tl.dot(b_q, tl.trans(b_k))
             else:
                 m_c_load = o_c < TC_seq
@@ -654,21 +695,27 @@ def parallel_nsa_compression_fwd_kernel(
 
             b_s = tl.where(o_c[None, :] < nc_r[:, None], b_s, float('-inf'))
 
-            b_m, b_mp = tl.maximum(b_m, tl.max(b_s, 1)), b_m
-            b_mw_s = tl.where(b_m == float('-inf'), 0.0, b_m * scale_log2)
-            b_mp_s = tl.where(b_mp == float('-inf'), float('-inf'), b_mp * scale_log2)
+            b_mp_s = b_m_s
+            b_m = tl.maximum(b_m, tl.max(b_s, 1))
+            b_m_s = b_m * scale_log2
+            b_mw_s = tl.where(b_m == float('-inf'), 0.0, b_m_s)
             b_r = exp2(b_mp_s - b_mw_s)
             b_p = nsa_exp2(b_s * scale_log2 - b_mw_s[:, None], EXP2_MODE)
             b_acc = b_acc * b_r + tl.sum(b_p, 1)
             b_o = b_o * b_r[:, None]
+            if USE_TMA and LATE_V:
+                b_v = v_desc.load([boc_tma + i_c, i_v_off])
             b_o = tl.dot(b_p.to(b_v.dtype), b_v, b_o)
 
         has_valid = nc_r > 0
         b_acc_safe = tl.where(has_valid, b_acc, 1.0)
         b_o = tl.where(has_valid[:, None], b_o / b_acc_safe[:, None], 0.0)
-        b_lse_log2 = tl.where(has_valid, b_m * scale_log2 + log2(b_acc_safe), 0.0)
+        b_lse_log2 = tl.where(has_valid, b_m_s + log2(b_acc_safe), 0.0)
 
-        tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_o)
+        if USE_QO_TMA and t_first + BQ <= TQ_seq:
+            od.store([(bos_q + t_first).to(tl.int32), 0, i_v_off], b_o.to(o.dtype.element_ty).reshape([BQ, G, BV]))
+        else:
+            tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_o)
         if i_v == 0:
             tl.store(p_lse, (b_lse_log2 * LN2).to(p_lse.dtype.element_ty), mask=m_row)
 
@@ -750,11 +797,15 @@ def _compression_bwd_dq_update(b_q, b_k, b_v, b_do, b_lse_log2, b_delta, b_dq, s
 def _build_bwd_dq_configs():
     warps = nsa_num_warps((2, 4, 8) if IS_NVIDIA_BLACKWELL else (1, 2, 4))
     stages = [2, 3, 4] if IS_NVIDIA_BLACKWELL else [2, 3]
-    return [
-        triton.Config({'WARP_SPECIALIZE': False}, num_warps=w, num_stages=s, **maxnreg_kwargs)
+    configs = [
+        triton.Config({'WARP_SPECIALIZE': False}, num_warps=w, num_stages=s, **regs)
         for w in warps
         for s in stages
+        for regs in ({}, maxnreg_kwargs)
     ]
+    if SUPPORTS_NSA_WARP_SPEC and os.environ.get("FLAG_ATTN_NSA_CMP_WARP_SPEC", "0") == "1":
+        configs += [triton.Config({'WARP_SPECIALIZE': True}, num_warps=4, num_stages=st) for st in stages]
+    return configs
 
 
 @triton.heuristics({
@@ -762,7 +813,8 @@ def _build_bwd_dq_configs():
 })
 @triton.autotune(
     configs=_build_bwd_dq_configs(),
-    key=['BS', 'BK', 'BV', 'G', 'BQ', 'USE_TMA'],
+    key=['BC', 'BS', 'BK', 'BV', 'G', 'BQ', 'USE_TMA', 'SPLIT_K', 'T_BUCKET', 'USE_Q_TMA'],
+    prune_configs_by={'early_config_prune': _prune_warp_spec_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -790,6 +842,9 @@ def parallel_nsa_compression_bwd_kernel_dq(
     BK: tl.constexpr,
     BV: tl.constexpr,
     BQ: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    T_BUCKET: tl.constexpr,
+    USE_Q_TMA: tl.constexpr,
     USE_TMA: tl.constexpr,
     WARP_SPECIALIZE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -809,99 +864,79 @@ def parallel_nsa_compression_bwd_kernel_dq(
         bos = i_b * T.to(tl.int64)
         boc = i_b * tl.cdiv(T, BS).to(tl.int64)
 
+    if not IS_VARLEN:
+        i_tb = tl.cdiv(T, BQ) - 1 - i_tb
+
     TC = tl.cdiv(T, BS).to(tl.int32)
     scale_log2 = scale * RCP_LN2
 
     o_qg = tl.arange(0, BQ * G)
     o_q = (i_tb * BQ).to(tl.int32) + o_qg // G
     o_g = i_h * G + o_qg % G
-    o_d = tl.arange(0, BK)
-    o_v = (i_v * BV).to(tl.int32) + tl.arange(0, BV)
-
-    m_row = (o_q < T) & (o_g < HQ)
-    m_q = m_row[:, None] & (o_d[None, :] < K)
-    m_o = m_row[:, None] & (o_v[None, :] < V)
-
+    if SPLIT_K:
+        o_d = tl.arange(0, 128)
+        o_d2 = 128 + tl.arange(0, 64)
+    else:
+        o_d = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    m_row = o_q < T
     q_row = bos + o_q.to(tl.int64)
-    p_q = q + q_row[:, None] * (HQ * K) + o_g[:, None].to(tl.int64) * K + o_d[None, :]
-    p_dq = dq + (i_v * all + q_row[:, None]) * (HQ * K) + o_g[:, None].to(tl.int64) * K + o_d[None, :]
-    p_do = do + q_row[:, None] * (HQ * V) + o_g[:, None].to(tl.int64) * V + o_v[None, :]
-    p_lse = lse + q_row * HQ + o_g.to(tl.int64)
-    p_delta = delta + q_row * HQ + o_g.to(tl.int64)
-
-    b_q = tl.load(p_q, mask=m_q, other=0.0)
-    b_do = tl.load(p_do, mask=m_o, other=0.0)
-    b_lse_log2 = tl.load(p_lse, mask=m_row, other=0.0).to(tl.float32) * RCP_LN2
-    b_delta = tl.load(p_delta, mask=m_row, other=0.0).to(tl.float32)
-    b_delta = tl.where(i_v == 0, b_delta, 0.0)
-
+    q_base = q + q_row[:, None] * (HQ * K) + o_g[:, None] * K
+    dq_base = dq + (i_v * all + q_row[:, None]) * (HQ * K) + o_g[:, None] * K
+    if USE_Q_TMA:
+        qd = make_tensor_descriptor(q + i_h * G * K, [all.to(tl.int32), G, K], [HQ * K, K, 1], [BQ, G, 128 if SPLIT_K else BK])
+        b_q = qd.load([(bos + i_tb * BQ).to(tl.int32), 0, 0]).reshape([BQ * G, 128 if SPLIT_K else BK])
+    else:
+        b_q = tl.load(q_base + o_d[None, :], m_row[:, None] & (o_d[None, :] < K), 0)
+    if SPLIT_K:
+        if USE_Q_TMA:
+            qd2 = make_tensor_descriptor(q + i_h * G * K, [all.to(tl.int32), G, K], [HQ * K, K, 1], [BQ, G, 64])
+            b_q2 = qd2.load([(bos + i_tb * BQ).to(tl.int32), 0, 128]).reshape([BQ * G, 64])
+        else:
+            b_q2 = tl.load(q_base + o_d2[None, :], m_row[:, None] & (o_d2[None, :] < K), 0)
+        b_dq2 = tl.zeros([BQ * G, 64], tl.float32)
+    if USE_Q_TMA:
+        dod = make_tensor_descriptor(do + i_h * G * V, [all.to(tl.int32), G, V], [HQ * V, V, 1], [BQ, G, BV])
+        b_do = dod.load([(bos + i_tb * BQ).to(tl.int32), 0, (i_v * BV).to(tl.int32)]).reshape([BQ * G, BV])
+    else:
+        b_do = tl.load(do + q_row[:, None] * (HQ * V) + o_g[:, None] * V + o_v[None, :], m_row[:, None] & (o_v[None, :] < V), 0)
+    b_lse = tl.load(lse + q_row * HQ + o_g, m_row, 0) * RCP_LN2
+    b_delta = tl.load(delta + q_row * HQ + o_g, m_row, 0)
+    b_delta = tl.where(i_v == 0, b_delta, 0.)
     nc_r = tl.where(m_row, (o_q + 1) // BS, 0)
-    t_first = (i_tb * BQ).to(tl.int32)
-    t_last = tl.minimum(t_first + BQ - 1, T - 1)
-    NC_min = (t_first + 1) // BS
-    NC_max = (t_last + 1) // BS
-    nc_full_end = (NC_min // BC) * BC
-
+    nc_max = (tl.minimum(i_tb * BQ + BQ, T)).to(tl.int32) // BS
     k_base = k + (boc * H + i_h) * K
     v_base = v + (boc * H + i_h) * V
     if USE_TMA:
-        k_desc = make_tensor_descriptor(
-            base=k_base,
-            shape=[TC, K],
-            strides=[H * K, 1],
-            block_shape=[BC, BK],
-        )
-        v_desc = make_tensor_descriptor(
-            base=v_base,
-            shape=[TC, V],
-            strides=[H * V, 1],
-            block_shape=[BC, BV],
-        )
-        i_v_off = (i_v * BV).to(tl.int32)
-
-    b_dq = tl.zeros([BQ * G, BK], dtype=tl.float32)
-
-    # 1. Full-visibility loop (no causal or bounds mask needed).
-    if WARP_SPECIALIZE:
-        for i_c in tl.range(0, nc_full_end, BC, warp_specialize=True):
-            b_k = k_desc.load([i_c, 0])
-            b_v = v_desc.load([i_c, i_v_off])
-            b_dq = _compression_bwd_dq_update(b_q, b_k, b_v, b_do, b_lse_log2, b_delta, b_dq, scale_log2)
-    else:
-        for i_c in range(0, nc_full_end, BC):
-            if USE_TMA:
-                b_k = k_desc.load([i_c, 0])
-                b_v = v_desc.load([i_c, i_v_off])
-            else:
-                o_c = i_c + tl.arange(0, BC)
-                p_k = k_base + o_c[:, None].to(tl.int64) * (H * K) + o_d[None, :]
-                p_v = v_base + o_c[:, None].to(tl.int64) * (H * V) + o_v[None, :]
-                b_k = tl.load(p_k, mask=(o_d[None, :] < K), other=0.0)
-                b_v = tl.load(p_v, mask=(o_v[None, :] < V), other=0.0)
-            b_dq = _compression_bwd_dq_update(b_q, b_k, b_v, b_do, b_lse_log2, b_delta, b_dq, scale_log2)
-
-    # 2. Boundary tail (0 or 1 iteration): mask `o_c < nc_r`.
-    for i_c in range(nc_full_end, NC_max, BC):
+        kd = make_tensor_descriptor(k_base, [TC, K], [H * K, 1], [BC, 128 if SPLIT_K else BK])
+        if SPLIT_K:
+            kd2 = make_tensor_descriptor(k_base, [TC, K], [H * K, 1], [BC, 64])
+        vd = make_tensor_descriptor(v_base, [TC, V], [H * V, 1], [BC, BV])
+    b_dq = tl.zeros([BQ * G, 128 if SPLIT_K else BK], tl.float32)
+    for i_c in tl.range(0, nc_max, BC, warp_specialize=WARP_SPECIALIZE):
         o_c = i_c + tl.arange(0, BC)
         if USE_TMA:
-            b_k = k_desc.load([i_c, 0])
-            b_v = v_desc.load([i_c, i_v_off])
+            b_k = kd.load([i_c, 0])
+            b_v = vd.load([i_c, (i_v * BV).to(tl.int32)])
+            if SPLIT_K:
+                b_k2 = kd2.load([i_c, 128])
         else:
-            m_c_load = o_c < TC
-            p_k = k_base + o_c[:, None].to(tl.int64) * (H * K) + o_d[None, :]
-            p_v = v_base + o_c[:, None].to(tl.int64) * (H * V) + o_v[None, :]
-            b_k = tl.load(p_k, mask=m_c_load[:, None] & (o_d[None, :] < K), other=0.0)
-            b_v = tl.load(p_v, mask=m_c_load[:, None] & (o_v[None, :] < V), other=0.0)
-
-        b_s = tl.dot(b_q, tl.trans(b_k)) * scale_log2
-        b_p = exp2(b_s - b_lse_log2[:, None])
-        b_p = tl.where(o_c[None, :] < nc_r[:, None], b_p, 0.0)
+            b_k = tl.load(k_base + o_c[:, None] * H * K + o_d[None, :], (o_c[:, None] < TC) & (o_d[None, :] < K), 0)
+            b_v = tl.load(v_base + o_c[:, None] * H * V + o_v[None, :], (o_c[:, None] < TC) & (o_v[None, :] < V), 0)
+            if SPLIT_K:
+                b_k2 = tl.load(k_base + o_c[:, None] * H * K + o_d2[None, :], (o_c[:, None] < TC) & (o_d2[None, :] < K), 0)
+        b_s = tl.dot(b_q, tl.trans(b_k))
+        if SPLIT_K:
+            b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
+        b_p = tl.where(o_c[None, :] < nc_r[:, None], exp2(b_s * scale_log2 - b_lse[:, None]), 0.)
         b_dp = tl.dot(b_do, tl.trans(b_v))
-        b_ds = b_p * (b_dp.to(tl.float32) - b_delta[:, None])
-        b_dq = tl.dot(b_ds.to(b_k.dtype), b_k, b_dq)
-
-    b_dq *= scale
-    tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_q)
+        b_ds = (b_p * (b_dp - b_delta[:, None])).to(b_k.dtype)
+        b_dq = tl.dot(b_ds, b_k, b_dq)
+        if SPLIT_K:
+            b_dq2 = tl.dot(b_ds, b_k2, b_dq2)
+    tl.store(dq_base + o_d[None, :], (b_dq * scale).to(dq.dtype.element_ty), m_row[:, None] & (o_d[None, :] < K))
+    if SPLIT_K:
+        tl.store(dq_base + o_d2[None, :], (b_dq2 * scale).to(dq.dtype.element_ty), m_row[:, None] & (o_d2[None, :] < K))
 
 
 def _prune_compression_dkv_bq(configs, nargs, **kwargs):
@@ -909,13 +944,16 @@ def _prune_compression_dkv_bq(configs, nargs, **kwargs):
     G = args.get('G', 1)
     BK = args.get('BK', 0)
     BV = args.get('BV', 0)
-    max_n = 256 if (IS_NVIDIA_BLACKWELL and BK <= 128 and BV <= 128) else 128
+    max_n = 256 if (IS_NVIDIA_BLACKWELL and (BK <= 128 or args.get("SPLIT_K", False)) and BV <= 128) else 128
     kept = [
         c for c in configs
-        if c.kwargs['BQ'] * G >= 16
+        if (not c.kwargs.get('WARP_SPECIALIZE', False) or (args.get('USE_TMA', False) and c.kwargs['BQ'] * G >= 64))
+        and c.kwargs['BQ'] * G >= 16
         and (c.kwargs['BQ'] == max(1, triton.cdiv(16, G))
-             or (c.kwargs['BQ'] * G <= max_n and BK <= 128 and BV <= 128))
+             or (c.kwargs['BQ'] * G <= max_n and (BK <= 128 or args.get("SPLIT_K", False)) and BV <= 128))
     ]
+    if args.get("T", 0) >= 2048 and G >= 16:
+        kept = [c for c in kept if c.num_warps >= 4 and c.kwargs["BQ"] >= 4]
     return kept
 
 
@@ -923,12 +961,19 @@ def _build_compression_dkv_configs():
     warps = nsa_num_warps((2, 4, 8) if IS_NVIDIA_BLACKWELL else (1, 2, 4))
     stages = [2, 3, 4] if IS_NVIDIA_BLACKWELL else [2, 3]
     bqs = [1, 2, 4, 8] if IS_NVIDIA_BLACKWELL else [1, 2, 4]
-    return [
-        triton.Config({'BQ': bq}, num_warps=w, num_stages=s, **maxnreg_kwargs)
+    configs = [
+        triton.Config({'BQ': bq, 'WARP_SPECIALIZE': False}, num_warps=w, num_stages=s, **regs)
         for bq in bqs
         for w in warps
         for s in stages
+        for regs in ({}, maxnreg_kwargs)
     ]
+    # Triton 3.7 dKV specialization failed HoistTMEMAlloc with split loops,
+    # and stalled compilation with the unified loop. Keep it off on that release.
+    if SUPPORTS_NSA_WARP_SPEC and TRITON_ABOVE_3_8_0:
+        configs += [triton.Config({'BQ': bq, 'WARP_SPECIALIZE': True}, num_warps=4, num_stages=st)
+                    for bq in bqs for st in stages]
+    return configs
 
 
 @triton.heuristics({
@@ -936,7 +981,8 @@ def _build_compression_dkv_configs():
 })
 @triton.autotune(
     configs=_build_compression_dkv_configs(),
-    key=['BS', 'BK', 'BV', 'G', 'T_BUCKET', 'LAYOUT'],
+    key=['BS', 'BK', 'BV', 'G', 'T_BUCKET', 'LAYOUT', 'SPLIT_K', 'Q_CHUNK', 'USE_TMA', 'ATOMIC'],
+    reset_to_zero=['dk', 'dv'],
     prune_configs_by={'early_config_prune': _prune_compression_dkv_bq},
     **autotune_cache_kwargs,
 )
@@ -969,14 +1015,23 @@ def parallel_nsa_compression_bwd_kernel_dkv(
     T_BUCKET: tl.constexpr,
     LAYOUT: tl.constexpr,
     BQ: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    Q_CHUNK: tl.constexpr,
+    NSPLIT_Q: tl.constexpr,
+    ATOMIC: tl.constexpr,
+    WARP_SPECIALIZE: tl.constexpr,
+    USE_TMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
+    i_sq = tl.program_id(2).to(tl.int64)
+    i_out = 0 if ATOMIC else i_sq
     i_v, i_c = unflatten_program_id(tl.cdiv(V, BV))
     i_bh = tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
 
     T, TC = T.to(tl.int64), TC.to(tl.int64)
     all = B * TC
+    all_q = (B * T).to(tl.int32)
 
     if IS_VARLEN:
         i_n, i_c = tl.load(chunk_indices + i_c * 2).to(tl.int64), tl.load(chunk_indices + i_c * 2 + 1).to(tl.int64)
@@ -990,19 +1045,24 @@ def parallel_nsa_compression_bwd_kernel_dkv(
 
     scale_log2 = scale * RCP_LN2
     o_c = i_c * BC + tl.arange(0, BC)
-    o_d = tl.arange(0, BK)
+    o_d = tl.arange(0, 128 if SPLIT_K else BK)
+    if SPLIT_K:
+        o_d2 = 128 + tl.arange(0, 64)
     o_v = i_v * BV + tl.arange(0, BV)
     m_k = (o_c[:, None] < TC) & (o_d[None, :] < K)
     m_v = (o_c[:, None] < TC) & (o_v[None, :] < V)
     p_k = k + (boc * H + i_h) * K + o_c[:, None] * (H * K) + o_d[None, :]
     p_v = v + (boc * H + i_h) * V + o_c[:, None] * (H * V) + o_v[None, :]
-    p_dk = dk + (i_v * all * H + boc * H + i_h) * K + o_c[:, None] * (H * K) + o_d[None, :]
-    p_dv = dv + (boc * H + i_h) * V + o_c[:, None] * (H * V) + o_v[None, :]
+    p_dk = dk + ((i_out * tl.cdiv(V, BV) + i_v) * all * H + boc * H + i_h) * K + o_c[:, None] * (H * K) + o_d[None, :]
+    p_dv = dv + (i_out * all * H + boc * H + i_h) * V + o_c[:, None] * (H * V) + o_v[None, :]
 
     # [BC, BK] / [BC, BV]
     b_k = tl.load(p_k, mask=m_k, other=0.0)
     b_v = tl.load(p_v, mask=m_v, other=0.0)
-    b_dk = tl.zeros([BC, BK], dtype=tl.float32)
+    b_dk = tl.zeros([BC, 128 if SPLIT_K else BK], dtype=tl.float32)
+    if SPLIT_K:
+        b_k2 = tl.load(k + (boc * H + i_h) * K + o_c[:, None] * H * K + o_d2[None, :], mask=(o_c[:, None] < TC) & (o_d2[None, :] < K), other=0.)
+        b_dk2 = tl.zeros([BC, 64], tl.float32)
     b_dv = tl.zeros([BC, BV], dtype=tl.float32)
 
     o_qg = tl.arange(0, BQ * G)
@@ -1012,83 +1072,61 @@ def parallel_nsa_compression_bwd_kernel_dkv(
     # Earliest query that can see at least the first block `i_c * BC` in this tile.
     q_start = (i_c * BC + 1) * BS - 1
     # First query from which all BC blocks in this tile are causally visible.
-    q_full = (i_c * BC + BC) * BS - 1
-    q_diag_end = tl.minimum(T, q_full)
-    q_main_start = q_start + tl.cdiv(tl.maximum(0, q_diag_end - q_start), BQ) * BQ
-    q_main_end = q_main_start + (tl.maximum(0, T - q_main_start) // BQ) * BQ
+    q_start = tl.maximum(q_start, i_sq * Q_CHUNK)
+    T = tl.minimum(T, (i_sq + 1) * Q_CHUNK)
+    q_start = tl.minimum(q_start, T)
+    if USE_TMA:
+        # Use global query extents so varlen sequence starts need not be aligned.
+        qd = make_tensor_descriptor(q + i_h * G * K, [all_q, G, K], [HQ * K, K, 1], [BQ, G, 128 if SPLIT_K else BK])
+        if SPLIT_K:
+            qd2 = make_tensor_descriptor(q + i_h * G * K, [all_q, G, K], [HQ * K, K, 1], [BQ, G, 64])
+        dod = make_tensor_descriptor(do + i_h * G * V, [all_q, G, V], [HQ * V, V, 1], [BQ, G, BV])
 
-    # 1. Diagonal prefix: causal visibility varies across o_c.
-    for i in range(q_start, q_main_start, BQ):
+    # One streaming loop shares staging buffers across diagonal, bulk, and tail.
+    for i in tl.range(q_start, T, BQ, warp_specialize=WARP_SPECIALIZE):
         o_q = i + o_qg // G
         m_q = o_q < T
-        p_q = q + (bos + o_q[:, None]) * (HQ * K) + o_g[:, None] * K + o_d[None, :]
-        p_do = do + (bos + o_q[:, None]) * (HQ * V) + o_g[:, None] * V + o_v[None, :]
-        p_lse = lse + (bos + o_q) * HQ + o_g
-        p_delta = delta + (bos + o_q) * HQ + o_g
-
-        b_q = tl.load(p_q, mask=m_q[:, None] & (o_d[None, :] < K), other=0.0)
-        b_do = tl.load(p_do, mask=m_q[:, None] & (o_v[None, :] < V), other=0.0)
-        b_lse_log2 = tl.load(p_lse, mask=m_q, other=0.0).to(tl.float32) * RCP_LN2
-        b_delta = tl.load(p_delta, mask=m_q, other=0.0).to(tl.float32)
-        b_delta = tl.where(i_v == 0, b_delta, 0.0)
-
-        b_s = tl.dot(b_k, tl.trans(b_q)) * scale_log2
-        b_p = exp2(b_s - b_lse_log2[None, :])
-        b_p = tl.where(m_q[None, :] & (o_q[None, :] >= o_c_end[:, None]), b_p, 0.0)
-
+        if USE_TMA:
+            b_q = qd.load([(bos + i).to(tl.int32), 0, 0]).reshape([BQ * G, 128 if SPLIT_K else BK])
+            if SPLIT_K:
+                b_q2 = qd2.load([(bos + i).to(tl.int32), 0, 128]).reshape([BQ * G, 64])
+            b_do = dod.load([(bos + i).to(tl.int32), 0, (i_v * BV).to(tl.int32)]).reshape([BQ * G, BV])
+        else:
+            p_q = q + (bos + o_q[:, None]) * HQ * K + o_g[:, None] * K
+            b_q = tl.load(p_q + o_d[None, :], m_q[:, None] & (o_d[None, :] < K), 0.)
+            if SPLIT_K:
+                b_q2 = tl.load(p_q + o_d2[None, :], m_q[:, None] & (o_d2[None, :] < K), 0.)
+            b_do = tl.load(do + (bos + o_q[:, None]) * HQ * V + o_g[:, None] * V + o_v[None, :], m_q[:, None] & (o_v[None, :] < V), 0.)
+        b_lse = tl.load(lse + (bos + o_q) * HQ + o_g, m_q, 0.).to(tl.float32) * RCP_LN2
+        b_delta = tl.load(delta + (bos + o_q) * HQ + o_g, m_q, 0.).to(tl.float32)
+        b_delta = tl.where(i_v == 0, b_delta, 0.)
+        b_s = tl.dot(b_k, tl.trans(b_q))
+        if SPLIT_K:
+            b_s = tl.dot(b_k2, tl.trans(b_q2), b_s)
+        b_p = exp2(b_s * scale_log2 - b_lse[None, :])
+        b_p = tl.where(m_q[None, :] & (o_q[None, :] >= o_c_end[:, None]), b_p, 0.)
         b_dv = tl.dot(b_p.to(b_do.dtype), b_do, b_dv)
         b_dp = tl.dot(b_v, tl.trans(b_do))
-        b_ds = b_p * (b_dp.to(tl.float32) - b_delta[None, :])
-        b_dk = tl.dot(b_ds.to(b_q.dtype), b_q, b_dk)
-
-    # 2. Steady-state bulk loop: all BC blocks are causally visible and all BQ queries are in-bounds.
-    for i in range(q_main_start, q_main_end, BQ):
-        o_q = i + o_qg // G
-        p_q = q + (bos + o_q[:, None]) * (HQ * K) + o_g[:, None] * K + o_d[None, :]
-        p_do = do + (bos + o_q[:, None]) * (HQ * V) + o_g[:, None] * V + o_v[None, :]
-        p_lse = lse + (bos + o_q) * HQ + o_g
-        p_delta = delta + (bos + o_q) * HQ + o_g
-
-        b_q = tl.load(p_q, mask=(o_d[None, :] < K), other=0.0)
-        b_do = tl.load(p_do, mask=(o_v[None, :] < V), other=0.0)
-        b_lse_log2 = tl.load(p_lse).to(tl.float32) * RCP_LN2
-        b_delta = tl.load(p_delta).to(tl.float32)
-        b_delta = tl.where(i_v == 0, b_delta, 0.0)
-
-        b_s = tl.dot(b_k, tl.trans(b_q)) * scale_log2
-        b_p = exp2(b_s - b_lse_log2[None, :])
-
-        b_dv = tl.dot(b_p.to(b_do.dtype), b_do, b_dv)
-        b_dp = tl.dot(b_v, tl.trans(b_do))
-        b_ds = b_p * (b_dp.to(tl.float32) - b_delta[None, :])
-        b_dk = tl.dot(b_ds.to(b_q.dtype), b_q, b_dk)
-
-    # 3. Tail (0 or 1 iteration): mask `o_q < T`.
-    for i in range(q_main_end, T, BQ):
-        o_q = i + o_qg // G
-        m_q = o_q < T
-        p_q = q + (bos + o_q[:, None]) * (HQ * K) + o_g[:, None] * K + o_d[None, :]
-        p_do = do + (bos + o_q[:, None]) * (HQ * V) + o_g[:, None] * V + o_v[None, :]
-        p_lse = lse + (bos + o_q) * HQ + o_g
-        p_delta = delta + (bos + o_q) * HQ + o_g
-
-        b_q = tl.load(p_q, mask=m_q[:, None] & (o_d[None, :] < K), other=0.0)
-        b_do = tl.load(p_do, mask=m_q[:, None] & (o_v[None, :] < V), other=0.0)
-        b_lse_log2 = tl.load(p_lse, mask=m_q, other=0.0).to(tl.float32) * RCP_LN2
-        b_delta = tl.load(p_delta, mask=m_q, other=0.0).to(tl.float32)
-        b_delta = tl.where(i_v == 0, b_delta, 0.0)
-
-        b_s = tl.dot(b_k, tl.trans(b_q)) * scale_log2
-        b_p = tl.where(m_q[None, :], exp2(b_s - b_lse_log2[None, :]), 0.0)
-
-        b_dv = tl.dot(b_p.to(b_do.dtype), b_do, b_dv)
-        b_dp = tl.dot(b_v, tl.trans(b_do))
-        b_ds = b_p * (b_dp.to(tl.float32) - b_delta[None, :])
-        b_dk = tl.dot(b_ds.to(b_q.dtype), b_q, b_dk)
+        b_ds = (b_p * (b_dp - b_delta[None, :])).to(b_q.dtype)
+        b_dk = tl.dot(b_ds, b_q, b_dk)
+        if SPLIT_K:
+            b_dk2 = tl.dot(b_ds, b_q2, b_dk2)
 
     b_dk *= scale
-    tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_k)
-    tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_v)
+    if ATOMIC:
+        tl.atomic_add(p_dk, b_dk, mask=m_k, sem="relaxed")
+    else:
+        tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_k)
+    if SPLIT_K:
+        p_dk2 = dk + ((i_out * tl.cdiv(V, BV) + i_v) * all * H + boc * H + i_h) * K + o_c[:, None] * H * K + o_d2[None, :]
+        if ATOMIC:
+            tl.atomic_add(p_dk2, b_dk2 * scale, (o_c[:, None] < TC) & (o_d2[None, :] < K), sem="relaxed")
+        else:
+            tl.store(p_dk2, (b_dk2 * scale).to(p_dk2.dtype.element_ty), (o_c[:, None] < TC) & (o_d2[None, :] < K))
+    if ATOMIC:
+        tl.atomic_add(p_dv, b_dv, mask=m_v, sem="relaxed")
+    else:
+        tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_v)
 
 
 def parallel_nsa_compression_fwd(
@@ -1131,12 +1169,7 @@ def parallel_nsa_compression_fwd(
             S = S_pow2
             block_indices = torch.empty(B, TQ, H, S, dtype=torch.int32, device=q.device)
 
-    # On SM100 (B200) for K<=128 & V<=128, widen KV tile BC to 128 (matches NVIDIA SM100 FMHA 128x128);
-    # for K=192 (SPLIT_K), keep BC=64 to stay comfortably within SMEM/register budgets.
-    if IS_NVIDIA_SM100 and not fused_topk and BK <= 128 and BV <= 128 and BS < 128 and k.shape[1] >= 128:
-        BC = 128
-    else:
-        BC = BS
+    BC = BS
 
     is_decode = (cu_seqlens_q is not cu_seqlens_k) or (cu_seqlens_q is None and TQ < TK)
     use_tma = can_use_tma(k, v, max_block_dim=max(BC, 128 if split_k else BK, BV))
@@ -1160,12 +1193,12 @@ def parallel_nsa_compression_fwd(
         and BV <= 128
         and (bq_pp * G == 64)
         and TQ >= 2 * bq_pp
-        and _env_flag('FLAG_ATTN_NSA_CMP_PINGPONG', 'FLA_NSA_CMP_PINGPONG', '1') != '0'
+        and _env_flag('FLAG_ATTN_NSA_CMP_PINGPONG', 'FLA_NSA_CMP_PINGPONG', '0') != '0'
     )
     if use_pingpong:
         NPQ = triton.cdiv(TQ, 2 * bq_pp)
         num_sms = get_multiprocessor_count(q.device.index)
-        target_ctas = max(1, num_sms * 4)
+        target_ctas = max(1, num_sms * int(os.environ.get("FLAG_ATTN_NSA_CMP_GRID", "8") or "4"))
         grid_t = min(NPQ, max(1, triton.cdiv(target_ctas, max(1, B * H * NV))))
         o = torch.empty(B, TQ, HQ, V, dtype=v.dtype, device=q.device)
         lse = torch.empty(B, TQ, HQ, dtype=torch.float, device=q.device)
@@ -1201,6 +1234,7 @@ def parallel_nsa_compression_fwd(
     BQ = _select_compression_bq(
         G=G, TQ=TQ, BS=BS, BK=BK, BV=BV, is_decode=is_decode, fused_topk=fused_topk,
     )
+    BQ = int(os.environ.get("FLAG_ATTN_NSA_CMP_BQ", BQ))
     exp2_mode = select_nsa_exp2_mode(use_tma=use_tma, tile_elems=BQ * G * BC)
     cond_rescale = SUPPORTS_NSA_COND_RESCALE
 
@@ -1214,10 +1248,19 @@ def parallel_nsa_compression_fwd(
         chunk_indices_q = None
         NTQ = triton.cdiv(TQ, BQ)
 
+    # K=192 benefits from one masked loop and a larger persistent grid on SM100.
+    unified_loop = (
+        IS_NVIDIA_SM100 and split_k and G == 16 and V == 128
+        and BV == 128
+        and BS == 64 and TQ >= 8192 and B * H * TQ >= 32768 and not is_decode
+        and cu_seqlens_q is None and not fused_topk and use_tma
+    )
+    grid_multiplier = os.environ.get("FLAG_ATTN_NSA_CMP_GRID", "16" if unified_loop else "8")
+    direct_grid = grid_multiplier == "0"
     # Cap persistent CTA count to saturate SMs while minimizing TMA descriptor scratch & setup cost.
-    if use_tma and NTQ > 0:
+    if use_tma and NTQ > 0 and not direct_grid:
         num_sms = get_multiprocessor_count(q.device.index)
-        target_ctas = max(1, num_sms * 4)
+        target_ctas = max(1, num_sms * int(grid_multiplier or "4"))
         grid_t = min(NTQ, max(1, triton.cdiv(target_ctas, max(1, B * H * NV))))
     else:
         grid_t = NTQ
@@ -1242,6 +1285,16 @@ def parallel_nsa_compression_fwd(
         TK=TK,
         TC_TOTAL=k.shape[1],
         NTQ=NTQ,
+        T_BUCKET=0 if TQ <= 2048 else 1 if TQ <= 16384 else 2,
+        DIRECT_GRID=direct_grid,
+        UNIFIED_LOOP=unified_loop,
+        LATE_V=unified_loop or (
+            IS_NVIDIA_SM100 and K == 128 and V == 128 and G == 16
+            and BV == 128
+            and BS == 64 and TQ >= 32768 and B * H * TQ >= 131072 and not is_decode
+            and cu_seqlens_q is None and not fused_topk and use_tma
+        ),
+        USE_QO_TMA=can_use_tma(q, o) and os.environ.get("FLAG_ATTN_NSA_CMP_QO_TMA", "0") == "1",
         H=H,
         HQ=HQ,
         G=G,
@@ -1275,16 +1328,20 @@ def parallel_nsa_compression_bwd(
     cu_seqlens: torch.LongTensor | None = None,
     token_indices: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
+    delta: torch.Tensor | None = None,
+    need_dq: bool = True,
+    need_dkv: bool = True,
 ):
     B, T, HQ, K, V = *q.shape, v.shape[-1]
     TC = k.shape[1]
     H = k.shape[2]
     G = HQ // H
     BC = BS = block_size
-    BK = max(triton.next_power_of_2(K), 16)
+    split_k = 128 < K <= 192
+    BK = 192 if split_k else max(triton.next_power_of_2(K), 16)
     BV = min(128, max(triton.next_power_of_2(v.shape[-1]), 16))
     NV = triton.cdiv(V, BV)
-    T_BUCKET = 0 if T < 8192 else 1 if T < 32768 else 2
+    T_BUCKET = 0 if T <= 2048 else 1 if T <= 16384 else 2
     LAYOUT = int(cu_seqlens is not None)
     if cu_seqlens is not None:
         chunk_offsets = prepare_chunk_offsets(cu_seqlens, BS)
@@ -1295,55 +1352,76 @@ def parallel_nsa_compression_bwd(
         chunk_indices, chunk_offsets = None, None
         NC = triton.cdiv(triton.cdiv(T, BS), BC)
 
-    delta = parallel_attn_bwd_preprocess(o, do)
+    if delta is None:
+        delta = parallel_attn_bwd_preprocess(o, do)
 
-    BQ_dq = _select_compression_bq(G=G, TQ=T, BS=BS, BK=BK, BV=BV, is_decode=False)
-    use_tma = can_use_tma(k, v, max_block_dim=max(BC, BK, BV))
-    if use_tma:
-        ensure_triton_allocator()
-    if cu_seqlens is not None:
-        chunk_indices_q = prepare_chunk_indices(cu_seqlens, BQ_dq) if BQ_dq > 1 else (
-            token_indices if token_indices is not None else prepare_token_indices(cu_seqlens)
+    dq = None
+    if need_dq:
+        BQ_dq = _select_compression_bq(G=G, TQ=T, BS=BS, BK=BK, BV=BV, is_decode=False)
+        if IS_NVIDIA_SM100 and G == 16 and V <= 128 and T >= 2048:
+            BQ_dq = 8 if split_k else 4
+        BQ_dq = int(os.environ.get("FLAG_ATTN_NSA_CMP_DQ_BQ", BQ_dq))
+        use_tma = can_use_tma(k, v, max_block_dim=max(BC, 128 if split_k else BK, BV))
+        if use_tma:
+            ensure_triton_allocator()
+        if cu_seqlens is not None:
+            chunk_indices_q = prepare_chunk_indices(cu_seqlens, BQ_dq) if BQ_dq > 1 else (
+                token_indices if token_indices is not None else prepare_token_indices(cu_seqlens)
+            )
+            NTQ = len(chunk_indices_q)
+        else:
+            chunk_indices_q = None
+            NTQ = triton.cdiv(T, BQ_dq)
+
+        dq = torch.empty(q.shape if NV == 1 else (NV, *q.shape), dtype=q.dtype if NV == 1 else torch.float, device=q.device)
+        grid = (NTQ, NV, B * H)
+        parallel_nsa_compression_bwd_kernel_dq[grid](
+            q=q,
+            k=k,
+            v=v,
+            lse=lse,
+            delta=delta,
+            do=do,
+            dq=dq,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_indices_q=chunk_indices_q,
+            chunk_offsets=chunk_offsets,
+            T=T,
+            B=B,
+            H=H,
+            HQ=HQ,
+            G=G,
+            K=K,
+            V=V,
+            BC=int(os.environ.get("FLAG_ATTN_NSA_CMP_DQ_BC", BS)),
+            BS=BS,
+            BK=BK,
+            BV=BV,
+            BQ=BQ_dq,
+            USE_Q_TMA=can_use_tma(q, do) and os.environ.get("FLAG_ATTN_NSA_CMP_DQ_Q_TMA", "0") == "1",
+            SPLIT_K=split_k,
+            T_BUCKET=T_BUCKET,
+            USE_TMA=use_tma,
         )
-        NTQ = len(chunk_indices_q)
-    else:
-        chunk_indices_q = None
-        NTQ = triton.cdiv(T, BQ_dq)
+        dq = dq if NV == 1 else dq.sum(0)
 
-    dq = torch.empty(NV, *q.shape, dtype=q.dtype if NV == 1 else torch.float, device=q.device)
-    grid = (NTQ, NV, B * H)
-    parallel_nsa_compression_bwd_kernel_dq[grid](
-        q=q,
-        k=k,
-        v=v,
-        lse=lse,
-        delta=delta,
-        do=do,
-        dq=dq,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices_q=chunk_indices_q,
-        chunk_offsets=chunk_offsets,
-        T=T,
-        B=B,
-        H=H,
-        HQ=HQ,
-        G=G,
-        K=K,
-        V=V,
-        BC=BC,
-        BS=BS,
-        BK=BK,
-        BV=BV,
-        BQ=BQ_dq,
-        USE_TMA=use_tma,
-    )
-    dq = dq.squeeze(0) if NV == 1 else dq.sum(0)
+    if not need_dkv:
+        return dq, None, None
 
-    dk = torch.empty(NV, *k.shape, dtype=k.dtype if NV == 1 else torch.float, device=q.device)
-    dv = torch.empty(v.shape, dtype=v.dtype, device=q.device)
+    # Short sequences have only a few KV tiles; use more query partitions to fill SMs.
+    default_q_chunk = "128" if 4096 <= T <= 8192 else "2048"
+    Q_CHUNK = int(_env_flag("FLAG_ATTN_NSA_CMP_Q_CHUNK", "FLA_NSA_CMP_Q_CHUNK", default_q_chunk)) if cu_seqlens is None and T >= 2048 else T
+    NSPLIT_Q = triton.cdiv(T, Q_CHUNK)
+    atomic = NSPLIT_Q > 1 and os.environ.get("FLAG_ATTN_NSA_CMP_ATOMIC", "1") == "1"
+    n_out = 1 if atomic else NSPLIT_Q
+    dk = torch.empty((n_out, NV, *k.shape), dtype=torch.float if NSPLIT_Q * NV > 1 else k.dtype, device=q.device)
+    dv = torch.empty((n_out, *v.shape), dtype=torch.float if NSPLIT_Q > 1 else v.dtype, device=q.device)
 
-    grid = (NV * NC, B * H)
+    if atomic:
+        dk.zero_()
+        dv.zero_()
+    grid = (NV * NC, B * H, NSPLIT_Q)
     parallel_nsa_compression_bwd_kernel_dkv[grid](
         q=q,
         k=k,
@@ -1371,9 +1449,17 @@ def parallel_nsa_compression_bwd(
         BV=BV,
         T_BUCKET=T_BUCKET,
         LAYOUT=LAYOUT,
+        SPLIT_K=split_k,
+        Q_CHUNK=Q_CHUNK,
+        NSPLIT_Q=NSPLIT_Q,
+        ATOMIC=atomic,
+        USE_TMA=can_use_tma(q, do, max_block_dim=max(128 if split_k else BK, BV)) and os.environ.get("FLAG_ATTN_NSA_CMP_BWD_Q_TMA", "1") == "1",
     )
-    dk = dk.squeeze(0) if NV == 1 else dk.sum(0)
+    dk = dk.reshape(n_out * NV, *k.shape)
+    dk = dk[0].to(k.dtype) if n_out * NV == 1 else dk.sum(0).to(k.dtype)
+    dv = dv[0].to(v.dtype) if n_out == 1 else dv.sum(0).to(v.dtype)
     return dq, dk, dv
+
 
 
 class ParallelNSACompressionFunction(torch.autograd.Function):
@@ -1427,7 +1513,10 @@ class ParallelNSACompressionFunction(torch.autograd.Function):
         ctx.token_indices = token_indices_q
         ctx.block_size = block_size
         ctx.scale = scale
-        ctx.tq_ne_tk = isinstance(cu_seqlens, tuple)
+        ctx.tq_ne_tk = q.shape[1] != TK or (
+            cu_seqlens_q is not cu_seqlens_k and (
+                cu_seqlens_q is None or cu_seqlens_k is None
+                or not torch.equal(cu_seqlens_q, cu_seqlens_k)))
         ctx.has_block_counts = block_counts is not None
         if block_counts is not None:
             if block_indices is not None:
@@ -1457,8 +1546,13 @@ class ParallelNSACompressionFunction(torch.autograd.Function):
             scale=ctx.scale,
             cu_seqlens=ctx.cu_seqlens,
             token_indices=ctx.token_indices,
+            need_dq=ctx.needs_input_grad[0],
+            need_dkv=any(ctx.needs_input_grad[1:3]),
         )
-        return dq.to(q), dk.to(k), dv.to(v), None, None, None, None, None
+        return (dq.to(q) if ctx.needs_input_grad[0] else None,
+                dk.to(k) if ctx.needs_input_grad[1] else None,
+                dv.to(v) if ctx.needs_input_grad[2] else None,
+                None, None, None, None, None)
 
 
 def parallel_nsa_compression(
@@ -1472,6 +1566,11 @@ def parallel_nsa_compression(
     TK: int | None = None,
     block_counts: torch.LongTensor | int | None = None,
 ):
+    # Tensor Core dot operands must share a dtype; casts retain input gradients.
+    if k.dtype != q.dtype:
+        k = k.to(q.dtype)
+    if v.dtype != q.dtype:
+        v = v.to(q.dtype)
     if TK is None:
         TK = q.shape[1]
     HQ, H = q.shape[2], k.shape[2]
@@ -1482,6 +1581,11 @@ def parallel_nsa_compression(
         raise ValueError("Compression group size must be a power of two.")
     if scale is None:
         scale = k.shape[-1] ** -0.5
+    if not torch.is_grad_enabled() or not any(t.requires_grad for t in (q, k, v)):
+        cu_q, cu_k = cu_seqlens if isinstance(cu_seqlens, tuple) else (cu_seqlens, cu_seqlens)
+        result = parallel_nsa_compression_fwd(
+            q, k, v, TK, block_size, scale, cu_q, cu_k, block_counts=block_counts)
+        return (result[0].to(q.dtype), *result[1:])
     return ParallelNSACompressionFunction.apply(
         q,
         k,
