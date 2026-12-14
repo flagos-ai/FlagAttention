@@ -33,6 +33,7 @@ from .topk import (
 )
 
 __all__ = [
+    'can_use_compression_gluon', 'compression_gluon_fwd',
     'parallel_nsa', 'parallel_nsa_fwd', 'parallel_nsa_bwd',
     'parallel_nsa_compression', 'parallel_nsa_compression_fwd',
     'parallel_nsa_compression_bwd', 'FusedParallelNSACombinedFunction',
@@ -44,3 +45,5 @@ __all__ = [
     'parallel_nsa_kernel_topk', 'parallel_nsa_topk_scores_kernel',
     'parallel_nsa_topk_select_kernel',
 ]
+
+from .compression_gluon import can_use_compression_gluon, compression_gluon_fwd

@@ -15,6 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
+from .compression_gluon import can_use_compression_gluon, compression_gluon_fwd
 from .ops import parallel_attn_bwd_preprocess
 from .utils import (
     _env_flag,
@@ -1168,6 +1169,13 @@ def parallel_nsa_compression_fwd(
             fused_topk = True
             S = S_pow2
             block_indices = torch.empty(B, TQ, H, S, dtype=torch.int32, device=q.device)
+
+    if can_use_compression_gluon(q, k, v, TK, block_size, scale,
+                                 cu_seqlens_q, cu_seqlens_k, fused_topk):
+        o, lse = compression_gluon_fwd(q, k, v, TK, block_size, scale)
+        if block_counts is not None:
+            return o, lse, None
+        return o, lse
 
     BC = BS
 
