@@ -23,6 +23,7 @@ device_fn = runtime.torch_device_fn
 # overrides this restriction; a CUDA-compatible vendor retains the generic API.
 _CUDA_GENERIC_OPERATORS = {
     "parallel_moba",
+    "inkling_fa4_rel_attention",
     "infllmv2_attention",
     "infllmv2_decode",
     "diffkv_attention",

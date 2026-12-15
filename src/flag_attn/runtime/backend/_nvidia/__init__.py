@@ -17,6 +17,10 @@
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "infllmv2_stage1": (".infllmv2", "stage1"),
+    "infllmv2_select_blocks": (".infllmv2", "select_blocks"),
+    "infllmv2_sparse_attention": (".infllmv2", "sparse_attention"),
+    "infllmv2_dense_packed": (".infllmv2", "_dense_packed"),
     "parallel_parallax": (".parallax", "parallel_parallax"),
     "parallax_decode": (".parallax", "parallax_decode"),
     "parallax_attn_with_kvcache": (".parallax", "parallax_attn_with_kvcache"),
