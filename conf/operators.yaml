@@ -332,6 +332,7 @@ ops:
     tests:
       - tests/flag_attn/test_parallel_nsa.py
       - tests/flag_attn/test_parallel_nsa_compression.py
+      - tests/flag_attn/test_nsa_large_offsets.py
     benchmark: benchmark/test_parallel_nsa_benchmark.py
   - id: piecewise_attention
     description: Run the forward path for piecewise attention.
