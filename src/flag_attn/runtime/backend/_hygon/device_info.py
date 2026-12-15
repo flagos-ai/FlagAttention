@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import torch
+import triton
 
 torch_device_fn = torch.cuda
 
@@ -51,6 +52,27 @@ def get_device_properties():
             f"{device_id}, fallback to None."
         )
         return None
+
+
+@lru_cache(maxsize=1)
+def get_max_shared_memory() -> int:
+    """Return the maximum shared memory per block in bytes."""
+    properties = get_device_properties()
+    if properties is not None:
+        shared_memory = (
+            getattr(properties, "max_shared_mem", None)
+            or getattr(properties, "shared_memory_per_block_optin", None)
+            or getattr(properties, "shared_memory_per_block", None)
+        )
+        if shared_memory is not None:
+            return shared_memory
+    try:
+        properties = triton.runtime.driver.active.utils.get_device_properties(get_device_id())
+        if hasattr(properties, "get"):
+            return properties.get("max_shared_mem") or 0
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+        pass
+    return 0
 
 
 @lru_cache(maxsize=1)
