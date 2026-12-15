@@ -61,19 +61,18 @@ def parallel_nsa_compression_fwd_kernel(
     IS_VARLEN: tl.constexpr,
 ):
     i_t, i_v, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_b, i_h = (i_bh // H).to(tl.int64), i_bh % H
 
     if IS_VARLEN:
-        i_n, i_t = tl.load(token_indices + i_t * 2).to(tl.int32), tl.load(
-            token_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
-        T = eos - bos
-        boc = tl.load(chunk_offsets + i_n).to(tl.int32)
+        pair = token_indices + i_t.to(tl.int64) * 2
+        i_n = tl.load(pair).to(tl.int64)
+        i_t = tl.load(pair + 1).to(tl.int32)
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T = (eos - bos).to(tl.int32)
+        boc = tl.load(chunk_offsets + i_n).to(tl.int64)
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos = i_b * T
         boc = i_b * tl.cdiv(T, BS)
 
     p_q = tl.make_block_ptr(
@@ -191,27 +190,26 @@ def parallel_nsa_compression_bwd_kernel_dq(
     IS_VARLEN: tl.constexpr,
 ):
     i_t, i_v, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_b, i_h = (i_bh // H).to(tl.int64), i_bh % H
 
-    all = B * T
+    total_tokens = B * T.to(tl.int64)
     if IS_VARLEN:
-        i_n, i_t = tl.load(token_indices + i_t * 2).to(tl.int32), tl.load(
-            token_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
-        T = eos - bos
-        boc = tl.load(chunk_offsets + i_n).to(tl.int32)
+        pair = token_indices + i_t.to(tl.int64) * 2
+        i_n = tl.load(pair).to(tl.int64)
+        i_t = tl.load(pair + 1).to(tl.int32)
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T = (eos - bos).to(tl.int32)
+        boc = tl.load(chunk_offsets + i_n).to(tl.int64)
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos = i_b * T
         boc = i_b * tl.cdiv(T, BS)
 
     q += (bos + i_t) * HQ * K
     do += (bos + i_t) * HQ * V
     lse += (bos + i_t) * HQ
     delta += (bos + i_t) * HQ
-    dq += (i_v * all + bos + i_t) * HQ * K
+    dq += (i_v * total_tokens + bos + i_t) * HQ * K
 
     p_q = tl.make_block_ptr(q, (HQ, K), (K, 1), (i_h * G, 0), (G, BK), (1, 0))
     p_dq = tl.make_block_ptr(dq, (HQ, K), (K, 1), (i_h * G, 0), (G, BK), (1, 0))
@@ -314,23 +312,22 @@ def parallel_nsa_compression_bwd_kernel_dkv(
     IS_VARLEN: tl.constexpr,
 ):
     i_v, i_c, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_b, i_h = (i_bh // H).to(tl.int64), i_bh % H
 
-    all = B * TC
+    total_chunks = B * TC.to(tl.int64)
 
     if IS_VARLEN:
-        i_n, i_c = tl.load(chunk_indices + i_c * 2).to(tl.int32), tl.load(
-            chunk_indices + i_c * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
-        T = eos - bos
+        pair = chunk_indices + i_c.to(tl.int64) * 2
+        i_n = tl.load(pair).to(tl.int64)
+        i_c = tl.load(pair + 1).to(tl.int32)
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T = (eos - bos).to(tl.int32)
         # the number of compression representations in total
         TC = tl.cdiv(T, BS)
-        boc = tl.load(chunk_offsets + i_n).to(tl.int32)
+        boc = tl.load(chunk_offsets + i_n).to(tl.int64)
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos = i_b * T
         boc = i_b * tl.cdiv(T, BS)
 
     p_k = tl.make_block_ptr(
@@ -345,7 +342,7 @@ def parallel_nsa_compression_bwd_kernel_dkv(
         (1, 0),
     )
     p_dk = tl.make_block_ptr(
-        dk + (i_v * all * H + boc * H + i_h) * K,
+        dk + (i_v * total_chunks * H + boc * H + i_h) * K,
         (TC, K),
         (H * K, 1),
         (i_c * BC, 0),
