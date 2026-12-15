@@ -1,3 +1,6 @@
+# Copyright 2026 FlagOS Contributors
+# Modified for the Hygon backend.
+
 # Copyright (c) 2025 FlagGems. All rights reserved.
 # Gate prefix, KKT, triangular solve, and aligned Hygon WY fusion.
 # License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
