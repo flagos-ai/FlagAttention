@@ -19,8 +19,8 @@ stay separate tensors: a small int64 table of their base addresses is cast back
 to pointers in the kernel (a single source is read directly). The single-row
 kernel rotates two residual buffers to overlap the next source's load with the
 current arithmetic and folds the trailing RMSNorm into the softmax denominator.
-Wide row counts go through ``two_pass``, which scores with [BR, BDB] tiles and
-mixes in a second pass for better memory access.
+Wide row counts use the row-batched score and mixture kernels below, with
+separate passes for better memory access.
 """
 
 from __future__ import annotations
@@ -31,49 +31,304 @@ import torch
 import triton
 import triton.language as tl
 
-from . import two_pass as _two_pass
+try:
+    import triton.experimental.tle.language as tle_language
+except ImportError:
+    tle_language = tl
+    _HAS_TLE = False
+else:
+    _HAS_TLE = True
 
 _INT32_MAX = 2**31 - 1
 
 # Two passes trade another launch and source read for larger vector tiles;
 # smaller row counts stay on the single-pass kernel.
 _TWO_PASS_MIN_ROWS = 1024
-
-_BD_CACHE: dict = {}
-
-# Reuse immutable address tables only on their allocation stream. On eviction,
-# the allocator then keeps the table alive until that stream's reads finish;
-# callers never need to manage the lifetime of this internal tensor.
-_PTR_TABLE_CACHE: dict = {}
+_PTR_TABLE_CACHE: dict[tuple, torch.Tensor] = {}
 _MAX_PTR_TABLES = 64
 
-
 def _flat_rows(tensor: torch.Tensor, hidden: int) -> torch.Tensor:
-    """Return a ``(rows, hidden)`` view without copying when already in layout."""
+    """Return contiguous rows without copying an already flat tensor."""
     if tensor.ndim == 2 and tensor.is_contiguous():
         return tensor
     return tensor.reshape(-1, hidden).contiguous()
 
 
 def _flat_1d(tensor: torch.Tensor) -> torch.Tensor:
-    """Return a flat contiguous view without copying when already in layout."""
     if tensor.ndim == 1 and tensor.is_contiguous():
         return tensor
     return tensor.reshape(-1).contiguous()
 
 
 def _residual_ptr_table(flat_residuals: Sequence[torch.Tensor]) -> torch.Tensor:
-    ptrs = tuple(residual.data_ptr() for residual in flat_residuals)
+    pointers = tuple(residual.data_ptr() for residual in flat_residuals)
     device = flat_residuals[0].device
-    stream = torch.npu.current_stream(device)
-    key = (device, stream.npu_stream, ptrs)
+    if device.type != "npu":
+        return torch.tensor(pointers, dtype=torch.int64, device=device)
+    stream = torch.npu.current_stream(device).npu_stream
+    key = (device, stream, pointers)
     table = _PTR_TABLE_CACHE.get(key)
     if table is None:
-        table = torch.tensor(list(ptrs), dtype=torch.int64, device=device)
+        table = torch.tensor(pointers, dtype=torch.int64, device=device)
         if len(_PTR_TABLE_CACHE) >= _MAX_PTR_TABLES:
             _PTR_TABLE_CACHE.clear()
         _PTR_TABLE_CACHE[key] = table
     return table
+
+
+_PLANS: dict = {}
+_TRITON_LAUNCHERS: dict[tuple, tuple] = {}
+
+
+def _launch_triton(kernel, grid: tuple[int, ...], args: tuple) -> None:
+    """Reuse a compiled Triton launch with current tensor arguments and stream."""
+    runtime = getattr(getattr(triton, "knobs", None), "runtime", None)
+    if (runtime is None or getattr(runtime, "debug", False)
+            or getattr(runtime.launch_enter_hook, "calls", None)
+            or getattr(runtime.launch_exit_hook, "calls", None)):
+        kernel[grid](*args)
+        return
+    device = next(arg.device.index for arg in args if isinstance(arg, torch.Tensor))
+    signature = tuple(
+        (arg.dtype, arg.data_ptr() & 15) if isinstance(arg, torch.Tensor) else arg
+        for arg in args
+    )
+    key = (id(kernel), device, grid, signature)
+    cached = _TRITON_LAUNCHERS.get(key)
+    if cached is None:
+        compiled = kernel[grid](*args)
+        if hasattr(compiled, "result"):
+            compiled = compiled.result()
+        try:
+            cached = (compiled, compiled.run.launch, compiled.function,
+                      compiled.packed_metadata)
+        except AttributeError:
+            return
+        if len(_TRITON_LAUNCHERS) >= 128:
+            _TRITON_LAUNCHERS.clear()
+        _TRITON_LAUNCHERS[key] = cached
+        return
+    _, launch, function, metadata = cached
+    stream = torch.npu.current_stream(device).npu_stream
+    launch(grid[0], grid[1] if len(grid) > 1 else 1,
+           grid[2] if len(grid) > 2 else 1, stream,
+           function, metadata, None, None, None, *args)
+
+
+@triton.jit
+def _score_kernel(
+    query,
+    residual0,
+    residual_ptrs,
+    rms_weight,
+    logit,
+    N,
+    D: tl.constexpr,
+    BR: tl.constexpr,
+    BDB: tl.constexpr,
+    eps: tl.constexpr,
+    EVEN: tl.constexpr,
+    USE_TLE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    groups = tl.cdiv(N, BR)
+    source = pid // groups
+    rows = (pid % groups) * BR + tl.arange(0, BR)
+    blocks = tl.arange(0, BDB)
+    residual_ptr = tl.cast(tl.load(residual_ptrs + source), residual0.dtype)
+    # Two [BR, BDB] tiles accumulate the products over the whole row and are
+    # reduced once per source; reducing per block instead costs one extra
+    # full-width op per block.
+    acc_square = tl.zeros([BR, BDB], tl.float32)
+    acc_dot = tl.zeros([BR, BDB], tl.float32)
+    for block in tl.range(0, D // BDB, num_stages=2):
+        cols = block * BDB + blocks
+        query_values = tl.load(query + cols).to(tl.float32)
+        weight_values = tl.load(rms_weight + cols).to(tl.float32)
+        query_weight = query_values * weight_values
+        offsets = rows[:, None] * D + cols[None, :]
+        if USE_TLE and EVEN:
+            residual_values = tle_language.load(residual_ptr + offsets, is_async=True)
+        elif USE_TLE:
+            residual_values = tle_language.load(
+                residual_ptr + offsets, mask=rows[:, None] < N, other=0.0, is_async=True
+            )
+        elif EVEN:
+            residual_values = tl.load(residual_ptr + offsets)
+        else:
+            residual_values = tl.load(residual_ptr + offsets, mask=rows[:, None] < N, other=0.0)
+        residual_values = residual_values.to(tl.float32)
+        acc_square = tl.fma(residual_values, residual_values, acc_square)
+        acc_dot = tl.fma(residual_values, query_weight[None, :], acc_dot)
+    source_logit = tl.sum(acc_dot, axis=1) * tl.rsqrt(tl.sum(acc_square, axis=1) / D + eps)
+    if EVEN:
+        tl.store(logit + source * N + rows, source_logit)
+    else:
+        tl.store(logit + source * N + rows, source_logit, mask=rows < N)
+
+
+@triton.jit
+def _mix_kernel(
+    residual0,
+    residual_ptrs,
+    logit,
+    scratch,
+    output_rms_weight,
+    output,
+    N,
+    L: tl.constexpr,
+    D: tl.constexpr,
+    BR: tl.constexpr,
+    BDB: tl.constexpr,
+    TB: tl.constexpr,
+    scale: tl.constexpr,
+    eps: tl.constexpr,
+    HAS_ONORM: tl.constexpr,
+    LP: tl.constexpr,
+    EVEN: tl.constexpr,
+    USE_TLE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    rows = pid * BR + tl.arange(0, BR)
+    blocks = tl.arange(0, BDB)
+    sources = tl.arange(0, LP)
+    logits = tl.load(logit + sources[:, None] * N + rows[None, :],
+                     (sources[:, None] < L) & (rows[None, :] < N), other=0.0)
+    scores = tl.where(sources[:, None] < L, logits * scale, -float("inf"))
+    maximum = tl.max(scores, axis=0)
+    p = tl.exp(scores - maximum[None, :])
+    p /= tl.sum(p, axis=0)[None, :]
+    # The weights are the normalised softmax, so the mixture needs no further
+    # division and the fused RMSNorm reduces to rsqrt(mean(out^2) + eps).
+    squared_norm = tl.zeros([BR], tl.float32)
+    for block in tl.range(0, D // BDB, num_stages=2):
+        cols = block * BDB + blocks
+        accumulator = tl.zeros([BR, BDB], tl.float32)
+        for source in tl.range(0, L, num_stages=2):
+            probability = tl.gather(p, tl.full((1, BR), source, tl.int32), axis=0).reshape((BR,))
+            residual_ptr = tl.cast(tl.load(residual_ptrs + source), residual0.dtype)
+            offsets = rows[:, None] * D + cols[None, :]
+            if USE_TLE and EVEN:
+                residual_values = tle_language.load(residual_ptr + offsets, is_async=True)
+            elif USE_TLE:
+                residual_values = tle_language.load(
+                    residual_ptr + offsets, mask=rows[:, None] < N, other=0.0, is_async=True
+                )
+            elif EVEN:
+                residual_values = tl.load(residual_ptr + offsets)
+            else:
+                residual_values = tl.load(residual_ptr + offsets, mask=rows[:, None] < N, other=0.0)
+            accumulator = tl.fma(probability[:, None], residual_values.to(tl.float32), accumulator)
+        output_offsets = rows[:, None] * D + cols[None, :]
+        if HAS_ONORM:
+            squared_norm += tl.sum(accumulator * accumulator, axis=1)
+        if HAS_ONORM and not USE_TLE:
+            tl.store(scratch + output_offsets, accumulator, mask=rows[:, None] < N)
+        elif EVEN:
+            tl.store(output + output_offsets, accumulator.to(output.dtype.element_ty))
+        else:
+            tl.store(
+                output + output_offsets,
+                accumulator.to(output.dtype.element_ty),
+                mask=rows[:, None] < N,
+            )
+
+    if HAS_ONORM:
+        row_scale = tl.rsqrt(squared_norm / D + eps)
+        tail = tl.arange(0, TB)
+        for block in tl.range(0, D // TB):
+            cols = block * TB + tail
+            output_values = tl.load(output_rms_weight + cols).to(tl.float32)
+            offsets = rows[:, None] * D + cols[None, :]
+            if HAS_ONORM and not USE_TLE:
+                accumulated = tl.load(
+                    scratch + offsets, mask=rows[:, None] < N, other=0.0
+                )
+            elif EVEN:
+                accumulated = tl.load(output + offsets).to(tl.float32)
+            else:
+                accumulated = tl.load(
+                    output + offsets, mask=rows[:, None] < N, other=0.0
+                ).to(tl.float32)
+            normalized = accumulated * row_scale[:, None] * output_values[None, :]
+            if EVEN:
+                tl.store(output + offsets, normalized.to(output.dtype.element_ty))
+            else:
+                tl.store(
+                    output + offsets,
+                    normalized.to(output.dtype.element_ty),
+                    mask=rows[:, None] < N,
+                )
+
+
+def _power_of_two_divisor(hidden_size: int) -> int:
+    """Largest power of two dividing ``hidden_size`` (block widths must divide it)."""
+    return hidden_size & -hidden_size
+
+
+def _two_pass_plan(hidden_size: int, num_rows: int, num_sources: int, has_onorm: bool) -> dict | None:
+    """Pick the row batches and block widths for one shape."""
+    key = (hidden_size, num_rows, num_sources, has_onorm)
+    cached = _PLANS.get(key)
+    if cached is not None:
+        return cached
+
+    lowbit = _power_of_two_divisor(hidden_size)
+    if lowbit < 128 or not 2 <= num_sources <= 16:
+        # A single source has no softmax to batch over, and hidden sizes without
+        # a large power-of-two divisor leave the DMA too little to stream.
+        return None
+
+    # Pass 1 reduces once per source, after the column-block loop, and keeps
+    # two [BR, BDB] fp32 accumulators plus one residual tile live.  A 128-wide
+    # block keeps that footprint under the UB budget with 32 rows per program.
+    row_batch = 32
+    block_b = min(128, lowbit)
+    config = dict(
+        L=num_sources,
+        D=hidden_size,
+        BR1=row_batch,
+        BDB1=block_b,
+        EVEN1=num_rows % row_batch == 0,
+        # Pass 2 needs an accumulator and a source tile live; BR=8/BDB=1024
+        # leaves the tail room.
+        BR2=8,
+        BDB2=min(1024, lowbit),
+        EVEN2=num_rows % 8 == 0,
+        TB=min(1024, lowbit),
+        LP=1 << (num_sources - 1).bit_length(),
+    )
+    if len(_PLANS) > 64:
+        _PLANS.clear()
+    _PLANS[key] = config
+    return config
+
+
+def _launch_two_pass(values, config, *, eps: float, scale: float, has_onorm: bool) -> None:
+    """Launch both passes with the standard Triton launch interface.
+
+    ``values`` contains query, residual0, residual_ptrs, rms_weight,
+    output_rms_weight, output, logit, scratch, and num_rows.
+    """
+    num_rows = values[8]
+    if has_onorm and not _HAS_TLE:
+        values[7] = torch.empty(
+            (num_rows, config["D"]), device=values[5].device, dtype=torch.float32
+        )
+    score_values = [values[i] for i in (0, 1, 2, 3, 6, 8)]
+    mix_values = [values[i] for i in (1, 2, 6, 7, 4, 5, 8)]
+    _launch_triton(
+        _score_kernel, (config["L"] * triton.cdiv(num_rows, config["BR1"]),),
+        (*score_values, config["D"], config["BR1"], config["BDB1"], eps, config["EVEN1"], _HAS_TLE),
+    )
+    _launch_triton(
+        _mix_kernel, (triton.cdiv(num_rows, config["BR2"]),),
+        (*mix_values, config["L"], config["D"], config["BR2"], config["BDB2"],
+         config["TB"], scale, eps, has_onorm, config["LP"], config["EVEN2"], _HAS_TLE),
+    )
+
+
+
 
 
 @triton.jit
@@ -116,7 +371,7 @@ def _fused_attnres_fwd_kernel(
         next_ptr = tl.cast(tl.load(residual_ptrs), residual0.dtype)
         next_values = tl.load(next_ptr + row * D + offsets_d, mask=mask_d, other=0.0)
 
-    for source in tl.range(0, L):
+    for source in tl.static_range(0, L):
         if PREFETCH:
             residual_values = next_values.to(tl.float32)
             if source + 1 < L:
@@ -167,8 +422,7 @@ def _fused_attnres_fwd_kernel(
         output_values = output_values / running_sum
 
     tl.store(output + row * D + offsets_d, output_values.to(output.dtype.element_ty), mask=mask_d)
-    if RETURN_WEIGHTS:
-        tl.store(lse + row, running_max + tl.log(running_sum))
+
 
 
 def _validate_inputs(
@@ -219,7 +473,7 @@ def _prefetch_enabled(num_sources: int, has_output_norm: bool) -> bool:
     The double buffer does not fit in UB together with the output-norm weight
     tile on this device, so output-norm specializations keep the plain loop.
     """
-    return num_sources > 1 and not has_output_norm
+    return False
 
 
 def fused_attnres(
@@ -259,7 +513,7 @@ def fused_attnres(
 
     plan = None
     if num_rows >= _TWO_PASS_MIN_ROWS and not single:
-        plan = _two_pass.plan(
+        plan = _two_pass_plan(
             hidden_size, num_rows, len(residuals), output_rms_weight is not None
         )
 
@@ -269,15 +523,12 @@ def fused_attnres(
         # it always materialises the logits; they are also what
         # ``return_weights=True`` hands back.
         logit = torch.empty((len(residuals), num_rows), device=output.device, dtype=torch.float32)
-        lse = torch.empty((num_rows,), device=output.device, dtype=torch.float32)
+        lse = None
     else:
         logit = lse = None
 
     if num_rows > 0:
-        bd = _BD_CACHE.get(hidden_size)
-        if bd is None:
-            bd = triton.next_power_of_2(hidden_size)
-            _BD_CACHE[hidden_size] = bd
+        bd = triton.next_power_of_2(hidden_size)
         values = [
             _flat_1d(query),
             flat_residuals[0],
@@ -305,7 +556,7 @@ def fused_attnres(
             PREFETCH=_prefetch_enabled(len(residuals), output_rms_weight is not None),
         )
         if plan is not None:
-            _two_pass.launch(
+            _launch_two_pass(
                 values,
                 plan,
                 eps=rms_eps,
@@ -313,7 +564,8 @@ def fused_attnres(
                 has_onorm=output_rms_weight is not None,
             )
         else:
-            _fused_attnres_fwd_kernel[(num_rows,)](*values, **constexprs)
+            _launch_triton(_fused_attnres_fwd_kernel, (num_rows,),
+                           (*values, *constexprs.values()))
 
     if output.shape != output_shape:
         output = output.view(output_shape)

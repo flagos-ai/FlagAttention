@@ -363,7 +363,6 @@ _RADIX_MIN_BLOCKS_PER_TOPK = 16
 _FAILED_RADIX_CONFIGS: set[tuple[int, int]] = set()
 
 
-@triton.heuristics({"BLOCK_SIZE_T": lambda args: triton.next_power_of_2(args["topk"])})
 @triton.jit(do_not_specialize_on_alignment=["prefix_lens"])
 def _topk_index_kernel_streaming(
     s_ptr,  # [num_heads, total_q, max_block]
@@ -1146,7 +1145,7 @@ def minimax_m3_index_score(
     # Bounds depend on hardware capacity and available pages, not workload IDs.
     programs = max(1, query_tiles * batch * num_idx_heads)
     kv_splits = min(max(1, max_block), max(
-        1, triton.cdiv(4 * _index_score_compute_units(device_index), programs)
+        1, triton.cdiv(8 * _index_score_compute_units(device_index), programs)
     ))
     grid_score = (query_tiles, batch * num_idx_heads, kv_splits)
     _index_block_score_kernel[grid_score](
@@ -1159,15 +1158,9 @@ def minimax_m3_index_score(
         prefix_lens,
         num_idx_heads,
         head_dim,
-        idx_q.stride(0),
-        idx_q.stride(1),
-        idx_q.stride(2),
-        index_kv_cache.stride(0),
-        index_kv_cache.stride(1),
-        index_kv_cache.stride(2),
-        score.stride(0),
-        score.stride(1),
-        score.stride(2),
+        *idx_q.stride(),
+        *index_kv_cache.stride(),
+        *score.stride(),
         block_table.stride(0),
         BLOCK_SIZE_Q=BLOCK_SIZE_Q,
         BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
@@ -1240,6 +1233,8 @@ def _select_prefill_topk_path(
 
 
 def _topk_tile_num_warps(block_size: int) -> int:
+    if block_size <= 32:
+        return 1
     if block_size <= 64:
         return 2
     if block_size <= 128:
@@ -1256,7 +1251,7 @@ def _streaming_prefill_launch_config(
     # bound.  Cap the normal tile at 1024 as in TLE, then enlarge only when K
     # itself needs more lanes.  No synthetic kernel argument is required.
     block_size = max(
-        64,
+        32,
         topk,
         triton.next_power_of_2(min(max_score_blocks, 1024)),
     )
@@ -1272,7 +1267,6 @@ def _radix_prefill_launch_config(max_score_blocks: int) -> tuple[int, int]:
     return block_size, _topk_tile_num_warps(block_size)
 
 
-@torch.no_grad()
 def minimax_m3_index_topk(
     score: torch.Tensor,  # [num_idx_heads, total_q, max_block]
     cu_seqlens_q: torch.Tensor,  # [batch+1] int32
@@ -1318,12 +1312,8 @@ def minimax_m3_index_topk(
         topk,
         init_blocks,
         local_blocks,
-        score.stride(0),
-        score.stride(1),
-        score.stride(2),
-        topk_idx.stride(0),
-        topk_idx.stride(1),
-        topk_idx.stride(2),
+        *score.stride(),
+        *topk_idx.stride(),
     )
     path = _select_prefill_topk_path(score, topk, max_query_len)
     if path == "radix":
@@ -1356,6 +1346,7 @@ def minimax_m3_index_topk(
         block_size_k, num_warps = _streaming_prefill_launch_config(score.shape[2], topk)
         _topk_index_kernel_streaming[grid_topk](
             *kernel_args,
+            BLOCK_SIZE_T=triton.next_power_of_2(topk),
             BLOCK_SIZE_K=block_size_k,
             MASK_INIT=False,
             MASK_LOCAL=False,

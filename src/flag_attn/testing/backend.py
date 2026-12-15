@@ -8,6 +8,7 @@ than assuming every backend exposing torch.cuda is an NVIDIA device.
 """
 
 import importlib
+import os
 import statistics
 import time
 
@@ -23,18 +24,17 @@ device_fn = runtime.torch_device_fn
 _CUDA_GENERIC_OPERATORS = {
     "parallel_moba",
     "inkling_fa4_rel_attention",
+    "infllmv2_attention",
+    "infllmv2_decode",
     "diffkv_attention",
     "hy3_attention",
     "chunk_gated_delta_rule",
-    "parallel_parallax",
-    "parallax_decode",
-    "parallax_attn_with_kvcache",
     "parallel_wall_attn",
     "log_linear_attn",
-    "parallel_forgetting_attn",
     "minimax_m3_sparse_attn",
     "minimax_m3_sparse_attn_decode",
     "minimax_m3_index_topk",
+    "parallel_forgetting_attn",
 }
 
 
@@ -74,6 +74,8 @@ def get_device_name(*args):
 
 
 def has_specialization(name):
+    if os.environ.get("FLAG_ATTN_FORCE_GENERIC", "0") == "1":
+        return False
     module_name = f"flag_attn.runtime.backend._{runtime.device.vendor_name}"
     try:
         backend = importlib.import_module(module_name)
@@ -91,13 +93,13 @@ def graph_available():
 
 
 def do_bench(fn, warmup=25, rep=100, quantiles=None, return_mode="mean", grad_to_none=None):
-    """Preserve NVIDIA's Triton protocol; use backend events on other devices.
+    """Use Triton timing on NVIDIA, Ascend, T-Head, and MetaX. Use backend events elsewhere.
 
     Without device events, synchronized wall time is reported. Such latency
     includes host dispatch and must not be presented as kernel-only timing.
     Compilation runs before timing. warmup and rep are millisecond budgets.
     """
-    if is_nvidia():
+    if is_available() and runtime.device.vendor_name in {"nvidia", "ascend", "thead", "metax"}:
         from triton.testing import do_bench as triton_do_bench
 
         return triton_do_bench(
