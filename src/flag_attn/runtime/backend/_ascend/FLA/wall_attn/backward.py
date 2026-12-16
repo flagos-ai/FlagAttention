@@ -188,6 +188,7 @@ def _sink_grad(SINK, STATS, DELTA, OUT, N, HQ: tl.constexpr, BT: tl.constexpr):
 
 
 def _launch(kernel, programs, *args, **kwargs):
+    kwargs.setdefault("enable_auto_blockify", False)
     for start in range(0, programs, 32768):
         kernel[(min(programs - start, 32768),)](*args, start, **kwargs)
 
@@ -259,5 +260,6 @@ def wall_attn_backward(q, k, v, o, p, c, stats, sink_bias, do, scale, window_siz
 
     dsink = torch.empty_like(sink_bias) if sink_bias is not None else None
     if dsink is not None:
-        _sink_grad[(HQ,)](sink_bias, stats, delta, dsink, B * T, HQ=HQ, BT=128)
+        _sink_grad[(HQ,)](sink_bias, stats, delta, dsink, B * T, HQ=HQ, BT=128,
+                          enable_auto_blockify=False)
     return dq, dk, dv, dg, dsink, dg_scalar
