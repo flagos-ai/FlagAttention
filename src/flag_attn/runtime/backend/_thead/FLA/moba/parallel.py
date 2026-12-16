@@ -18,7 +18,7 @@ import torch
 
 from flag_attn import runtime
 
-from .attention import (
+from .parallel_moba import (
     _attention_launch_config,
     _fused_merge_softmax_triton,
     _routed_sparse_attention_triton,
