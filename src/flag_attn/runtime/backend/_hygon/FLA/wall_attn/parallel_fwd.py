@@ -21,7 +21,6 @@
 # SOFTWARE.
 #
 # Upstream: https://github.com/fla-org/flash-linear-attention/tree/main/fla/ops/wall_attn
-# The general implementation is preserved from the accepted 13d0e0f snapshot.
 # Wall attention was contributed upstream by Tilde Research (Timor Averbuch, Dhruv Pai).
 """Hygon Wall Attention forward kernels, gate scans, and compiled launchers."""
 
@@ -31,7 +30,6 @@ from threading import local
 import torch
 import triton
 import triton.language as tl
-from triton.runtime import _async_compile
 
 from flag_attn.FLA.cumsum import chunk_global_cumsum_vector_kernel
 
@@ -94,33 +92,53 @@ def _unsupported_runtime():
     return _flagprism._registered_components() or DistributedRtContext().is_lite_mode
 
 
-def _can_reuse_launchers(g):
-    if (
-        triton.__version__ not in ("3.6.0", "3.7.0")
-        or type(g) is not torch.Tensor
-        or not g.is_cuda
-        or torch.compiler.is_compiling()
-        or torch._C._are_functorch_transforms_active()
-        or torch.is_autocast_enabled()
-    ):
+def _launcher_reuse_allowed():
+    try:
+        from triton.runtime import _async_compile
+
+        runtime = triton.knobs.runtime
+        return not (
+            torch.compiler.is_compiling()
+            or torch._C._are_functorch_transforms_active()
+            or torch.is_autocast_enabled()
+            or runtime.interpret
+            or runtime.debug
+            or runtime.override_arch
+            or runtime.jit_cache_hook
+            or runtime.jit_post_compile_hook
+            or triton.knobs.compilation.instrumentation_mode
+            or _async_compile.active_mode.get() is not None
+            or _unsupported_runtime()
+            or torch.cuda.is_current_stream_capturing()
+        )
+    except (ImportError, AttributeError):
         return False
-    runtime = triton.knobs.runtime
-    return not (
-        runtime.interpret
-        or runtime.debug
-        or runtime.override_arch
-        or runtime.jit_cache_hook
-        or runtime.jit_post_compile_hook
-        or triton.knobs.compilation.instrumentation_mode
-        or gate_block_sums.pre_run_hooks
-        or gate_prefix.pre_run_hooks
-        or _async_compile.active_mode.get() is not None
-        or _unsupported_runtime()
-        or torch.cuda.is_current_stream_capturing()
-        or g.is_neg()
-        or g.data_ptr() % 16
-        or g.untyped_storage().nbytes() > 2**31 - 1
-        or g.device.index != torch.cuda.current_device()
+
+
+@lru_cache(maxsize=1)
+def _short_jit_kernels():
+    try:
+        scan = chunk_global_cumsum_vector_kernel.fn.fn
+        attention = parallel_wall_attn_fwd_kernel.fn.fn
+        if callable(scan.run) and callable(attention.run):
+            return scan, attention
+    except AttributeError:
+        pass
+    return None
+
+
+def _can_reuse_launchers(g):
+    return (
+        triton.__version__ in ("3.6.0", "3.7.0")
+        and type(g) is torch.Tensor
+        and g.is_cuda
+        and _launcher_reuse_allowed()
+        and not getattr(gate_block_sums, "pre_run_hooks", True)
+        and not getattr(gate_prefix, "pre_run_hooks", True)
+        and not g.is_neg()
+        and g.data_ptr() % 16 == 0
+        and g.untyped_storage().nbytes() <= 2**31 - 1
+        and g.device.index == torch.cuda.current_device()
     )
 
 
@@ -532,8 +550,11 @@ def try_dense_wall_fwd(q, k, v, g, scale):
             or tensor.untyped_storage().nbytes() > 2**31 - 1
         ):
             return None
-    if (not _can_reuse_launchers(g)
-            or prepare_history.pre_run_hooks or history_fwd_kernel.fn.pre_run_hooks):
+    if (
+        not _can_reuse_launchers(g)
+        or getattr(prepare_history, "pre_run_hooks", True)
+        or getattr(getattr(history_fwd_kernel, "fn", None), "pre_run_hooks", True)
+    ):
         return None
     stream = triton.runtime.driver.active.get_current_stream(device.index)
     workspace = _dense_workspace(q, k, stream)
@@ -550,12 +571,6 @@ def try_dense_wall_fwd(q, k, v, g, scale):
     return out
 
 
-_scan = chunk_global_cumsum_vector_kernel.fn.fn
-_attention = parallel_wall_attn_fwd_kernel.fn.fn
-_runtime = triton.knobs.runtime
-_compilation = triton.knobs.compilation
-
-
 @triton.jit
 def short_gate_scan(Gate, Prefix, T: tl.constexpr, BD: tl.constexpr, SCALE: tl.constexpr):
     d = tl.program_id(0) * BD + tl.arange(0, BD)
@@ -567,7 +582,7 @@ def short_gate_scan(Gate, Prefix, T: tl.constexpr, BD: tl.constexpr, SCALE: tl.c
 
 
 @lru_cache(maxsize=128)
-def _launchers(device, t, h, dtype):
+def _launchers(device, t, h, dtype, scan_kernel, attention_kernel):
     if triton.runtime.driver.active.get_current_target().arch != "gfx936":
         return None
 
@@ -586,7 +601,7 @@ def _launchers(device, t, h, dtype):
             q, p, *scan_args, grid=scan_grid, warmup=True, num_warps=8, num_stages=1,
         )
     else:
-        scan = _scan.run(
+        scan = scan_kernel.run(
             q, p, *scan_args, grid=scan_grid, warmup=True,
             num_warps=8, num_stages=3 if dtype == torch.bfloat16 else 2,
         )
@@ -602,7 +617,7 @@ def _launchers(device, t, h, dtype):
         0.125, None, None, t, None, 1, h, 8, 8 // h, 64, 64,
         bt, 32, 64, 64, False, False, False, False, heavy_first,
     )
-    attention = _attention.run(
+    attention = attention_kernel.run(
         q, k, k, q, p, None, None, lse, *attn_args, grid=attn_grid, warmup=True,
         num_warps=warps, num_stages=stages,
     )
@@ -617,7 +632,7 @@ def try_short_wall_fwd(q, k, v, g, scale):
         return None
     if triton.__version__ == "3.7.0" and t not in (512, 1024):
         return None
-    if torch.compiler.is_compiling() or torch._C._are_functorch_transforms_active():
+    if not _launcher_reuse_allowed():
         return None
     if q.dtype not in (torch.bfloat16, torch.float16) or q.device.index != torch.cuda.current_device():
         return None
@@ -647,23 +662,12 @@ def try_short_wall_fwd(q, k, v, g, scale):
             or tensor.untyped_storage().nbytes() > 2**31 - 1
         ):
             return None
-    if (
-        torch.is_autocast_enabled()
-        or _runtime.interpret
-        or _runtime.debug
-        or _runtime.override_arch
-        or _runtime.jit_cache_hook
-        or _runtime.jit_post_compile_hook
-        or _compilation.instrumentation_mode
-        or _scan.pre_run_hooks
-        or short_gate_scan.pre_run_hooks
-        or _attention.pre_run_hooks
-        or _async_compile.active_mode.get() is not None
-        or _unsupported_runtime()
-        or torch.cuda.is_current_stream_capturing()
+    kernels = _short_jit_kernels()
+    if kernels is None or any(
+        getattr(kernel, "pre_run_hooks", True) for kernel in (*kernels, short_gate_scan)
     ):
         return None
-    launchers = _launchers(device, t, h, dtype)
+    launchers = _launchers(device, t, h, dtype, *kernels)
     if launchers is None:
         return None
 

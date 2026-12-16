@@ -21,15 +21,12 @@
 # SOFTWARE.
 #
 # Upstream: https://github.com/fla-org/flash-linear-attention/tree/main/fla/ops/wall_attn
-# The general implementation is preserved from the accepted 13d0e0f snapshot.
 # Wall attention was contributed upstream by Tilde Research (Timor Averbuch, Dhruv Pai).
 """Wall-Attention prefill/training API, general kernels, and autograd support.
 
-Hygon inference uses the accepted shape-specific forward kernels. Training and
+Hygon inference can use shape-specific forward kernels. Training and
 other workloads use the full forward and backward implementation below.
 """
-
-# This module has no runtime dependency on the source FLA repository.
 
 import os
 
@@ -38,13 +35,13 @@ import triton
 import triton.language as tl
 
 from flag_attn import runtime
-from flag_attn.FLA.wall_attn.parallel import _LAST_ROUTE
-from flag_attn.FLA.wall_attn.parallel import get_last_route as get_last_route
-from flag_attn.FLA.wall_attn.parallel import select_route as select_route
 from flag_attn.FLA.cumsum import chunk_global_cumsum
 from flag_attn.FLA.index import prepare_chunk_indices
+from flag_attn.FLA.wall_attn.parallel import _LAST_ROUTE, get_last_route, select_route
 from flag_attn.nsa.bwd_preprocess import parallel_attn_bwd_preprocess
 from flag_attn.utils import check_shared_mem, input_guard
+
+__all__ = ["parallel_wall_attn", "get_last_route", "select_route"]
 
 RCP_LN2 = 1.4426950216
 
@@ -888,11 +885,19 @@ class WallParallelAttentionFunction(torch.autograd.Function):
     @input_guard
     @torch.amp.custom_fwd(device_type="cuda")
     def forward(ctx, q, k, v, g, sink_bias, scale, window_size, cu_seqlens, g_scalar=None, chunk_indices=None):
-        if g.shape[-1] != q.shape[-1] or g.shape[2] != q.shape[2]:
+        if any(tensor.ndim != 4 for tensor in (q, k, v, g)):
+            raise ValueError("q, k, v, and g must be rank-four tensors")
+        if q.shape[:2] != k.shape[:2] or k.shape[:3] != v.shape[:3]:
+            raise ValueError("q, k, and v must agree on batch and sequence length, and k/v on heads")
+        if q.shape[-1] != k.shape[-1]:
+            raise ValueError("q and k must have the same key dimension")
+        if any(tensor.device != q.device for tensor in (k, v, g)):
+            raise ValueError("q, k, v, and g must be on the same device")
+        if g.shape != q.shape:
             raise ValueError(
-                f"`g` must be [B, T, HQ, K] with same HQ and K as `q`; got {g.shape} vs q {q.shape}"
+                f"`g` must be [B, T, HQ, K] matching `q`; got {g.shape} vs q {q.shape}"
             )
-        if q.shape[2] % k.shape[2] != 0:
+        if k.shape[2] == 0 or q.shape[2] % k.shape[2] != 0:
             raise ValueError("HQ must be divisible by `k.shape[2]` for GQA")
 
         if _DEBUG_ASSERTS:
@@ -907,7 +912,7 @@ class WallParallelAttentionFunction(torch.autograd.Function):
             and (
                 4096 <= q.shape[1] <= 8192
                 or (q.shape[1] == 2048 and q.shape[2] == 8 and k.shape[2] in (2, 8)
-                    and g.shape == q.shape and g.dtype == q.dtype and g.device == q.device)
+                    and g.dtype == q.dtype)
             )
             and q.shape[0] == 1
             and q.shape[-1] == k.shape[-1] == v.shape[-1] == 64
@@ -922,9 +927,9 @@ class WallParallelAttentionFunction(torch.autograd.Function):
         if (
             wall_fwd is not parallel_wall_attn_fwd
             and not _DEBUG_ASSERTS
-            and g.shape == q.shape and g.shape[2] == 8
+            and g.shape[2] == 8
             and k.shape[2] in (2, 8)
-            and g.dtype == q.dtype and g.device == q.device
+            and g.dtype == q.dtype
             and g.is_contiguous()
         ):
             from .parallel_fwd import build_gate_prefix
@@ -959,6 +964,8 @@ class WallParallelAttentionFunction(torch.autograd.Function):
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
         )
+        if wall_fwd is not parallel_wall_attn_fwd:
+            _LAST_ROUTE.set("hygon_history")
         if _DEBUG_ASSERTS:
             assert torch.isfinite(o).all(), (
                 f"[wall-attn fwd] NaN/Inf in output o: o abs max={o.abs().max()}, "
@@ -1088,11 +1095,13 @@ def _parallel_wall_attn_default(
 
             output = try_dense_wall_fwd(q, k, v, g, scale)
             if output is not None:
+                _LAST_ROUTE.set("hygon_dense")
                 return output
         from .parallel_fwd import try_short_wall_fwd
 
         output = try_short_wall_fwd(q, k, v, g, scale)
         if output is not None:
+            _LAST_ROUTE.set("hygon_short")
             return output
     if scale is None:
         scale = k.shape[-1] ** -0.5
@@ -1125,5 +1134,6 @@ def parallel_wall_attn(
         q, k, v, g, g_scalar=g_scalar, sink_bias=sink_bias, scale=scale,
         window_size=window_size, cu_seqlens=cu_seqlens,
     )
-    _LAST_ROUTE.set("official_fallback")
+    if _LAST_ROUTE.get() is None:
+        _LAST_ROUTE.set("official_fallback")
     return output
