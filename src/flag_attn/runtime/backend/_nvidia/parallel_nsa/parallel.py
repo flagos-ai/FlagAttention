@@ -63,6 +63,21 @@ except ImportError:
     flash_attn_func = flash_attn_varlen_func = None
 
 
+def _prune_non_tensor_core_configs(configs, args):
+    """Keep IEEE/SIMT compilation small without changing fp16/bf16 tuning."""
+    q = args.get('q')
+    if q is None or q.dtype in (torch.float16, torch.bfloat16):
+        return None
+    ordinary = [c for c in configs if not c.kwargs.get('WARP_SPECIALIZE', False)]
+    if not ordinary:
+        return []
+    warps = min(4, max(c.num_warps for c in ordinary))
+    candidates = [c for c in ordinary if c.num_warps == warps]
+    return [min(candidates, key=lambda c: (
+        c.kwargs.get('BQ', 1), c.num_stages, c.maxnreg is not None,
+    ))]
+
+
 def _prune_tma_warp_spec(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
     use_tma = args.get('USE_TMA', False)
@@ -80,7 +95,8 @@ def _prune_tma_warp_spec(configs, nargs, **kwargs):
         if G <= 16 and c.num_warps >= 8:
             continue
         kept.append(c)
-    return kept or configs[:1]
+    simt_configs = _prune_non_tensor_core_configs(kept, args)
+    return kept if simt_configs is None else simt_configs
 
 
 def _build_selected_configs(tune_registers=False):
@@ -385,14 +401,13 @@ def _build_dq_configs():
 
 def _prune_dq_configs(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
-    configs = _prune_tma_warp_spec(configs, nargs, **kwargs)
     if IS_NVIDIA_BLACKWELL and triton.__version__.startswith('3.7.'):
         configs = [c for c in configs if not c.kwargs['WARP_SPECIALIZE']]
     # The V-first schedule wins for unsplit K; split K benefits from pipelining
     # the branchless standard order as well. Keep the full register/stage sweep.
     if not args.get('SPLIT_K', False):
         configs = [c for c in configs if c.kwargs['V_FIRST'] and c.kwargs['SKIP_INVALID']]
-    return configs
+    return _prune_tma_warp_spec(configs, nargs, **kwargs)
 
 
 @triton.heuristics({
@@ -582,9 +597,12 @@ def _prune_dkv_bq(configs, nargs, **kwargs):
     G = args.get('G', 1)
     # Two-warp Blackwell dKV spills the live K/V and gradient tiles heavily.
     # Retain it for small groups, where the gather/accumulator footprint is smaller.
-    return [c for c in configs
-            if c.kwargs['BQ'] * G <= 256
+    kept = [c for c in configs
+            if c.kwargs['BQ'] * G >= 16
+            and c.kwargs['BQ'] * G <= 256
             and not (IS_NVIDIA_BLACKWELL and G >= 16 and c.num_warps == 2)]
+    simt_configs = _prune_non_tensor_core_configs(kept, args)
+    return kept if simt_configs is None else simt_configs
 
 
 def _build_dkv_configs():

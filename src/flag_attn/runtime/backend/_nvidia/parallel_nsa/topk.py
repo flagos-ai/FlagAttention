@@ -58,6 +58,21 @@ def _build_topk_score_configs():
     return configs
 
 
+def _prune_non_tensor_core_configs(configs, args):
+    """Keep IEEE/SIMT compilation small without changing fp16/bf16 tuning."""
+    q = args.get('q')
+    if q is None or q.dtype in (torch.float16, torch.bfloat16):
+        return None
+    ordinary = [c for c in configs if not c.kwargs.get('WARP_SPECIALIZE', False)]
+    if not ordinary:
+        return []
+    warps = min(4, max(c.num_warps for c in ordinary))
+    candidates = [c for c in ordinary if c.num_warps == warps]
+    return [min(candidates, key=lambda c: (
+        c.kwargs.get('BQ', 1), c.num_stages, c.maxnreg is not None,
+    ))]
+
+
 def _prune_topk_score_ws(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
     use_tma = args.get('USE_TMA', False)
@@ -66,9 +81,12 @@ def _prune_topk_score_ws(configs, nargs, **kwargs):
             and args.get('BK') in (128, 192) and args.get('BC') in (32, 64)):
         # B200 sweeps favor four ordinary warps and two pipeline stages.
         # Keep both register policies; WS remains available for other shapes.
-        return [c for c in configs if not c.kwargs.get('WARP_SPECIALIZE', False)
+        kept = [c for c in configs if not c.kwargs.get('WARP_SPECIALIZE', False)
                 and c.num_warps == 4 and c.num_stages == 2]
-    return [c for c in configs if not c.kwargs.get('WARP_SPECIALIZE', False) or (use_tma and m_tile >= 64)]
+    else:
+        kept = [c for c in configs if not c.kwargs.get('WARP_SPECIALIZE', False) or (use_tma and m_tile >= 64)]
+    simt_configs = _prune_non_tensor_core_configs(kept, args)
+    return kept if simt_configs is None else simt_configs
 
 
 @triton.autotune(
@@ -278,7 +296,8 @@ def parallel_nsa_topk_select_kernel(
     ic = ((t_local + Q_OFFSET.to(tl.int32)) // BS)[:, None]
 
     out_row = (i_b * TQ_TOTAL.to(tl.int64) + Q_START.to(tl.int64) + t_local.to(tl.int64)) * H + i_h
-    if tl.max(tl.where(valid[:, None], ic, 0)) < S:
+    # Only ic <= 2 makes every available block a forced block.
+    if tl.max(tl.where(valid[:, None], ic, 0)) <= 2:
         idx = tl.arange(0, S)[None, :]
         tl.store(block_indices + out_row[:, None] * S + idx,
                  tl.where(idx <= ic, idx, -1).to(block_indices.dtype.element_ty),
@@ -311,12 +330,18 @@ def _build_topk_configs():
     ]
 
 
+def _prune_topk_configs(configs, nargs, **kwargs):
+    simt_configs = _prune_non_tensor_core_configs(configs, {**(nargs or {}), **kwargs})
+    return configs if simt_configs is None else simt_configs
+
+
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens_q'] is not None,
 })
 @triton.autotune(
     configs=_build_topk_configs(),
     key=['BC', 'BS', 'BK', 'G', 'BQ', 'S', 'SPLIT_K', 'USE_TMA', 'USE_NATIVE_TOPK', 'EXP2_MODE'],
+    prune_configs_by={'early_config_prune': _prune_topk_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['TQ', 'TK', 'TC_TOTAL', 'NTQ'])
@@ -662,7 +687,7 @@ def parallel_nsa_topk(
         # GPU 1 B200 sweep: BC=32 for K=128/192; query TMA wins only at K<=128.
         BC_s1 = int(os.environ.get("FLAG_ATTN_NSA_TOPK_BC", str(32 if K <= 192 and IS_NVIDIA_BLACKWELL else BS)))
         target_m = 128 if IS_NVIDIA_BLACKWELL else 64
-        BQ_s1 = min(max(1, target_m // G), 8, BS, triton.next_power_of_2(TQ))
+        BQ_s1 = min(max(1, target_m // G), 8, BS)
         BQ_s1 = int(os.environ.get("FLAG_ATTN_NSA_TOPK_BQ", str(1 << (BQ_s1.bit_length() - 1))))
         use_tma = can_use_tma(k, max_block_dim=max(BC_s1, 128 if split_k else BK))
         if use_tma:
@@ -672,9 +697,9 @@ def parallel_nsa_topk(
         q_chunk_size = min(q_chunk_size, max(BQ_s1, (128 * 1024 * 1024) // (2 * B * H * TC)))
         q_chunk_size = max(BQ_s1, q_chunk_size // BQ_s1 * BQ_s1)
         block_indices = torch.empty(B, TQ, H, S, dtype=torch.int32, device=q.device)
-        # Tiny cached-decode batches use FP32 scores and 64-bit keys so a
-        # single rounded score cannot dominate their mismatch percentage.
-        score_dtype = torch.float32 if TQ < 64 else torch.float16
+        # Full and cached queries must use the same score precision.
+        # Keep FP16 scratch for large fp16/bf16 compressed sequences.
+        score_dtype = torch.float32 if (q.dtype == torch.float32 or TC <= 256) else torch.float16
         scores_flat = torch.empty(B * min(TQ, q_chunk_size) * H * TC, dtype=score_dtype, device=q.device)
         q_offset_base = TK - TQ
         for q_start in range(0, TQ, q_chunk_size):

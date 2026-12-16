@@ -76,6 +76,21 @@ def _select_compression_bq(
     return max(triton.cdiv(16, G), 1 << (bq.bit_length() - 1))
 
 
+def _prune_non_tensor_core_configs(configs, args):
+    """Keep IEEE/SIMT compilation small without changing fp16/bf16 tuning."""
+    q = args.get('q')
+    if q is None or q.dtype in (torch.float16, torch.bfloat16):
+        return None
+    ordinary = [c for c in configs if not c.kwargs.get('WARP_SPECIALIZE', False)]
+    if not ordinary:
+        return []
+    warps = min(4, max(c.num_warps for c in ordinary))
+    candidates = [c for c in ordinary if c.num_warps == warps]
+    return [min(candidates, key=lambda c: (
+        c.kwargs.get('BQ', 1), c.num_stages, c.maxnreg is not None,
+    ))]
+
+
 def _prune_warp_spec_configs(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
     use_tma = args.get('USE_TMA', False)
@@ -90,12 +105,12 @@ def _prune_warp_spec_configs(configs, nargs, **kwargs):
         if fused_topk and c.num_stages > 2:
             continue
         kept.append(c)
-    return kept or configs[:1]
+    simt_configs = _prune_non_tensor_core_configs(kept, args)
+    return kept if simt_configs is None else simt_configs
 
 
 def _prune_compression_fwd_configs(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
-    configs = _prune_warp_spec_configs(configs, nargs, **kwargs)
     if (IS_NVIDIA_SM100 and args.get('G') == 16
             and args.get('K') in (128, 192) and args.get('V') == 128
             and args.get('BV') == 128 and args.get('BS') == 64
@@ -107,9 +122,9 @@ def _prune_compression_fwd_configs(configs, nargs, **kwargs):
             and not args.get('IS_VARLEN', False) and not args.get('FUSED_TOPK', False)
             and not args.get('USE_QO_TMA', False)):
         # GPU 0 sweeps favor four warps and two stages; two warps spill heavily.
-        return [c for c in configs if c.num_warps == 4 and c.num_stages == 2
-                and not c.kwargs.get('WARP_SPECIALIZE', False)]
-    return configs
+        configs = [c for c in configs if c.num_warps == 4 and c.num_stages == 2
+                   and not c.kwargs.get('WARP_SPECIALIZE', False)]
+    return _prune_warp_spec_configs(configs, nargs, **kwargs)
 
 
 def _build_fwd_dq_configs():
@@ -153,7 +168,9 @@ def _prune_pingpong_configs(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
     use_tma = args.get('USE_TMA', False)
     m_tile = args.get('BQ', 1) * args.get('G', 16)
-    return [c for c in configs if not c.kwargs.get('WARP_SPECIALIZE', False) or (use_tma and m_tile >= 64)]
+    kept = [c for c in configs if not c.kwargs.get('WARP_SPECIALIZE', False) or (use_tma and m_tile >= 64)]
+    simt_configs = _prune_non_tensor_core_configs(kept, args)
+    return kept if simt_configs is None else simt_configs
 
 
 @triton.jit
@@ -955,7 +972,8 @@ def _prune_compression_dkv_bq(configs, nargs, **kwargs):
     ]
     if args.get("T", 0) >= 2048 and G >= 16:
         kept = [c for c in kept if c.num_warps >= 4 and c.kwargs["BQ"] >= 4]
-    return kept
+    simt_configs = _prune_non_tensor_core_configs(kept, args)
+    return kept if simt_configs is None else simt_configs
 
 
 def _build_compression_dkv_configs():
@@ -1243,6 +1261,8 @@ def parallel_nsa_compression_fwd(
         G=G, TQ=TQ, BS=BS, BK=BK, BV=BV, is_decode=is_decode, fused_topk=fused_topk,
     )
     BQ = int(os.environ.get("FLAG_ATTN_NSA_CMP_BQ", BQ))
+    if q.dtype == torch.float32:
+        BQ = max(triton.cdiv(16, G), min(BQ, max(triton.cdiv(16, G), 32 // G)))
     exp2_mode = select_nsa_exp2_mode(use_tma=use_tma, tile_elems=BQ * G * BC)
     cond_rescale = SUPPORTS_NSA_COND_RESCALE
 
@@ -1263,6 +1283,7 @@ def parallel_nsa_compression_fwd(
         and BS == 64 and TQ >= 8192 and B * H * TQ >= 32768 and not is_decode
         and cu_seqlens_q is None and not fused_topk and use_tma
     )
+    unified_loop = unified_loop or q.dtype == torch.float32
     grid_multiplier = os.environ.get("FLAG_ATTN_NSA_CMP_GRID", "16" if unified_loop else "8")
     direct_grid = grid_multiplier == "0"
     # Cap persistent CTA count to saturate SMs while minimizing TMA descriptor scratch & setup cost.
