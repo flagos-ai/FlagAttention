@@ -10,17 +10,8 @@ between query tiles. Device FP32 prefix sums can round in different directions
 at adjacent block ends, even when every log gate is nonpositive.
 """
 
-import importlib.metadata
-import importlib.util
-import json
 import math
-import os
-import signal
 import struct
-import subprocess
-import sys
-import threading
-from functools import lru_cache
 
 import torch
 import triton
@@ -35,480 +26,14 @@ _NUM_WARPS = 4
 _NUM_STAGES = 1
 # The midpoint between the largest finite FP32 value and 2**128 rounds to Inf.
 _FP32_OVERFLOW = float.fromhex("0x1.ffffffp+127")
-# The stock direct launcher discards CANN errors and owns a short-lived implicit
-# Workspace. Every real launch, with or without Workspace, runs through a private
-# adapter with the same argument packing, checked submission/completion and, for
-# MIX kernels, Workspace bound to a caller-owned buffer. Unknown completion
-# retains the complete call through a native Python reference and disables this
-# operator on the affected device until process exit.
-#
-# Locking is per device: one transaction covers compilation, private launcher
-# construction, host-queue drain, Workspace setup, submission and the
-# completion/state update. Different devices never share it. _REGISTRY_LOCK
-# only guards _DEVICES; a _LAUNCHERS entry belongs to one device and is
-# published under that device's lock.
-_REGISTRY_LOCK = threading.Lock()
-_DEVICES = {}
-_LAUNCHERS = {}
-_POISON_MESSAGE = (
-    "Ascend forgetting attention requires a new process after an uncertain execution failure"
-)
-_LAUNCHER_BUILD_TIMEOUT = 600
-_LAUNCHER_REAP_TIMEOUT = 10
 _INDEX_LIMIT = (1 << 31) - 1
 
 
-class _DeviceState:
-    """Per-device execution health shared with the native adapter.
-
-    ``uncertain`` is a one-element list because the checked C++ adapter writes
-    ``True`` into it when submission or completion cannot be observed. Once set,
-    the device refuses further calls until process exit.
-    """
-
-    __slots__ = ("uncertain",)
-
-    def __init__(self):
-        self.uncertain = [False]
-
-
-class _Launchers:
-    """Launch entry points for one compiled kernel on one device.
-
-    ``stock`` is ``CompiledKernel.run``; resolving it once also builds and
-    registers the stock launcher. ``direct`` is the private checked adapter and
-    is built on first use.
-    """
-
-    __slots__ = ("direct", "function", "stock")
-
-    def __init__(self, compiled):
-        self.stock = compiled.run
-        self.function = compiled.function
-        self.direct = None
-
-
-def _device_entry(device):
-    """Return the transaction lock and health state that belong to ``device``."""
-    with _REGISTRY_LOCK:
-        entry = _DEVICES.get(device)
-        if entry is None:
-            entry = _DEVICES[device] = (threading.Lock(), _DeviceState())
-        return entry
-
-# The child invokes the installed runtime's unmodified launcher generator.
-# Its environment is private, including during concurrent JIT compilation.
-_BUILD_DIRECT_LAUNCHER = r"""
-import json, os, signal, sys, threading
-from types import SimpleNamespace
-
-def watch_parent():
-    while os.read(int(sys.argv[1]), 1):
-        pass
-    os.killpg(0, signal.SIGKILL)
-
-threading.Thread(target=watch_parent, daemon=True).start()
-import re
-import torch, torch_npu
-from triton.backends.ascend.driver import generate_npu_header_src, make_launcher, make_npu_launcher_stub
-from triton.backends.compiler import GPUTarget
-def checked_source(source):
-    workspace_block = r'  uint64_t totalWorkSpaceSize =.*?std::shared_ptr<void> workspace_handle_guard.*?\n  }\n'
-    start = source.index('extern "C" {\nvoid triton_launch_kernel(')
-    stop = source.index('static void _launch(', start)
-    source = source[:start] + source[stop:]
-
-    def replace(old, new):
-        nonlocal source
-        if source.count(old) != 1:
-            raise RuntimeError('Unsupported stock Ascend launcher ABI')
-        source = source.replace(old, new)
-
-    helper = '''static void fa_uncertain(PyObject* retained, PyObject* state,
-                         const char* operation, int code) {
-  Py_INCREF(Py_True);
-  PyList_SetItem(state, 0, Py_True);
-  // Retain all arguments and Workspace until process exit if completion is unknown.
-  Py_INCREF(retained);
-  PyErr_Format(PyExc_RuntimeError, "Ascend %s failed (%d); execution state is unknown and resources are retained until process exit", operation, code);
-}
-
-'''
-    replace('static void _launch(const char* kernelName,', helper + '''static void _launch(PyObject* retained, PyObject* state, bool& submitted,
-                         void* supplied_workspace, const char* kernelName,''')
-    # The stock launcher self-allocates MIX Workspace only when the compiler
-    # reports a positive workspace_size; otherwise the block is absent and the
-    # generated struct initialiser passes a null Workspace pointer. Accept
-    # exactly those two shapes and reject everything else.
-    blocks = re.findall(workspace_block, source, flags=re.S)
-    if len(blocks) == 1:
-        # Count before rewriting: a duplicated block would let the second,
-        # stock allocation overwrite the caller-supplied Workspace pointer.
-        source = re.sub(workspace_block, '  workspace_addr_ptr = supplied_workspace;\n', source, count=1, flags=re.S)
-        for residual in ('totalWorkSpaceSize', 'workspace_handle_guard', 'workspace allocation failed'):
-            if residual in source:
-                raise RuntimeError('Unsupported stock Ascend Workspace allocation ABI: residual %s' % residual)
-        has_workspace = True
-    elif len(blocks) == 0:
-        # Workspace-free: the declaration and the struct initialiser must both
-        # keep a null pointer, so nothing may allocate, bind or guard.
-        for residual in ('totalWorkSpaceSize', 'workspace_handle_guard', 'workspace allocation failed',
-                         'static_cast<void*>(workspace_addr_ptr)'):
-            if residual in source:
-                raise RuntimeError('Unsupported stock Ascend Workspace-free ABI: residual %s' % residual)
-        has_workspace = False
-    else:
-        raise RuntimeError('Unsupported stock Ascend Workspace allocation ABI: %d blocks' % len(blocks))
-    replace('  void* workspace_addr_ptr = nullptr;', '''  aclmdlRICaptureStatus capture_status;
-  aclmdlRI capture_model;
-  aclError capture_error = aclmdlRICaptureGetInfo(stream, &capture_status, &capture_model);
-  if (capture_error != ACL_SUCCESS ||
-      (capture_status != ACL_MODEL_RI_CAPTURE_STATUS_NONE && capture_status != ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE)) {
-    PyErr_Format(PyExc_RuntimeError, "Ascend capture state is unavailable or invalid (%d)", capture_error);
-    return;
-  }
-  void* workspace_addr_ptr = supplied_workspace;''')
-    replace('if (ret != CANN_SUCCESS) return;', '''if (ret != CANN_SUCCESS) {
-      PyErr_Format(PyExc_RuntimeError, "Ascend FFTS address failed (%d)", ret);
-      return;
-    }''')
-    launch = 'ret = cann_launch_kernel(func, blockNum, stream, kernel_cfg, &args, sizeof(args));'
-    replace(launch, '''submitted = true;
-    ''' + launch + '''
-    if (ret != CANN_SUCCESS) {
-      fa_uncertain(retained, state, "kernel launch", ret);
-      return;
-    }''')
-    replace('ret = cann_synchronize_stream(stream);', '''if (capture_status == ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
-      // The completion wait does not touch Python state; release the GIL so
-      // other Python threads keep running while the stream drains.
-      Py_BEGIN_ALLOW_THREADS
-      try {
-        ret = cann_synchronize_stream(stream);
-      } catch (...) {
-        // Never unwind while the thread state is released.
-        ret = static_cast<decltype(ret)>(-1);
-      }
-      Py_END_ALLOW_THREADS
-      if (ret != CANN_SUCCESS) {
-        fa_uncertain(retained, state, "stream synchronization", ret);
-        return;
-      }
-    }
-    submitted = false;''')
-    replace('  _launch(kernelName, function, stream,', '''  PyObject* workspace_object = PyDict_GetItemString(packedMetadata, "fa_workspace");
-  PyObject* state = PyDict_GetItemString(packedMetadata, "fa_state");
-  if (!workspace_object || !state || !PyList_Check(state) || PyList_Size(state) != 1) {
-    PyErr_SetString(PyExc_RuntimeError, "Missing private Ascend launch resources");
-    return nullptr;
-  }
-  if (PyList_GET_ITEM(state, 0) == Py_True) {
-    PyErr_SetString(PyExc_RuntimeError, "Ascend forgetting attention requires a new process after an uncertain execution failure");
-    return nullptr;
-  }
-  void* supplied_workspace = PyLong_AsVoidPtr(workspace_object);
-  if (PyErr_Occurred()) return nullptr;
-  bool submitted = false;
-  try {
-  _launch(packedMetadata, state, submitted, supplied_workspace, kernelName, function, stream,''')
-    marker = '  if (PyErr_Occurred()) {\n    return nullptr;\n  }\n  if(launch_exit_hook'
-    replace(marker, '''  } catch (const std::exception& error) {
-    if (submitted) {
-      fa_uncertain(packedMetadata, state, "native launcher", -1);
-    } else {
-      PyErr_SetString(PyExc_RuntimeError, error.what());
-    }
-    return nullptr;
-  }
-''' + marker)
-    # The rewritten source must contain exactly the injected hooks, once each.
-    expected = {
-        'workspace_addr_ptr = supplied_workspace;': 2 if has_workspace else 1,
-        'static void fa_uncertain(': 1,
-        'fa_uncertain(retained, state, "kernel launch"': 1,
-        'fa_uncertain(retained, state, "stream synchronization"': 1,
-        'fa_uncertain(packedMetadata, state, "native launcher"': 1,
-        'submitted = true;': 1,
-        'if (capture_status == ACL_MODEL_RI_CAPTURE_STATUS_NONE)': 1,
-        'ret = cann_synchronize_stream(stream);': 1,
-    }
-    for text, count in expected.items():
-        if source.count(text) != count:
-            raise RuntimeError('Unsupported stock Ascend launcher ABI: %r x%d' % (text, source.count(text)))
-    if source.count('_launch(') != 2:
-        raise RuntimeError('Unsupported stock Ascend launcher ABI: _launch signature changed')
-    # A Workspace launcher references its pointer three times: the rewritten
-    # declaration, the binding that replaces the stock allocation, and the
-    # struct initialiser that forwards it to the kernel. A Workspace-free
-    # launcher must reference it only in its declaration and forward null.
-    if source.count('workspace_addr_ptr') != (3 if has_workspace else 1):
-        raise RuntimeError('Unsupported stock Ascend Workspace pointer ABI')
-    return source
-
-data = json.load(sys.stdin)
-torch.npu.set_device(data['device'])
-metadata = data['metadata']
-metadata['target'] = GPUTarget(**metadata['target'])
-signature = {data['arg_names'].index(name): value for name, value in data['signature']}
-constants = {tuple(path): value for path, value in data['constants']}
-source = make_launcher(constants, signature, SimpleNamespace(**metadata))
-source = checked_source(source)
-path = make_npu_launcher_stub(generate_npu_header_src(), source, metadata['debug'])
-print('FA_DIRECT_LAUNCHER=' + path)
-"""
-
-
-@lru_cache(maxsize=1)
-def _check_runtime():
-    if importlib.metadata.version("triton-ascend") != "3.6.0.post2":
-        raise RuntimeError("Ascend forgetting attention requires Triton-Ascend 3.6.0.post2")
-
-
-def _flush_host_queue():
-    """Drain host queue producers before using the raw CANN stream.
-
-    The caller holds the per-device transaction lock, so the drain and the
-    matching kernel launch cannot interleave with another thread.
-    """
-    import torch_npu
-
-    flush = getattr(torch_npu._C, "_npu_getCurrentRawStream", None)
-    if flush is None:
-        raise RuntimeError("Ascend launches require torch_npu._C._npu_getCurrentRawStream")
-    stream = flush(torch.npu.current_device())
-    if not stream:
-        raise RuntimeError("torch_npu did not return a stream after draining the host queue")
-    return stream
-
-
-def _terminate_builder(builder):
-    try:
-        os.killpg(builder.pid, signal.SIGKILL)
-    except OSError:
-        # The group may not exist yet or may already be gone; never mask the
-        # original failure with a cleanup error.
-        pass
-
-
-def _reap_builder(builder):
-    """Kill the builder's process group and collect its pipes with a bound."""
-    _terminate_builder(builder)
-    try:
-        return builder.communicate(timeout=_LAUNCHER_REAP_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        # Re-issue the group kill (the fallback below only signals the leader).
-        _terminate_builder(builder)
-        builder.kill()
-        try:
-            return builder.communicate(timeout=_LAUNCHER_REAP_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            return "", ""
-    except OSError:
-        # Cleanup must never replace the original build failure.
-        return "", ""
-
-
-def _build_direct_launcher(compiled, device):
-    if torch.npu.is_current_stream_capturing():
-        raise RuntimeError("warm up Ascend forgetting attention before graph capture")
-    payload = {
-        "device": device,
-        "arg_names": compiled.src.fn.arg_names,
-        "signature": list(compiled.src.signature.items()),
-        "constants": list(compiled.src.constants.items()),
-        "metadata": compiled.metadata._asdict(),
-    }
-    if list(compiled.src.signature) != compiled.src.fn.arg_names:
-        raise RuntimeError("unsupported Triton-Ascend argument order for a direct launcher")
-    environment = dict(os.environ, TRITON_ENABLE_TASKQUEUE="0")
-    parent_read, parent_write = os.pipe()
-    builder = None
-    try:
-        builder = subprocess.Popen(
-            [sys.executable, "-c", _BUILD_DIRECT_LAUNCHER, str(parent_read)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, env=environment, start_new_session=True, pass_fds=(parent_read,),
-        )
-        os.close(parent_read)
-        parent_read = None
-        try:
-            stdout, stderr = builder.communicate(
-                json.dumps(payload, default=vars), timeout=_LAUNCHER_BUILD_TIMEOUT
-            )
-        except subprocess.TimeoutExpired as error:
-            _reap_builder(builder)
-            raise TimeoutError("timed out building the private Ascend launcher") from error
-        except BaseException:
-            _reap_builder(builder)
-            raise
-    finally:
-        # Cleanup never raises: a close or wait failure here must not replace
-        # the build result, and the write end must be closed even when a stream
-        # close fails so the child's watchdog can detect the parent's exit.
-        try:
-            if builder is not None:
-                if builder.poll() is None:
-                    _terminate_builder(builder)
-                for stream in (builder.stdin, builder.stdout, builder.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except Exception:
-                            pass
-                if builder.returncode is None:
-                    try:
-                        builder.wait(timeout=_LAUNCHER_REAP_TIMEOUT)
-                    except subprocess.TimeoutExpired:
-                        # The child was already SIGKILLed as a group. Leaving it
-                        # un-reaped here is bounded: subprocess reaps its active
-                        # children on the next Popen or at interpreter exit.
-                        pass
-        finally:
-            if parent_read is not None:
-                os.close(parent_read)
-            os.close(parent_write)
-    if builder.returncode:
-        raise RuntimeError(
-            f"building the private Ascend launcher failed (exit {builder.returncode}):\n{stderr}"
-        )
-    paths = [line.removeprefix("FA_DIRECT_LAUNCHER=") for line in stdout.splitlines()
-             if line.startswith("FA_DIRECT_LAUNCHER=")]
-    if len(paths) != 1 or not os.path.isabs(paths[0]) or not os.path.isfile(paths[0]):
-        raise RuntimeError("the private Ascend launcher builder did not return a launcher path")
-    spec = importlib.util.spec_from_file_location("__triton_launcher", paths[0])
-    if spec is None or spec.loader is None:
-        raise ImportError("the private Ascend launcher builder returned an unsupported library")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    # The stock extension name is shared by every launcher. Retain the entry
-    # point itself because a subsequent extension load can update the module.
-    return module.launch
-
-
-def _compile_for_launch(kernel, grid, args, kwargs):
-    from triton import knobs
-    from triton.runtime._async_compile import FutureKernel
-    from triton.runtime.jit import compute_cache_key
-
-    _check_runtime()
-    if torch.npu.is_current_stream_capturing():
-        device_cache = kernel.device_caches.get(torch.npu.current_device())
-        if device_cache is not None:
-            kernels, keys, _, _, binder = device_cache
-            options = dict(kwargs, debug=kwargs.get("debug", kernel.debug) or knobs.runtime.debug,
-                           instrumentation_mode=knobs.compilation.instrumentation_mode)
-            _, specialization, compile_options = binder(*args, **options)
-            previous = kernels.get(compute_cache_key(keys, specialization, compile_options))
-            if previous is not None and previous.function:
-                return kernel.warmup(*args, grid=grid, **kwargs)
-        raise RuntimeError("warm up Ascend forgetting attention before graph capture")
-    compiled = kernel.warmup(*args, grid=grid, **kwargs)
-    if isinstance(compiled, FutureKernel):
-        compiled = compiled.result()
-    if compiled is None:
-        raise RuntimeError("Triton did not provide compiled Ascend launch metadata")
-    return compiled
-
-
-def _workspace_size(compiled, grid):
-    metadata = compiled.metadata
-    # The pinned compiler omits these fields for ordinary AIV kernels and
-    # kernels without sync-block locks, respectively.
-    workspace = getattr(metadata, "workspace_size", 0 if metadata.mix_mode == "aiv" else None)
-    sync_locks = getattr(metadata, "sync_block_lock_layout", 0)
-    if type(workspace) is not int or workspace < 0 or sync_locks != 0:
-        raise RuntimeError("unsupported or missing Ascend Workspace or sync-block-lock metadata")
-    # The stock launcher sizes Workspace from the post-transform block count,
-    # while this allocator uses prod(grid). They agree only without coalescing
-    # or program-grid remapping; fail closed instead of under-allocating if a
-    # future compilation applies either transform.
-    coalesce = getattr(metadata, "coalesce_factor", 1)
-    remapped = getattr(metadata, "program_grid_mapping_applied", False)
-    coalesced = getattr(metadata, "row_coalescing_applied", False)
-    if coalesce != 1 or remapped or coalesced:
-        raise RuntimeError(
-            "unsupported Ascend grid transform: Workspace block count may differ from the launch grid"
-        )
-    blocks = math.prod(grid)
-    if any(not 0 < dimension <= _INDEX_LIMIT for dimension in grid) or blocks >= 1 << 32:
-        raise ValueError("Ascend forgetting attention grid exceeds the launcher index range")
-    if workspace * blocks >= 1 << 63:
-        raise ValueError("Ascend forgetting attention Workspace exceeds the allocation size range")
-    return workspace
-
-
 def _launch_kernel(kernel, grid, args, kwargs):
-    """Compile, prepare and submit one launch on the current device."""
-    from triton import knobs
-    from triton.backends.ascend import utils
-
-    grid_3d = grid + (1,) * (3 - len(grid))
-    device = torch.npu.current_device()
-    submit_lock, state = _device_entry(device)
-
-    # The lock is a plain OS mutex, so it stays held while the native completion
-    # wait releases the GIL. No other thread can enqueue between the drain and
-    # the launch, and a poisoned device never starts a cold build.
-    with submit_lock:
-        if state.uncertain[0]:
-            raise RuntimeError(_POISON_MESSAGE)
-        compiled = _compile_for_launch(kernel, grid, args, kwargs)
-        workspace = _workspace_size(compiled, grid_3d)
-        key = (device, compiled.hash)
-        launchers = _LAUNCHERS.get(key)
-        if launchers is None:
-            launchers = _LAUNCHERS[key] = _Launchers(compiled)
-        if not launchers.function:
-            # A failed handle initialisation leaves compiled.run as a raising
-            # placeholder; report the missing kernel instead of its missing
-            # ``compile_only`` attribute.
-            raise RuntimeError("Triton did not load an Ascend kernel function")
-        # Every launch that submits work is checked. ``compile_only`` is the
-        # only exception and it is the runtime's explicit no-launch mode, so it
-        # keeps the stock entry point that returns without submitting.
-        direct = not launchers.stock.compile_only
-        if direct and launchers.direct is None:
-            launchers.direct = _build_direct_launcher(compiled, device)
-        launcher = launchers.direct if direct else launchers.stock
-        tail = tuple(kwargs[name] for name in kernel.arg_names[len(args):])
-        launch_args = (*args, *tail)
-        stream = (
-            _flush_host_queue() if direct
-            else triton.runtime.driver.active.get_current_stream()
-        )
-        metadata = compiled.launch_metadata(grid, stream, *launch_args)
-        packed_metadata = compiled.packed_metadata
-        if direct:
-            # Only MIX kernels report Workspace; for the rest the adapter keeps
-            # the stock null Workspace pointer and nothing is allocated.
-            workspace_tensor = (
-                torch.empty(
-                    workspace * math.prod(grid_3d), device="npu", dtype=torch.uint8
-                )
-                if workspace
-                else None
-            )
-            packed_metadata = dict(
-                packed_metadata,
-                fa_workspace=0 if workspace_tensor is None else workspace_tensor.data_ptr(),
-                fa_state=state.uncertain,
-                # The native adapter Py_INCREFs this dict when completion is
-                # unknown, so the tuple below is the retention payload.
-                fa_keepalive=(workspace_tensor, launch_args, compiled, launcher),
-            )
-        profiler_registered = launcher(
-            *grid_3d, stream, launchers.function, packed_metadata, metadata,
-            knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *launch_args,
-        )
-        if direct:
-            utils.TRITON_PROFILER_REGISTERED = profiler_registered == 1
-        if state.uncertain[0]:
-            # The native adapter sets this before trying to raise. If its PyErr
-            # allocation failed the call would otherwise look like a success
-            # even though submission or completion is unknown.
-            raise RuntimeError(
-                "Ascend forgetting attention execution state is unknown after submission"
-            )
+    """Submit a kernel through FlagTree's supported Ascend launch interface."""
+    compiled = kernel[grid](*args, **dict(kwargs, enable_auto_blockify=False))
+    if hasattr(compiled, "result"):
+        compiled = compiled.result()
     return compiled
 
 
@@ -572,14 +97,15 @@ def _decode_qk_kernel(Q, K, SCORES, N, num_groups,
 @triton.jit
 def _fwd_kernel(
     Q, K, V, LOG_LAMBDA, SEQ_START, START_INDEX, SCORES, sm_scale, O,
-    stride_qz, stride_qh, stride_qm, stride_qk,
-    stride_kz, stride_kh, stride_kn, stride_kk,
-    stride_vz, stride_vh, stride_vn, stride_vk,
-    stride_lz, stride_lh, stride_ln,
-    stride_sz, stride_sh, stride_sm,
-    stride_oz, stride_oh, stride_om, stride_ok,
-    M, N, P_SEQ, num_groups,
+    stride_qz: tl.constexpr, stride_qh: tl.constexpr, stride_qm: tl.constexpr, stride_qk: tl.constexpr,
+    stride_kz: tl.constexpr, stride_kh: tl.constexpr, stride_kn: tl.constexpr, stride_kk: tl.constexpr,
+    stride_vz: tl.constexpr, stride_vh: tl.constexpr, stride_vn: tl.constexpr, stride_vk: tl.constexpr,
+    stride_lz: tl.constexpr, stride_lh: tl.constexpr, stride_ln: tl.constexpr,
+    stride_sz: tl.constexpr, stride_sh: tl.constexpr, stride_sm: tl.constexpr,
+    stride_oz: tl.constexpr, stride_oh: tl.constexpr, stride_om: tl.constexpr, stride_ok: tl.constexpr,
+    M: tl.constexpr, N: tl.constexpr, P_SEQ: tl.constexpr, num_groups: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_DMODEL: tl.constexpr,
+    GROUPS_PER_PROGRAM: tl.constexpr,
     ACP_BLOCK_M: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     HAS_SEQ_START: tl.constexpr,
@@ -587,7 +113,7 @@ def _fwd_kernel(
     DIVISIBLE_N: tl.constexpr, SINGLE_KEY: tl.constexpr, PRECOMPUTED: tl.constexpr,
 ):
     input_dtype = Q.dtype.element_ty
-    start_m = tl.program_id(0)
+    start_m_base = tl.program_id(0) * GROUPS_PER_PROGRAM
     off_h = tl.program_id(1)
     off_z = tl.program_id(2)
 
@@ -601,107 +127,110 @@ def _fwd_kernel(
     LOG_LAMBDA += off_z * stride_lz + off_h * stride_lh
     O += off_z * stride_oz + off_h * stride_oh
 
-    offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n_base = tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_DMODEL)
-    mask_d = tl.full((BLOCK_DMODEL,), True, tl.int1)
-    if HEAD_DIM != BLOCK_DMODEL:
-        mask_d = offs_k < HEAD_DIM
-    mask_m = tl.full((BLOCK_M,), True, tl.int1)
-    if not DIVISIBLE_M:
-        mask_m = offs_m < M
+    for tile_offset in range(GROUPS_PER_PROGRAM):
+        start_m = start_m_base + tile_offset
+        if start_m * BLOCK_M < M:
+            offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+            offs_n_base = tl.arange(0, BLOCK_N)
+            offs_k = tl.arange(0, BLOCK_DMODEL)
+            mask_d = tl.full((BLOCK_DMODEL,), True, tl.int1)
+            if HEAD_DIM != BLOCK_DMODEL:
+                mask_d = offs_k < HEAD_DIM
+            mask_m = tl.full((BLOCK_M,), True, tl.int1)
+            if not DIVISIBLE_M:
+                mask_m = offs_m < M
 
-    if BLOCK_M == 1 and not PRECOMPUTED:
-        # Load the query as a column for the decode reduction.
-        q = tl.load(Q + offs_k[:, None] * stride_qk, mask=mask_d[:, None], other=0.0)
-    elif BLOCK_M > 1:
-        q = tl.load(Q + offs_m[:, None] * stride_qm + offs_k[None, :] * stride_qk,
-                    mask=mask_m[:, None] & mask_d[None, :], other=0.0)
-    log_lambda_out = tl.load(LOG_LAMBDA + (P_SEQ + offs_m) * stride_ln,
-                             mask=mask_m, other=0.0)
+            if BLOCK_M == 1 and not PRECOMPUTED:
+                # Load the query as a column for the decode reduction.
+                q = tl.load(Q + offs_k[:, None] * stride_qk, mask=mask_d[:, None], other=0.0)
+            elif BLOCK_M > 1:
+                q = tl.load(Q + offs_m[:, None] * stride_qm + offs_k[None, :] * stride_qk,
+                            mask=mask_m[:, None] & mask_d[None, :], other=0.0)
+            log_lambda_out = tl.load(LOG_LAMBDA + (P_SEQ + offs_m) * stride_ln,
+                                     mask=mask_m, other=0.0)
 
-    m_i = tl.full([BLOCK_M], value=-float("inf"), dtype=tl.float32)
-    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
-    acc = tl.zeros([BLOCK_M, BLOCK_DMODEL], dtype=tl.float32)
+            m_i = tl.full([BLOCK_M], value=-float("inf"), dtype=tl.float32)
+            l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+            acc = tl.zeros([BLOCK_M, BLOCK_DMODEL], dtype=tl.float32)
 
-    group_end = tl.cdiv((start_m + 1) * BLOCK_M, ACP_BLOCK_M) * ACP_BLOCK_M
-    hi = tl.minimum(N, P_SEQ + group_end)
-    # Skip the causal mask on blocks ending at or before the first query.
-    diagonal_start = ((P_SEQ + start_m * BLOCK_M + 1) // BLOCK_N) * BLOCK_N
+            group_end = tl.cdiv((start_m + 1) * BLOCK_M, ACP_BLOCK_M) * ACP_BLOCK_M
+            hi = tl.minimum(N, P_SEQ + group_end)
+            # Skip the causal mask on blocks ending at or before the first query.
+            diagonal_start = ((P_SEQ + start_m * BLOCK_M + 1) // BLOCK_N) * BLOCK_N
 
-    if HAS_SEQ_START:
-        seq_start = tl.load(SEQ_START + off_z)
-        lo = tl.minimum(tl.maximum(seq_start, 0), hi)
-    else:
-        lo = 0
-        seq_start = 0
+            if HAS_SEQ_START:
+                seq_start = tl.load(SEQ_START + off_z)
+                lo = tl.minimum(tl.maximum(seq_start, 0), hi)
+            else:
+                lo = 0
+                seq_start = 0
 
-    if IS_ADAPTIVE:
-        start_index = tl.load(
-            START_INDEX + off_z * stride_sz + off_h * stride_sh
-            + ((start_m * BLOCK_M) // ACP_BLOCK_M) * stride_sm
-        )
-        lo = tl.maximum(start_index, lo)
-    lo = (lo // BLOCK_N) * BLOCK_N
+            if IS_ADAPTIVE:
+                start_index = tl.load(
+                    START_INDEX + off_z * stride_sz + off_h * stride_sh
+                    + ((start_m * BLOCK_M) // ACP_BLOCK_M) * stride_sm
+                )
+                lo = tl.maximum(start_index, lo)
+            lo = (lo // BLOCK_N) * BLOCK_N
 
-    # A static one-iteration loop avoids a loop-carried accumulator in decode.
-    if SINGLE_KEY:
-        lo, hi = 0, 1
-    for start_n in range(lo, hi, BLOCK_N):
-        start_n = tl.multiple_of(start_n, BLOCK_N)
-        offs_n = start_n + offs_n_base
-        # Addresses are recomputed rather than advanced: Ascend's MLIR
-        # bytecode bridge cannot serialise loop-carried pointer tensors.
-        k_ptrs = K + (offs_k[:, None] * stride_kk + offs_n[None, :] * stride_kn)
-        v_ptrs = V + (offs_n[:, None] * stride_vn + offs_k[None, :] * stride_vk)
-        log_lambda_in_ptrs = LOG_LAMBDA + (offs_n * stride_ln)
+            # A static one-iteration loop avoids a loop-carried accumulator in decode.
+            if SINGLE_KEY:
+                lo, hi = 0, 1
+            for start_n in range(lo, hi, BLOCK_N):
+                start_n = tl.multiple_of(start_n, BLOCK_N)
+                offs_n = start_n + offs_n_base
+                # Addresses are recomputed rather than advanced: Ascend's MLIR
+                # bytecode bridge cannot serialise loop-carried pointer tensors.
+                k_ptrs = K + (offs_k[:, None] * stride_kk + offs_n[None, :] * stride_kn)
+                v_ptrs = V + (offs_n[:, None] * stride_vn + offs_k[None, :] * stride_vk)
+                log_lambda_in_ptrs = LOG_LAMBDA + (offs_n * stride_ln)
 
-        mask_n = tl.full((BLOCK_N,), True, tl.int1)
-        if not DIVISIBLE_N:
-            mask_n = offs_n < N
-        if not PRECOMPUTED:
-            k = tl.load(k_ptrs, mask=mask_d[:, None] & mask_n[None, :], other=0.0)
-        v = tl.load(v_ptrs, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
-        log_lambda_in = tl.load(log_lambda_in_ptrs, mask=mask_n, other=0.0)
+                mask_n = tl.full((BLOCK_N,), True, tl.int1)
+                if not DIVISIBLE_N:
+                    mask_n = offs_n < N
+                if not PRECOMPUTED:
+                    k = tl.load(k_ptrs, mask=mask_d[:, None] & mask_n[None, :], other=0.0)
+                v = tl.load(v_ptrs, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
+                log_lambda_in = tl.load(log_lambda_in_ptrs, mask=mask_n, other=0.0)
 
-        if PRECOMPUTED:
-            s = tl.load(SCORES + (off_z * tl.num_programs(1) + off_h) * N + offs_n,
-                        mask=mask_n, other=0.0)[None, :] * qk_scale
-        elif BLOCK_M > 1:
-            s = tl.dot(q, k, input_precision="ieee") * qk_scale
-        else:
-            s = tl.sum((q * k).to(tl.float32), axis=0, keep_dims=True) * qk_scale
-        s += (log_lambda_out[:, None] - log_lambda_in[None, :]) * log2e
+                if PRECOMPUTED:
+                    s = tl.load(SCORES + (off_z * tl.num_programs(1) + off_h) * N + offs_n,
+                                mask=mask_n, other=0.0)[None, :] * qk_scale
+                elif BLOCK_M > 1:
+                    s = tl.dot(q, k, input_precision="ieee") * qk_scale
+                else:
+                    s = tl.sum((q * k).to(tl.float32), axis=0, keep_dims=True) * qk_scale
+                s += (log_lambda_out[:, None] - log_lambda_in[None, :]) * log2e
 
-        if not DIVISIBLE_N:
-            s = tl.where(mask_n[None, :], s, float("-inf"))
-        if start_n >= diagonal_start:
-            s = tl.where((P_SEQ + offs_m[:, None]) >= offs_n[None, :], s, float("-inf"))
-        if HAS_SEQ_START:
-            s = tl.where(offs_n[None, :] >= seq_start, s, float("-inf"))
+                if not DIVISIBLE_N:
+                    s = tl.where(mask_n[None, :], s, float("-inf"))
+                if start_n >= diagonal_start:
+                    s = tl.where((P_SEQ + offs_m[:, None]) >= offs_n[None, :], s, float("-inf"))
+                if HAS_SEQ_START:
+                    s = tl.where(offs_n[None, :] >= seq_start, s, float("-inf"))
 
-        m_i_new = tl.maximum(m_i, tl.max(s, 1))
-        alpha = tl.math.exp2(m_i - m_i_new)
-        p = tl.math.exp2(s - m_i_new[:, None])
-        p_sum = tl.sum(p, 1)
+                m_i_new = tl.maximum(m_i, tl.max(s, 1))
+                alpha = tl.math.exp2(m_i - m_i_new)
+                p = tl.math.exp2(s - m_i_new[:, None])
+                p_sum = tl.sum(p, 1)
 
-        acc *= alpha[:, None]
-        if BLOCK_M > 1:
-            acc += tl.dot(p.to(input_dtype), v, input_precision="ieee")
-        else:
-            acc += tl.sum(p.T * v, axis=0, keep_dims=True)
+                acc *= alpha[:, None]
+                if BLOCK_M > 1:
+                    acc += tl.dot(p.to(input_dtype), v, input_precision="ieee")
+                else:
+                    acc += tl.sum(p.T * v, axis=0, keep_dims=True)
 
-        l_i = l_i * alpha + p_sum
-        m_i = m_i_new
+                l_i = l_i * alpha + p_sum
+                m_i = m_i_new
 
-    if HAS_SEQ_START:
-        is_empty_line = (offs_m + P_SEQ) < seq_start
-        acc = tl.where(is_empty_line[:, None], 0.0, acc * (1.0 / l_i[:, None]))
-    else:
-        acc = acc * (1.0 / l_i[:, None])
+            if HAS_SEQ_START:
+                is_empty_line = (offs_m + P_SEQ) < seq_start
+                acc = tl.where(is_empty_line[:, None], 0.0, acc * (1.0 / l_i[:, None]))
+            else:
+                acc = acc * (1.0 / l_i[:, None])
 
-    o_ptrs = O + offs_m[:, None] * stride_om + offs_k[None, :] * stride_ok
-    tl.store(o_ptrs, acc.to(input_dtype), mask=mask_m[:, None] & mask_d[None, :])
+            o_ptrs = O + offs_m[:, None] * stride_om + offs_k[None, :] * stride_ok
+            tl.store(o_ptrs, acc.to(input_dtype), mask=mask_m[:, None] & mask_d[None, :])
 
 
 @triton.jit
@@ -920,15 +449,9 @@ def _resolve_threshold(adaptive_threshold, q, k, sm_scale, B, H, N, num_groups,
 
 
 def get_fwd_config(B, H, M, N, D, causal):
-    """Select the portable reference's tiles for the Ascend backend.
-
-    The generic reference derives its ACP query group from ``BLOCK_M``, so the
-    tuple keeps the historical four-element contract. The Ascend kernel keeps
-    the 128-query ACP group; 64-key blocks keep both the 64-row D > 64 tiles and
-    the reference's single 128-row tile inside the 192 KiB vector buffer.
-    """
+    """Use a UB-safe reference compute tile; ACP keeps 128-query groups."""
     assert causal, "Only causal attention is supported"
-    return 128, 64, 1, 4
+    return 32, 64, 1, 4
 
 
 def parallel_forgetting_attn(
@@ -1041,9 +564,9 @@ def _forward(q, k, v, log_fgate, head_first, seq_start, sm_scale, adaptive_thres
     # relative offsets like every other launched tensor.
     _check_relative_offsets((log_lambda,))
 
-    block_n = 64 if M > 1 else min(128, max(16, triton.next_power_of_2(N)))
+    block_n = 64 if M > 1 else 16
     acp_block_m = _ACP_BLOCK_M if M > 1 else 1
-    block_m = 128 if D <= 64 else 64
+    block_m = 128
     if M == 1:
         block_m = 1
 
@@ -1088,9 +611,11 @@ def _forward(q, k, v, log_fgate, head_first, seq_start, sm_scale, adaptive_thres
         )
         _launch_kernel(_decode_qk_kernel, (triton.cdiv(N, 16), H, B), decode_args,
                        {"num_warps": _NUM_WARPS, "num_stages": _NUM_STAGES})
-    grid = (num_tiles, H, B)
+    groups_per_program = 16 if M >= 2048 else 1
+    grid = (triton.cdiv(num_tiles, groups_per_program), H, B)
     launch = {
         "BLOCK_M": block_m, "BLOCK_N": block_n, "BLOCK_DMODEL": block_d, "HEAD_DIM": D,
+        "GROUPS_PER_PROGRAM": groups_per_program,
         "ACP_BLOCK_M": acp_block_m,
         "HAS_SEQ_START": has_seq_start, "IS_ADAPTIVE": use_adaptive,
         "DIVISIBLE_M": M % block_m == 0, "DIVISIBLE_N": N % block_n == 0,

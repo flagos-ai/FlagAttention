@@ -139,7 +139,6 @@ def _wall_fwd_impl(q, k, v, g, sink_bias, scale, window_size, g_scalar, *, save_
     _wall_rescale_bounds[tiles, B * HQ](
         q, k, P, safe, T, w, H=H, HQ=HQ, K=K, BT=bt, BS=bt, BK=bk,
         USE_WINDOW=window_size is not None,
-        enable_auto_blockify=False,
     )
     _wall_stable_fwd[triton.cdiv(V, bv), tiles, B * HQ](
         q,
@@ -167,7 +166,6 @@ def _wall_fwd_impl(q, k, v, g, sink_bias, scale, window_size, g_scalar, *, save_
         USE_SCALAR_G=c is not None,
         SAVE_STATS=save_stats,
         num_warps=_WARPS,
-        enable_auto_blockify=False,
     )
     return o, stats, P, c
 
