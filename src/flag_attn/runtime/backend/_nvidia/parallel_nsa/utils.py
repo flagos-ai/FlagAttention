@@ -18,10 +18,6 @@
 import inspect
 import os
 
-def _env_flag(primary: str, fallback: str, default: str) -> str:
-    return os.environ.get(primary, os.environ.get(fallback, default))
-
-
 import torch
 import triton
 import triton.language as tl
@@ -36,6 +32,11 @@ from ._compat import (
 )
 from ._compat import _default_alloc_fn
 
+
+def _env_flag(primary: str, fallback: str, default: str) -> str:
+    return os.environ.get(primary, os.environ.get(fallback, default))
+
+
 # Exact FP32 log2(e) and ln(2) as tl.constexpr for Triton 3.7+ JIT global access.
 RCP_LN2 = _RCP_LN2
 LN2 = tl.constexpr(0.6931471824645996)
@@ -44,7 +45,7 @@ LN2 = tl.constexpr(0.6931471824645996)
 # B200 Triton 3.7 ablation showed branchless rescaling is 7-10% faster because it preserves
 # software pipelining; default off ('0'), set FLA_NSA_COND_RESCALE=1 to enable for A/B.
 NSA_RESCALE_THRESHOLD = tl.constexpr(8.0)
-SUPPORTS_NSA_COND_RESCALE = _env_flag('FLAG_ATTN_NSA_COND_RESCALE', 'FLA_NSA_COND_RESCALE', '0') == '1'
+SUPPORTS_NSA_COND_RESCALE = _env_flag("FLAG_ATTN_NSA_COND_RESCALE", "FLA_NSA_COND_RESCALE", "0") == "1"
 
 # Triton < 3.8 can race at 8 warps on Blackwell (triton-lang/triton#10590).
 BLACKWELL_8_WARP_RACE = IS_NVIDIA_BLACKWELL and not TRITON_ABOVE_3_8_0
@@ -52,37 +53,34 @@ BLACKWELL_8_WARP_RACE = IS_NVIDIA_BLACKWELL and not TRITON_ABOVE_3_8_0
 # Enable TMA tensor descriptors automatically on Blackwell (SM100/SM120, where FLA already registers
 # the global_scratch allocator in fla/utils/hardware.py) or when FLA_USE_TMA=1 is set on Hopper+.
 # Set FLA_NSA_TMA=0 to disable for A/B benchmarking.
-_HAS_TENSOR_DESCRIPTOR = (
-    hasattr(tl, 'make_tensor_descriptor')
-    or hasattr(tl, '_experimental_make_tensor_descriptor')
-)
+_HAS_TENSOR_DESCRIPTOR = hasattr(tl, "make_tensor_descriptor") or hasattr(tl, "_experimental_make_tensor_descriptor")
 SUPPORTS_NSA_TMA = (
     (IS_NVIDIA_BLACKWELL or IS_TMA_SUPPORTED)
     and _HAS_TENSOR_DESCRIPTOR
-    and _env_flag('FLAG_ATTN_NSA_TMA', 'FLA_NSA_TMA', '1') != '0'
+    and _env_flag("FLAG_ATTN_NSA_TMA", "FLA_NSA_TMA", "1") != "0"
 )
 
 # Automatic warp specialization in `tl.range(..., warp_specialize=True)` for SM100 (B200) TMA+tcgen05 pipelines.
 # Set FLA_NSA_WARP_SPEC=0 to disable for A/B benchmarking.
-_HAS_RANGE_WARP_SPEC = 'warp_specialize' in inspect.signature(tl.range).parameters
+_HAS_RANGE_WARP_SPEC = "warp_specialize" in inspect.signature(tl.range).parameters
 SUPPORTS_NSA_WARP_SPEC = (
     IS_NVIDIA_SM100
     and SUPPORTS_NSA_TMA
     and _HAS_RANGE_WARP_SPEC
-    and _env_flag('FLAG_ATTN_NSA_WARP_SPEC', 'FLA_NSA_WARP_SPEC', '1') != '0'
+    and _env_flag("FLAG_ATTN_NSA_WARP_SPEC", "FLA_NSA_WARP_SPEC", "1") != "0"
 )
 
 # FlashAttention-4 dual-pipe SFU+FMA exp2 emulation for Blackwell SM100.
 # B200 Triton 3.7 ablation showed hardware MUFU.EX2 ('hw') beats tl.split/join ('hybrid') at M<=128,
 # so default to 'hw'; set FLA_NSA_EXP2_MODE=poly|hybrid to benchmark emulated modes.
-_HAS_SPLIT_JOIN = hasattr(tl, 'split') and hasattr(tl, 'join')
-_HAS_NATIVE_TOPK = hasattr(tl, 'topk') and _HAS_SPLIT_JOIN
-_EXP2_MODE_MAP = {'hw': 0, '0': 0, 'poly': 1, '1': 1, 'hybrid': 2, '2': 2}
+_HAS_SPLIT_JOIN = hasattr(tl, "split") and hasattr(tl, "join")
+_HAS_NATIVE_TOPK = hasattr(tl, "topk") and _HAS_SPLIT_JOIN
+_EXP2_MODE_MAP = {"hw": 0, "0": 0, "poly": 1, "1": 1, "hybrid": 2, "2": 2}
 
 
 def select_nsa_exp2_mode(use_tma: bool, tile_elems: int) -> int:
     """Select exp2 implementation mode (0=hw, 1=poly, 2=hybrid)."""
-    env = _env_flag('FLAG_ATTN_NSA_EXP2_MODE', 'FLA_NSA_EXP2_MODE', 'hw').lower()
+    env = _env_flag("FLAG_ATTN_NSA_EXP2_MODE", "FLA_NSA_EXP2_MODE", "hw").lower()
     if env in _EXP2_MODE_MAP:
         mode = _EXP2_MODE_MAP[env]
         if mode == 2 and not _HAS_SPLIT_JOIN:
@@ -176,7 +174,7 @@ def _compare_and_swap(
     n_dims: tl.constexpr,
 ):
     n_outer: tl.constexpr = x.numel >> n_dims
-    shape: tl.constexpr = [n_outer * 2**i, 2, 2**(n_dims - i - 1)]
+    shape: tl.constexpr = [n_outer * 2**i, 2, 2 ** (n_dims - i - 1)]
     y = tl.reshape(x, shape)
     # slice left/right with 'stride' 2**(n_dims - i - 1)
     mask = tl.arange(0, 2)[None, :, None]
@@ -218,7 +216,7 @@ def _bitonic_merge(
     # if flip = 00110011... then all the elements will be re-arranged alternatingly (with
     # a stride of 2) at this stage
     if order == 2:
-        shape: tl.constexpr = [n_outer * 2**(n_dims - 1 - stage), 2, 2**stage]
+        shape: tl.constexpr = [n_outer * 2 ** (n_dims - 1 - stage), 2, 2**stage]
         flip = tl.reshape(tl.broadcast_to(tl.arange(0, 2)[None, :, None], shape), x.shape)
     else:
         flip = order

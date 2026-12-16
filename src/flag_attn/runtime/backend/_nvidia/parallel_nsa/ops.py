@@ -30,17 +30,15 @@ def _mean_pooling_fwd_tile(
     BT: tl.constexpr,
     BD: tl.constexpr,
     IS_VARLEN: tl.constexpr,
-    i_d, i_t, i_bh,
+    i_d,
+    i_t,
+    i_bh,
 ):
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_tg = i_t
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-            chunk_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
+        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
+        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
         T = eos - bos
         NT = tl.cdiv(T, BT)
     else:
@@ -68,18 +66,16 @@ def _mean_pooling_bwd_tile(
     BT: tl.constexpr,
     BD: tl.constexpr,
     IS_VARLEN: tl.constexpr,
-    i_d, i_t, i_bh,
+    i_d,
+    i_t,
+    i_bh,
     ACCUM: tl.constexpr = False,
 ):
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_tg = i_t
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-            chunk_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
+        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
+        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
         T = eos - bos
         NT = tl.cdiv(T, BT)
     else:
@@ -91,8 +87,7 @@ def _mean_pooling_bwd_tile(
     cols = i_d * BD + tl.arange(0, BD)
     p_dx = dx + ((bos + rows[:, None]).to(tl.int64) * H + i_h) * D + cols[None, :]
     mask = (rows[:, None] < T) & (cols[None, :] < D)
-    b_do = tl.load(do + (i_tg.to(tl.int64) * H + i_h) * D + cols,
-                   mask=cols < D, other=0.0).to(tl.float32)
+    b_do = tl.load(do + (i_tg.to(tl.int64) * H + i_h) * D + cols, mask=cols < D, other=0.0).to(tl.float32)
     b_dx = tl.broadcast_to(b_do[None, :] / tl.minimum(BT, T - i_t * BT), (BT, BD))
     if ACCUM:
         b_dx += tl.load(p_dx, mask=mask, other=0.0).to(tl.float32)
@@ -101,8 +96,8 @@ def _mean_pooling_bwd_tile(
 
 def _prune_pooling_configs(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
-    packed_input = args.get('x') is not None and args['x'].dtype in (torch.bfloat16, torch.float16)
-    return [c for c in configs if packed_input or args.get('D', 0) <= 128 or c.num_warps == 4]
+    packed_input = args.get("x") is not None and args["x"].dtype in (torch.bfloat16, torch.float16)
+    return [c for c in configs if packed_input or args.get("D", 0) <= 128 or c.num_warps == 4]
 
 
 @triton.heuristics(
@@ -134,8 +129,21 @@ def mean_pooling_fwd_kernel(
     BD: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    _mean_pooling_fwd_tile(x, o, cu_seqlens, chunk_indices, T, H, D, BT, BD, IS_VARLEN,
-                               tl.program_id(0), tl.program_id(1), tl.program_id(2))
+    _mean_pooling_fwd_tile(
+        x,
+        o,
+        cu_seqlens,
+        chunk_indices,
+        T,
+        H,
+        D,
+        BT,
+        BD,
+        IS_VARLEN,
+        tl.program_id(0),
+        tl.program_id(1),
+        tl.program_id(2),
+    )
 
 
 @triton.heuristics(
@@ -169,8 +177,22 @@ def mean_pooling_bwd_kernel(
     IS_VARLEN: tl.constexpr,
     ACCUM: tl.constexpr,
 ):
-    _mean_pooling_bwd_tile(do, dx, cu_seqlens, chunk_indices, T, H, D, BT, BD, IS_VARLEN,
-                               tl.program_id(0), tl.program_id(1), tl.program_id(2), ACCUM)
+    _mean_pooling_bwd_tile(
+        do,
+        dx,
+        cu_seqlens,
+        chunk_indices,
+        T,
+        H,
+        D,
+        BT,
+        BD,
+        IS_VARLEN,
+        tl.program_id(0),
+        tl.program_id(1),
+        tl.program_id(2),
+        ACCUM,
+    )
 
 
 def mean_pooling_fwd(
@@ -210,7 +232,9 @@ def mean_pooling_bwd(
     chunk_size: int,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
-    *, out_dx: torch.Tensor | None = None, accum: bool = False,
+    *,
+    out_dx: torch.Tensor | None = None,
+    accum: bool = False,
 ) -> torch.Tensor:
     """Expand pooled gradients, optionally adding into a contiguous output buffer."""
     do = do.contiguous()
@@ -240,7 +264,6 @@ def mean_pooling_bwd(
 
 
 class MeanPoolingFunction(torch.autograd.Function):
-
     @staticmethod
     @contiguous
     def forward(ctx, x, chunk_size, cu_seqlens=None):
@@ -282,15 +305,11 @@ def mean_pooling(
 
 
 @triton.autotune(
-    configs=[
-        triton.Config({'BN': bn}, num_warps=w)
-        for bn in [16, 32, 64, 128]
-        for w in nsa_num_warps((2, 4, 8))
-    ],
-    key=['V', 'HAS_G_SLC', 'HAS_CMP', 'HAS_SWA'],
+    configs=[triton.Config({"BN": bn}, num_warps=w) for bn in [16, 32, 64, 128] for w in nsa_num_warps((2, 4, 8))],
+    key=["V", "HAS_G_SLC", "HAS_CMP", "HAS_SWA"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['N'])
+@triton.jit(do_not_specialize=["N"])
 def fused_nsa_gate_combine_fwd_kernel(
     o_slc,
     g_slc,
@@ -331,15 +350,11 @@ def fused_nsa_gate_combine_fwd_kernel(
 
 
 @triton.autotune(
-    configs=[
-        triton.Config({'BN': bn}, num_warps=w)
-        for bn in [16, 32, 64, 128]
-        for w in nsa_num_warps((2, 4, 8))
-    ],
-    key=['V', 'HAS_G_SLC', 'HAS_CMP', 'HAS_SWA', 'NEED_DG_SLC', 'NEED_DG_CMP', 'NEED_DG_SWA'],
+    configs=[triton.Config({"BN": bn}, num_warps=w) for bn in [16, 32, 64, 128] for w in nsa_num_warps((2, 4, 8))],
+    key=["V", "HAS_G_SLC", "HAS_CMP", "HAS_SWA", "NEED_DG_SLC", "NEED_DG_CMP", "NEED_DG_SWA"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['N'])
+@triton.jit(do_not_specialize=["N"])
 def fused_nsa_gate_combine_bwd_kernel(
     do,
     o_slc,
@@ -448,7 +463,7 @@ def _gate_combine_forward(ctx, o_slc, g_slc, o_cmp, g_cmp, o_swa, g_swa):
     has_swa = o_swa is not None
 
     def grid(meta):
-        return (triton.cdiv(N, meta['BN']),)
+        return (triton.cdiv(N, meta["BN"]),)
 
     fused_nsa_gate_combine_fwd_kernel[grid](
         o_slc=o_slc,
@@ -471,7 +486,6 @@ def _gate_combine_forward(ctx, o_slc, g_slc, o_cmp, g_cmp, o_swa, g_swa):
 
 
 class FusedNSAGateCombineFunction(torch.autograd.Function):
-
     @staticmethod
     @contiguous
     @autocast_custom_fwd
@@ -503,7 +517,7 @@ class FusedNSAGateCombineFunction(torch.autograd.Function):
         dg_swa = torch.empty_like(g_swa) if need_dg_swa else None
 
         def grid(meta):
-            return (triton.cdiv(N, meta['BN']),)
+            return (triton.cdiv(N, meta["BN"]),)
 
         fused_nsa_gate_combine_bwd_kernel[grid](
             do=do,
@@ -544,7 +558,8 @@ def fused_nsa_gate_combine(
         return o_slc
     if o_slc.is_cuda and o_slc.shape[-1] <= 512:
         if not torch.is_grad_enabled() or not any(
-                t is not None and t.requires_grad for t in (o_slc, g_slc, o_cmp, g_cmp, o_swa, g_swa)):
+            t is not None and t.requires_grad for t in (o_slc, g_slc, o_cmp, g_cmp, o_swa, g_swa)
+        ):
             return _gate_combine_forward(None, o_slc, g_slc, o_cmp, g_cmp, o_swa, g_swa)
         return FusedNSAGateCombineFunction.apply(o_slc, g_slc, o_cmp, g_cmp, o_swa, g_swa)
     o = o_slc * g_slc.unsqueeze(-1) if g_slc is not None else o_slc
@@ -555,15 +570,13 @@ def fused_nsa_gate_combine(
     return o
 
 
-
 @triton.autotune(
-    configs=[triton.Config({'BN': bn}, num_warps=w)
-             for bn in (32, 64, 128) for w in (2, 4)],
-    key=['V'], **autotune_cache_kwargs,
+    configs=[triton.Config({"BN": bn}, num_warps=w) for bn in (32, 64, 128) for w in (2, 4)],
+    key=["V"],
+    **autotune_cache_kwargs,
 )
 @triton.jit
-def nvidia_attn_bwd_preprocess_kernel(O, DO, Delta, N, V: tl.constexpr,
-                                      BV: tl.constexpr, BN: tl.constexpr):
+def nvidia_attn_bwd_preprocess_kernel(O, DO, Delta, N, V: tl.constexpr, BV: tl.constexpr, BN: tl.constexpr):
     rows = tl.program_id(0).to(tl.int64) * BN + tl.arange(0, BN)
     cols = tl.arange(0, BV)
     acc = tl.full((BN, BV), 0, tl.float32)
@@ -579,9 +592,9 @@ def nvidia_attn_bwd_preprocess_kernel(O, DO, Delta, N, V: tl.constexpr,
 @contiguous
 def nvidia_attn_bwd_preprocess(o, do):
     delta = torch.empty(o.shape[:-1], device=o.device, dtype=torch.float32)
-    nvidia_attn_bwd_preprocess_kernel[lambda m: (triton.cdiv(delta.numel(), m['BN']),)](
-        o, do, delta, delta.numel(), o.shape[-1],
-        min(256, triton.next_power_of_2(o.shape[-1])), enable_fp_fusion=False)
+    nvidia_attn_bwd_preprocess_kernel[lambda m: (triton.cdiv(delta.numel(), m["BN"]),)](
+        o, do, delta, delta.numel(), o.shape[-1], min(256, triton.next_power_of_2(o.shape[-1])), enable_fp_fusion=False
+    )
     return delta
 
 
@@ -590,9 +603,9 @@ nvidia_mean_pooling = mean_pooling
 
 
 @contiguous
-def fused_nsa_gate_combine_backward_with_delta(do, o_slc, g_slc=None,
-                                              o_cmp=None, g_cmp=None,
-                                              o_swa=None, g_swa=None, *, rounded_delta=False):
+def fused_nsa_gate_combine_backward_with_delta(
+    do, o_slc, g_slc=None, o_cmp=None, g_cmp=None, o_swa=None, g_swa=None, *, rounded_delta=False
+):
     """Return branch gradients, gate gradients and algebraic FP32 deltas.
 
     The deltas use g * sum(o.float() * do.float()), before the branch
@@ -604,34 +617,64 @@ def fused_nsa_gate_combine_backward_with_delta(do, o_slc, g_slc=None,
     outputs = (o_slc, o_cmp, o_swa)
     gates = (g_slc, g_cmp, g_swa)
     grads = tuple(torch.empty_like(o) if o is not None else None for o in outputs)
-    dgs = tuple(torch.empty_like(g) if g is not None and o is not None else None
-                for o, g in zip(outputs, gates))
-    deltas = tuple(torch.empty(o.shape[:-1], dtype=torch.float32, device=o.device)
-                   if o is not None else None for o in outputs)
+    dgs = tuple(torch.empty_like(g) if g is not None and o is not None else None for o, g in zip(outputs, gates))
+    deltas = tuple(
+        torch.empty(o.shape[:-1], dtype=torch.float32, device=o.device) if o is not None else None for o in outputs
+    )
     dummy = o_slc
-    fused_nsa_gate_combine_bwd_kernel[lambda m: (triton.cdiv(o_slc.numel() // o_slc.shape[-1], m['BN']),)](
-        do, o_slc, g_slc if g_slc is not None else dummy,
-        o_cmp if o_cmp is not None else dummy, g_cmp if g_cmp is not None else dummy,
-        o_swa if o_swa is not None else dummy, g_swa if g_swa is not None else dummy,
-        grads[0], dgs[0] if dgs[0] is not None else dummy,
-        grads[1] if grads[1] is not None else dummy, dgs[1] if dgs[1] is not None else dummy,
-        grads[2] if grads[2] is not None else dummy, dgs[2] if dgs[2] is not None else dummy,
-        o_slc.numel() // o_slc.shape[-1], o_slc.shape[-1],
+    fused_nsa_gate_combine_bwd_kernel[lambda m: (triton.cdiv(o_slc.numel() // o_slc.shape[-1], m["BN"]),)](
+        do,
+        o_slc,
+        g_slc if g_slc is not None else dummy,
+        o_cmp if o_cmp is not None else dummy,
+        g_cmp if g_cmp is not None else dummy,
+        o_swa if o_swa is not None else dummy,
+        g_swa if g_swa is not None else dummy,
+        grads[0],
+        dgs[0] if dgs[0] is not None else dummy,
+        grads[1] if grads[1] is not None else dummy,
+        dgs[1] if dgs[1] is not None else dummy,
+        grads[2] if grads[2] is not None else dummy,
+        dgs[2] if dgs[2] is not None else dummy,
+        o_slc.numel() // o_slc.shape[-1],
+        o_slc.shape[-1],
         BV=max(16, triton.next_power_of_2(o_slc.shape[-1])),
-        HAS_G_SLC=g_slc is not None, HAS_CMP=o_cmp is not None, HAS_SWA=o_swa is not None,
-        NEED_DG_SLC=dgs[0] is not None, NEED_DG_CMP=dgs[1] is not None, NEED_DG_SWA=dgs[2] is not None,
-        DELTA_SLC=deltas[0], DELTA_CMP=deltas[1], DELTA_SWA=deltas[2], FUSE_DELTA=True,
+        HAS_G_SLC=g_slc is not None,
+        HAS_CMP=o_cmp is not None,
+        HAS_SWA=o_swa is not None,
+        NEED_DG_SLC=dgs[0] is not None,
+        NEED_DG_CMP=dgs[1] is not None,
+        NEED_DG_SWA=dgs[2] is not None,
+        DELTA_SLC=deltas[0],
+        DELTA_CMP=deltas[1],
+        DELTA_SWA=deltas[2],
+        FUSE_DELTA=True,
         ROUND_DELTA=rounded_delta,
-        enable_fp_fusion=False)
+        enable_fp_fusion=False,
+    )
     return grads, dgs, deltas
 
 
-@triton.jit(do_not_specialize=['T'])
-def _fused_kv_pool_kernel(K, V, OK, OV, CU, CI, T, H: tl.constexpr,
-                          DK: tl.constexpr, DV: tl.constexpr, BT: tl.constexpr,
-                          BK: tl.constexpr, BV: tl.constexpr, BH: tl.constexpr,
-                          VARLEN: tl.constexpr, BACKWARD: tl.constexpr,
-                          ACCUM: tl.constexpr = False):
+@triton.jit(do_not_specialize=["T"])
+def _fused_kv_pool_kernel(
+    K,
+    V,
+    OK,
+    OV,
+    CU,
+    CI,
+    T,
+    H: tl.constexpr,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    BH: tl.constexpr,
+    VARLEN: tl.constexpr,
+    BACKWARD: tl.constexpr,
+    ACCUM: tl.constexpr = False,
+):
     pid = tl.program_id(2)
     ix, it = tl.program_id(0), tl.program_id(1)
     if pid < BH:
@@ -650,15 +693,20 @@ def _fused_kv_pool_kernel(K, V, OK, OV, CU, CI, T, H: tl.constexpr,
 
 def _pooling_output(grad, out, shape, accum):
     if accum and out is None:
-        raise ValueError('accum=True requires an output buffer')
+        raise ValueError("accum=True requires an output buffer")
     if out is None:
         return grad.new_empty(shape)
     # Selected split-V gradients accumulate in FP32 even when pooled gradients
     # have the input dtype. The kernel converts through FP32 before storing.
-    if (out.shape != shape or out.device != grad.device or not out.is_contiguous()
-            or out.dtype not in (grad.dtype, torch.float32)):
-        raise ValueError('Output buffer must be contiguous, match shape/device, and use the gradient dtype or FP32')
+    if (
+        out.shape != shape
+        or out.device != grad.device
+        or not out.is_contiguous()
+        or out.dtype not in (grad.dtype, torch.float32)
+    ):
+        raise ValueError("Output buffer must be contiguous, match shape/device, and use the gradient dtype or FP32")
     return out
+
 
 def _kv_pool_geometry(b, t, h, dk, dv, chunk_size, cu_seqlens, chunk_indices):
     if chunk_indices is None and cu_seqlens is not None:
@@ -672,20 +720,47 @@ def _kv_pool_geometry(b, t, h, dk, dv, chunk_size, cu_seqlens, chunk_indices):
 @contiguous
 def nvidia_mean_pooling_kv_fwd(k, v, chunk_size, cu_seqlens=None, chunk_indices=None):
     if k.shape[:3] != v.shape[:3]:
-        raise ValueError('K and V must have identical batch, sequence and head dimensions')
+        raise ValueError("K and V must have identical batch, sequence and head dimensions")
     b, t, h, dk = k.shape
     dv = v.shape[-1]
     ci, nt, bk, bv, grid = _kv_pool_geometry(b, t, h, dk, dv, chunk_size, cu_seqlens, chunk_indices)
     ok, ov = k.new_empty(b, nt, h, dk), v.new_empty(b, nt, h, dv)
-    _fused_kv_pool_kernel[grid](k, v, ok, ov, cu_seqlens, ci, t, h, dk, dv,
-                              chunk_size, bk, bv, b*h, ci is not None, False, num_warps=1, **maxnreg_kwargs)
+    _fused_kv_pool_kernel[grid](
+        k,
+        v,
+        ok,
+        ov,
+        cu_seqlens,
+        ci,
+        t,
+        h,
+        dk,
+        dv,
+        chunk_size,
+        bk,
+        bv,
+        b * h,
+        ci is not None,
+        False,
+        num_warps=1,
+        **maxnreg_kwargs,
+    )
     return ok, ov
 
 
-def nvidia_mean_pooling_kv_bwd(dok, dov, batch_size, seq_len, chunk_size,
-                              cu_seqlens=None, chunk_indices=None, *,
-                              out_dxk: torch.Tensor | None = None,
-                              out_dxv: torch.Tensor | None = None, accum: bool = False):
+def nvidia_mean_pooling_kv_bwd(
+    dok,
+    dov,
+    batch_size,
+    seq_len,
+    chunk_size,
+    cu_seqlens=None,
+    chunk_indices=None,
+    *,
+    out_dxk: torch.Tensor | None = None,
+    out_dxv: torch.Tensor | None = None,
+    accum: bool = False,
+):
     """Expand K/V gradients in one launch; accum requires both output buffers."""
     if dok.shape[:3] != dov.shape[:3]:
         raise ValueError("K and V gradients must have matching batch, chunk and head dimensions")
@@ -694,8 +769,27 @@ def nvidia_mean_pooling_kv_bwd(dok, dov, batch_size, seq_len, chunk_size,
     dok, dov = dok.contiguous(), dov.contiguous()
     dxk = _pooling_output(dok, out_dxk, (b, t, h, dk), accum)
     dxv = _pooling_output(dov, out_dxv, (b, t, h, dv), accum)
-    _fused_kv_pool_kernel[grid](dxk, dxv, dok, dov, cu_seqlens, ci, t, h, dk, dv,
-                              chunk_size, bk, bv, b*h, ci is not None, True, accum, num_warps=1, **maxnreg_kwargs)
+    _fused_kv_pool_kernel[grid](
+        dxk,
+        dxv,
+        dok,
+        dov,
+        cu_seqlens,
+        ci,
+        t,
+        h,
+        dk,
+        dv,
+        chunk_size,
+        bk,
+        bv,
+        b * h,
+        ci is not None,
+        True,
+        accum,
+        num_warps=1,
+        **maxnreg_kwargs,
+    )
     return dxk, dxv
 
 

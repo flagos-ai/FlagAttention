@@ -27,11 +27,11 @@ import triton.language as tl
 import triton.language.extra.libdevice as tldevice
 from packaging.version import Version
 
-from flag_attn.parallel_nsa.utils import input_guard as contiguous
+from flag_attn.parallel_nsa.utils import input_guard as contiguous  # noqa: F401
 
 
 def _cuda_available():
-    if os.environ.get('CUDA_VISIBLE_DEVICES') == '' or torch.version.cuda is None:
+    if os.environ.get("CUDA_VISIBLE_DEVICES") == "" or torch.version.cuda is None:
         return False
     try:
         return torch.cuda.is_available()
@@ -53,18 +53,19 @@ IS_NVIDIA_SM100 = _CAPABILITY[0] == 10
 IS_NVIDIA_BLACKWELL = _CAPABILITY[0] in (10, 12)
 IS_TMA_SUPPORTED = (
     _CAPABILITY[0] >= 9
-    and os.environ.get('FLAG_ATTN_USE_TMA', os.environ.get('FLA_USE_TMA', '0')) == '1'
-    and (hasattr(tl, 'make_tensor_descriptor') or hasattr(tl, '_experimental_make_tensor_descriptor'))
+    and os.environ.get("FLAG_ATTN_USE_TMA", os.environ.get("FLA_USE_TMA", "0")) == "1"
+    and (hasattr(tl, "make_tensor_descriptor") or hasattr(tl, "_experimental_make_tensor_descriptor"))
 )
-TRITON_ABOVE_3_8_0 = Version(triton.__version__) >= Version('3.8.0')
+TRITON_ABOVE_3_8_0 = Version(triton.__version__) >= Version("3.8.0")
 RCP_LN2 = tl.constexpr(1.4426950216)
-autocast_custom_fwd = functools.partial(torch.amp.custom_fwd, device_type='cuda')
-autocast_custom_bwd = functools.partial(torch.amp.custom_bwd, device_type='cuda')
+autocast_custom_fwd = functools.partial(torch.amp.custom_fwd, device_type="cuda")
+autocast_custom_bwd = functools.partial(torch.amp.custom_bwd, device_type="cuda")
 autotune_cache_kwargs = (
-    {'cache_results': os.environ.get('FLAG_ATTN_CACHE_RESULTS', os.environ.get('FLA_CACHE_RESULTS', '1')) == '1'}
-    if 'cache_results' in inspect.signature(triton.autotune).parameters else {}
+    {"cache_results": os.environ.get("FLAG_ATTN_CACHE_RESULTS", os.environ.get("FLA_CACHE_RESULTS", "1")) == "1"}
+    if "cache_results" in inspect.signature(triton.autotune).parameters
+    else {}
 )
-maxnreg_kwargs = {'maxnreg': 255} if _CAPABILITY[0] else {}
+maxnreg_kwargs = {"maxnreg": 255} if _CAPABILITY[0] else {}
 
 
 @functools.cache
@@ -73,25 +74,25 @@ def get_multiprocessor_count(tensor_idx=0):
     if not _cuda_available():
         return 1
     try:
-        return triton.runtime.driver.active.utils.get_device_properties(tensor_idx or 0)['multiprocessor_count']
+        return triton.runtime.driver.active.utils.get_device_properties(tensor_idx or 0)["multiprocessor_count"]
     except Exception:
         return 1
 
 
 @functools.cache
-def check_shared_mem(arch='none', tensor_idx=0):
+def check_shared_mem(arch="none", tensor_idx=0):
     if not _cuda_available():
         return False
-    required = {'ADA': 101376, 'AMPERE': 166912, 'HOPPER': 232448}.get(arch.upper(), 102400)
+    required = {"ADA": 101376, "AMPERE": 166912, "HOPPER": 232448}.get(arch.upper(), 102400)
     try:
-        available = triton.runtime.driver.active.utils.get_device_properties(tensor_idx or 0)['max_shared_mem']
+        available = triton.runtime.driver.active.utils.get_device_properties(tensor_idx or 0)["max_shared_mem"]
         return available >= required
     except Exception:
         return False
 
 
 def _default_alloc_fn(size, alignment, stream):
-    return torch.empty(size, dtype=torch.int8, device='cuda')
+    return torch.empty(size, dtype=torch.int8, device="cuda")
 
 
 @triton.jit
@@ -103,7 +104,8 @@ def unflatten_program_id(X: tl.constexpr, Y: tl.constexpr = None):
         return pid % X, (pid // X) % Y, pid // (X * Y)
 
 
-if os.environ.get('FLAG_ATTN_USE_FAST_OPS', os.environ.get('FLA_USE_FAST_OPS', '0')) == '1':
+if os.environ.get("FLAG_ATTN_USE_FAST_OPS", os.environ.get("FLA_USE_FAST_OPS", "0")) == "1":
+
     @triton.jit
     def exp2(x):
         return tldevice.exp2(x.to(tl.float32))
@@ -112,6 +114,7 @@ if os.environ.get('FLAG_ATTN_USE_FAST_OPS', os.environ.get('FLA_USE_FAST_OPS', '
     def log2(x):
         return tldevice.fast_log2f(x.to(tl.float32))
 else:
+
     @triton.jit
     def exp2(x):
         return tl.math.exp2(x.to(tl.float32))
@@ -121,11 +124,12 @@ else:
         return tl.log2(x.to(tl.float32))
 
 
-if hasattr(tl, '_experimental_make_tensor_descriptor'):
+if hasattr(tl, "_experimental_make_tensor_descriptor"):
     make_tensor_descriptor = tl._experimental_make_tensor_descriptor
-elif hasattr(tl, 'make_tensor_descriptor'):
+elif hasattr(tl, "make_tensor_descriptor"):
     make_tensor_descriptor = tl.make_tensor_descriptor
 else:
+
     @triton.jit
     def make_tensor_descriptor(base, shape, strides, block_shape, _builder=None):
         return None

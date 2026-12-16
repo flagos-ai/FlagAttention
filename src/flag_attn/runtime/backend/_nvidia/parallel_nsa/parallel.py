@@ -18,9 +18,11 @@ import triton
 import triton.language as tl
 
 from .ops import (
-    FusedNSAGateCombineFunction, fused_nsa_gate_combine,
-    nvidia_mean_pooling_kv, parallel_attn_bwd_preprocess,
-    nvidia_mean_pooling_kv_fwd, nvidia_mean_pooling_kv_bwd,
+    fused_nsa_gate_combine,
+    nvidia_mean_pooling_kv,
+    parallel_attn_bwd_preprocess,
+    nvidia_mean_pooling_kv_fwd,
+    nvidia_mean_pooling_kv_bwd,
     fused_nsa_gate_combine_backward_with_delta,
 )
 from .compression import parallel_nsa_compression, parallel_nsa_compression_fwd, parallel_nsa_compression_bwd
@@ -39,8 +41,8 @@ from .utils import (
     select_nsa_exp2_mode,
 )
 from .csr import prepare_block_csr
-from flag_attn.parallel_nsa.index import prepare_chunk_indices, prepare_lens, prepare_token_indices
-from ._compat import exp2, log2, make_tensor_descriptor, unflatten_program_id
+from flag_attn.parallel_nsa.index import prepare_chunk_indices, prepare_token_indices
+from ._compat import exp2, log2, make_tensor_descriptor
 from .topk import parallel_nsa_topk
 from ._compat import (
     IS_NVIDIA_BLACKWELL,
@@ -50,7 +52,6 @@ from ._compat import (
     check_shared_mem,
     contiguous,
     get_multiprocessor_count,
-    maxnreg_kwargs,
 )
 
 try:
@@ -65,27 +66,34 @@ except ImportError:
 
 def _prune_non_tensor_core_configs(configs, args):
     """Keep IEEE/SIMT compilation small without changing fp16/bf16 tuning."""
-    q = args.get('q')
+    q = args.get("q")
     if q is None or q.dtype in (torch.float16, torch.bfloat16):
         return None
-    ordinary = [c for c in configs if not c.kwargs.get('WARP_SPECIALIZE', False)]
+    ordinary = [c for c in configs if not c.kwargs.get("WARP_SPECIALIZE", False)]
     if not ordinary:
         return []
     warps = min(4, max(c.num_warps for c in ordinary))
     candidates = [c for c in ordinary if c.num_warps == warps]
-    return [min(candidates, key=lambda c: (
-        c.kwargs.get('BQ', 1), c.num_stages, c.maxnreg is not None,
-    ))]
+    return [
+        min(
+            candidates,
+            key=lambda c: (
+                c.kwargs.get("BQ", 1),
+                c.num_stages,
+                c.maxnreg is not None,
+            ),
+        )
+    ]
 
 
 def _prune_tma_warp_spec(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
-    use_tma = args.get('USE_TMA', False)
-    G = args.get('G', 16)
+    use_tma = args.get("USE_TMA", False)
+    G = args.get("G", 16)
     kept = []
     for c in configs:
-        ws = c.kwargs.get('WARP_SPECIALIZE', False)
-        if ws and 'TILE_T' in args and IS_NVIDIA_BLACKWELL and triton.__version__.startswith('3.7.'):
+        ws = c.kwargs.get("WARP_SPECIALIZE", False)
+        if ws and "TILE_T" in args and IS_NVIDIA_BLACKWELL and triton.__version__.startswith("3.7."):
             # Triton 3.7 warp specialization stalls compiling the persistent selected loop.
             continue
         if ws and (not use_tma or G <= 16):
@@ -104,14 +112,17 @@ def _build_selected_configs(tune_registers=False):
     stages = [1, 2, 3, 4] if IS_NVIDIA_BLACKWELL else [1, 2, 3]
     registers = [None, 96, 128, 168, 255] if IS_NVIDIA_BLACKWELL and tune_registers else [255]
     configs = [
-        triton.Config({'WARP_SPECIALIZE': False}, num_warps=w, num_stages=s,
-                      **({} if r is None else {'maxnreg': r}))
-        for w in warps for s in stages for r in registers
+        triton.Config({"WARP_SPECIALIZE": False}, num_warps=w, num_stages=s, **({} if r is None else {"maxnreg": r}))
+        for w in warps
+        for s in stages
+        for r in registers
     ]
     if SUPPORTS_NSA_WARP_SPEC:
         configs += [
-            triton.Config({'WARP_SPECIALIZE': True}, num_warps=w, num_stages=s)
-            for w in warps if w >= 4 for s in [2, 3, 4]
+            triton.Config({"WARP_SPECIALIZE": True}, num_warps=w, num_stages=s)
+            for w in warps
+            if w >= 4
+            for s in [2, 3, 4]
         ]
     return configs
 
@@ -130,27 +141,27 @@ def _selected_fwd_softmax_update(
     EXP2_MODE: tl.constexpr,
 ):
     m_causal = valid & (q_pos >= o_s) & (o_s < TK)
-    b_s = tl.where(m_causal[None, :], b_s, float('-inf'))
+    b_s = tl.where(m_causal[None, :], b_s, float("-inf"))
     m_new = tl.maximum(b_m, tl.max(b_s, 1))
     if COND_RESCALE:
         # FlashAttention-4 conditional online softmax rescaling:
         # delta = 0 when m_new == -inf (all-masked block), +inf on first valid block (triggers rescale),
         # or m_new - b_m on subsequent valid blocks (skips b_o rescale when <= 8.0).
-        delta = tl.where(m_new > float('-inf'), m_new - b_m, 0.0)
+        delta = tl.where(m_new > float("-inf"), m_new - b_m, 0.0)
         if scalar_max_1d(delta) > NSA_RESCALE_THRESHOLD:
             b_mp = b_m
             b_m = m_new
-            b_mw = tl.where(b_m == float('-inf'), 0.0, b_m)
+            b_mw = tl.where(b_m == float("-inf"), 0.0, b_m)
             b_r = exp2(b_mp - b_mw)
             b_acc = b_acc * b_r
             b_o = b_o * b_r[:, None]
-        b_mw_cur = tl.where(b_m == float('-inf'), 0.0, b_m)
+        b_mw_cur = tl.where(b_m == float("-inf"), 0.0, b_m)
         b_p = nsa_exp2(b_s - b_mw_cur[:, None], EXP2_MODE)
         b_acc = b_acc + tl.sum(b_p, 1)
     else:
         b_mp = b_m
         b_m = m_new
-        b_mw = tl.where(b_m == float('-inf'), 0.0, b_m)
+        b_mw = tl.where(b_m == float("-inf"), 0.0, b_m)
         b_r = exp2(b_mp - b_mw)
         b_p = nsa_exp2(b_s - b_mw[:, None], EXP2_MODE)
         b_acc = b_acc * b_r + tl.sum(b_p, 1)
@@ -158,17 +169,19 @@ def _selected_fwd_softmax_update(
     return b_o, b_m, b_acc, b_p
 
 
-@triton.heuristics({
-    'IS_VARLEN': lambda args: args['cu_seqlens_q'] is not None,
-    'USE_BLOCK_COUNTS': lambda args: isinstance(args['block_counts'], torch.Tensor),
-})
+@triton.heuristics(
+    {
+        "IS_VARLEN": lambda args: args["cu_seqlens_q"] is not None,
+        "USE_BLOCK_COUNTS": lambda args: isinstance(args["block_counts"], torch.Tensor),
+    }
+)
 @triton.autotune(
     configs=_build_selected_configs(tune_registers=True),
-    key=['BS', 'BK', 'BV', 'G', 'SPLIT_K', 'USE_TMA', 'COND_RESCALE', 'EXP2_MODE', 'TILE_T', 'T_BUCKET'],
-    prune_configs_by={'early_config_prune': _prune_tma_warp_spec},
+    key=["BS", "BK", "BV", "G", "SPLIT_K", "USE_TMA", "COND_RESCALE", "EXP2_MODE", "TILE_T", "T_BUCKET"],
+    prune_configs_by={"early_config_prune": _prune_tma_warp_spec},
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['TQ', 'TK'])
+@triton.jit(do_not_specialize=["TQ", "TK"])
 def parallel_nsa_fwd_kernel(
     q,
     k,
@@ -227,11 +240,19 @@ def parallel_nsa_fwd_kernel(
             k_base_global = k + i_h * K
             v_base_global = v + i_h * V
             if SPLIT_K:
-                k_desc1 = make_tensor_descriptor(base=k_base_global, shape=[tk_all, K], strides=[H * K, 1], block_shape=[BS, 128])
-                k_desc2 = make_tensor_descriptor(base=k_base_global, shape=[tk_all, K], strides=[H * K, 1], block_shape=[BS, 64])
+                k_desc1 = make_tensor_descriptor(
+                    base=k_base_global, shape=[tk_all, K], strides=[H * K, 1], block_shape=[BS, 128]
+                )
+                k_desc2 = make_tensor_descriptor(
+                    base=k_base_global, shape=[tk_all, K], strides=[H * K, 1], block_shape=[BS, 64]
+                )
             else:
-                k_desc = make_tensor_descriptor(base=k_base_global, shape=[tk_all, K], strides=[H * K, 1], block_shape=[BS, BK])
-            v_desc = make_tensor_descriptor(base=v_base_global, shape=[tk_all, V], strides=[H * V, 1], block_shape=[BS, BV])
+                k_desc = make_tensor_descriptor(
+                    base=k_base_global, shape=[tk_all, K], strides=[H * K, 1], block_shape=[BS, BK]
+                )
+            v_desc = make_tensor_descriptor(
+                base=v_base_global, shape=[tk_all, V], strides=[H * V, 1], block_shape=[BS, BV]
+            )
     else:
         TQ_seq = TQ.to(tl.int32)
         TK_seq = TK.to(tl.int32)
@@ -241,11 +262,19 @@ def parallel_nsa_fwd_kernel(
         v_base_seq = v + (bos_k * H + i_h) * V
         if USE_TMA:
             if SPLIT_K:
-                k_desc1 = make_tensor_descriptor(base=k_base_seq, shape=[TK_seq, K], strides=[H * K, 1], block_shape=[BS, 128])
-                k_desc2 = make_tensor_descriptor(base=k_base_seq, shape=[TK_seq, K], strides=[H * K, 1], block_shape=[BS, 64])
+                k_desc1 = make_tensor_descriptor(
+                    base=k_base_seq, shape=[TK_seq, K], strides=[H * K, 1], block_shape=[BS, 128]
+                )
+                k_desc2 = make_tensor_descriptor(
+                    base=k_base_seq, shape=[TK_seq, K], strides=[H * K, 1], block_shape=[BS, 64]
+                )
             else:
-                k_desc = make_tensor_descriptor(base=k_base_seq, shape=[TK_seq, K], strides=[H * K, 1], block_shape=[BS, BK])
-            v_desc = make_tensor_descriptor(base=v_base_seq, shape=[TK_seq, V], strides=[H * V, 1], block_shape=[BS, BV])
+                k_desc = make_tensor_descriptor(
+                    base=k_base_seq, shape=[TK_seq, K], strides=[H * K, 1], block_shape=[BS, BK]
+                )
+            v_desc = make_tensor_descriptor(
+                base=v_base_seq, shape=[TK_seq, V], strides=[H * V, 1], block_shape=[BS, BV]
+            )
 
     # TILE_T=0 partitions contiguous slices; positive tiles sweep adjacent tokens in L2 waves.
     tq_total = TQ.to(tl.int64)
@@ -299,15 +328,19 @@ def parallel_nsa_fwd_kernel(
             if SPLIT_K:
                 # Avoid padding 128 < K <= 192 up to 256 (saves 25% compute and SMEM for DeepSeek NSA K=192).
                 b_q1 = tl.load(q_base + o_g[:, None] * K + o_d1[None, :], mask=(o_g[:, None] < HQ), other=0.0)
-                b_q2 = tl.load(q_base + o_g[:, None] * K + o_d2[None, :], mask=(o_g[:, None] < HQ) & (o_d2[None, :] < K), other=0.0)
+                b_q2 = tl.load(
+                    q_base + o_g[:, None] * K + o_d2[None, :], mask=(o_g[:, None] < HQ) & (o_d2[None, :] < K), other=0.0
+                )
             else:
-                b_q = tl.load(q_base + o_g[:, None] * K + o_d[None, :], mask=(o_g[:, None] < HQ) & (o_d[None, :] < K), other=0.0)
+                b_q = tl.load(
+                    q_base + o_g[:, None] * K + o_d[None, :], mask=(o_g[:, None] < HQ) & (o_d[None, :] < K), other=0.0
+                )
 
             p_o = o + (bos_q + i_t) * (HQ * V) + o_g[:, None] * V + o_v[None, :]
             p_lse = lse + (bos_q + i_t) * HQ + o_g
 
             b_o = tl.zeros([G, BV], dtype=tl.float32)
-            b_m = tl.full([G], float('-inf'), dtype=tl.float32)
+            b_m = tl.full([G], float("-inf"), dtype=tl.float32)
             b_acc = tl.zeros([G], dtype=tl.float32)
 
             # Branch-free inner loop enables multi-stage TMA prefetching and SM100 warp specialization.
@@ -329,7 +362,16 @@ def parallel_nsa_fwd_kernel(
                         b_k = k_desc.load([tma_row, 0])
                         b_s = tl.dot(b_q, tl.trans(b_k)) * scale_log2
                     b_o, b_m, b_acc, b_p = _selected_fwd_softmax_update(
-                        b_s, b_o, b_m, b_acc, o_s, q_pos, TK_seq, valid, False, EXP2_MODE,
+                        b_s,
+                        b_o,
+                        b_m,
+                        b_acc,
+                        o_s,
+                        q_pos,
+                        TK_seq,
+                        valid,
+                        False,
+                        EXP2_MODE,
                     )
                     b_v = v_desc.load([tma_row, i_v_off])
                     b_o = tl.dot(b_p.to(v.dtype.element_ty), b_v, b_o)
@@ -353,22 +395,44 @@ def parallel_nsa_fwd_kernel(
                     else:
                         m_s = o_s < TK_seq
                         o_s64 = o_s.to(tl.int64)
-                        b_v = tl.load(v_base + o_s64[:, None] * (H * V) + o_v[None, :], mask=m_s[:, None] & (o_v[None, :] < V), other=0.0)
+                        b_v = tl.load(
+                            v_base + o_s64[:, None] * (H * V) + o_v[None, :],
+                            mask=m_s[:, None] & (o_v[None, :] < V),
+                            other=0.0,
+                        )
                         if SPLIT_K:
-                            b_k1 = tl.load(k_base + o_s64[:, None] * (H * K) + o_d1[None, :], mask=m_s[:, None], other=0.0)
-                            b_k2 = tl.load(k_base + o_s64[:, None] * (H * K) + o_d2[None, :], mask=m_s[:, None] & (o_d2[None, :] < K), other=0.0)
+                            b_k1 = tl.load(
+                                k_base + o_s64[:, None] * (H * K) + o_d1[None, :], mask=m_s[:, None], other=0.0
+                            )
+                            b_k2 = tl.load(
+                                k_base + o_s64[:, None] * (H * K) + o_d2[None, :],
+                                mask=m_s[:, None] & (o_d2[None, :] < K),
+                                other=0.0,
+                            )
                             b_s = tl.dot(b_q1, tl.trans(b_k1), tl.full([G, BS], 0.0, tl.float32))
                             b_s = tl.dot(b_q2, tl.trans(b_k2), b_s) * scale_log2
                         else:
-                            b_k = tl.load(k_base + o_s64[:, None] * (H * K) + o_d[None, :], mask=m_s[:, None] & (o_d[None, :] < K), other=0.0)
+                            b_k = tl.load(
+                                k_base + o_s64[:, None] * (H * K) + o_d[None, :],
+                                mask=m_s[:, None] & (o_d[None, :] < K),
+                                other=0.0,
+                            )
                             b_s = tl.dot(b_q, tl.trans(b_k)) * scale_log2
                     b_o, b_m, b_acc, b_p = _selected_fwd_softmax_update(
-                        b_s, b_o, b_m, b_acc, o_s, q_pos, TK_seq, valid, COND_RESCALE, EXP2_MODE,
+                        b_s,
+                        b_o,
+                        b_m,
+                        b_acc,
+                        o_s,
+                        q_pos,
+                        TK_seq,
+                        valid,
+                        COND_RESCALE,
+                        EXP2_MODE,
                     )
                     if USE_TMA:
                         b_v = v_desc.load([tma_row, i_v_off])
                     b_o = tl.dot(b_p.to(v.dtype.element_ty), b_v, b_o)
-
 
             b_acc_safe = tl.where(b_acc > 0.0, b_acc, 1.0)
             b_o = b_o / b_acc_safe[:, None]
@@ -380,20 +444,25 @@ def parallel_nsa_fwd_kernel(
 
 def _build_dq_configs():
     configs = [
-        triton.Config({'WARP_SPECIALIZE': False, 'V_FIRST': vf, 'SKIP_INVALID': skip},
-                      num_warps=w, num_stages=s, **({} if r is None else {'maxnreg': r}))
+        triton.Config(
+            {"WARP_SPECIALIZE": False, "V_FIRST": vf, "SKIP_INVALID": skip},
+            num_warps=w,
+            num_stages=s,
+            **({} if r is None else {"maxnreg": r}),
+        )
         for vf, skip in ((True, True), (False, False))
-        for w in (1, 2, 4) for s in (1, 2, 3) for r in (None, 128, 168, 255)
+        for w in (1, 2, 4)
+        for s in (1, 2, 3)
+        for r in (None, 128, 168, 255)
     ]
     configs += [
-        triton.Config({'WARP_SPECIALIZE': False, 'V_FIRST': vf, 'SKIP_INVALID': skip},
-                      num_warps=w, num_stages=1)
-        for vf, skip in ((True, False), (False, True)) for w in (1, 2, 4)
+        triton.Config({"WARP_SPECIALIZE": False, "V_FIRST": vf, "SKIP_INVALID": skip}, num_warps=w, num_stages=1)
+        for vf, skip in ((True, False), (False, True))
+        for w in (1, 2, 4)
     ]
     if SUPPORTS_NSA_WARP_SPEC:
         configs += [
-            triton.Config({'WARP_SPECIALIZE': True, 'V_FIRST': True, 'SKIP_INVALID': False},
-                          num_warps=4, num_stages=s)
+            triton.Config({"WARP_SPECIALIZE": True, "V_FIRST": True, "SKIP_INVALID": False}, num_warps=4, num_stages=s)
             for s in (1, 2, 3)
         ]
     return configs
@@ -401,26 +470,28 @@ def _build_dq_configs():
 
 def _prune_dq_configs(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
-    if IS_NVIDIA_BLACKWELL and triton.__version__.startswith('3.7.'):
-        configs = [c for c in configs if not c.kwargs['WARP_SPECIALIZE']]
+    if IS_NVIDIA_BLACKWELL and triton.__version__.startswith("3.7."):
+        configs = [c for c in configs if not c.kwargs["WARP_SPECIALIZE"]]
     # The V-first schedule wins for unsplit K; split K benefits from pipelining
     # the branchless standard order as well. Keep the full register/stage sweep.
-    if not args.get('SPLIT_K', False):
-        configs = [c for c in configs if c.kwargs['V_FIRST'] and c.kwargs['SKIP_INVALID']]
+    if not args.get("SPLIT_K", False):
+        configs = [c for c in configs if c.kwargs["V_FIRST"] and c.kwargs["SKIP_INVALID"]]
     return _prune_tma_warp_spec(configs, nargs, **kwargs)
 
 
-@triton.heuristics({
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-    'USE_BLOCK_COUNTS': lambda args: isinstance(args['block_counts'], torch.Tensor),
-})
+@triton.heuristics(
+    {
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+        "USE_BLOCK_COUNTS": lambda args: isinstance(args["block_counts"], torch.Tensor),
+    }
+)
 @triton.autotune(
     configs=_build_dq_configs(),
-    key=['BS', 'BK', 'BV', 'G', 'SPLIT_K', 'USE_TMA', 'T_BUCKET', 'ACCUM_DQ'],
-    prune_configs_by={'early_config_prune': _prune_dq_configs},
+    key=["BS", "BK", "BV", "G", "SPLIT_K", "USE_TMA", "T_BUCKET", "ACCUM_DQ"],
+    prune_configs_by={"early_config_prune": _prune_dq_configs},
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=["T"])
 def parallel_nsa_bwd_kernel_dq(
     q,
     k,
@@ -472,10 +543,16 @@ def parallel_nsa_bwd_kernel_dq(
         k_desc_base = k + (desc_bos * H + i_h) * K
         v_desc_base = v + (desc_bos * H + i_h) * V
         if SPLIT_K:
-            k_desc1 = make_tensor_descriptor(base=k_desc_base, shape=[T_desc, K], strides=[H * K, 1], block_shape=[BS, 128])
-            k_desc2 = make_tensor_descriptor(base=k_desc_base, shape=[T_desc, K], strides=[H * K, 1], block_shape=[BS, 64])
+            k_desc1 = make_tensor_descriptor(
+                base=k_desc_base, shape=[T_desc, K], strides=[H * K, 1], block_shape=[BS, 128]
+            )
+            k_desc2 = make_tensor_descriptor(
+                base=k_desc_base, shape=[T_desc, K], strides=[H * K, 1], block_shape=[BS, 64]
+            )
         else:
-            k_desc = make_tensor_descriptor(base=k_desc_base, shape=[T_desc, K], strides=[H * K, 1], block_shape=[BS, BK])
+            k_desc = make_tensor_descriptor(
+                base=k_desc_base, shape=[T_desc, K], strides=[H * K, 1], block_shape=[BS, BK]
+            )
         v_desc = make_tensor_descriptor(base=v_desc_base, shape=[T_desc, V], strides=[H * V, 1], block_shape=[BS, BV])
     # Each CTA advances through strided token waves at the same causal horizon.
     for i_t_flat in range(pid_t, T_TOTAL, tl.num_programs(0)):
@@ -512,12 +589,16 @@ def parallel_nsa_bwd_kernel_dq(
             o_d1 = tl.arange(0, 128)
             o_d2 = 128 + tl.arange(0, 64)
             b_q1 = tl.load(q_base + o_g[:, None] * K + o_d1[None, :], mask=(o_g[:, None] < HQ), other=0.0)
-            b_q2 = tl.load(q_base + o_g[:, None] * K + o_d2[None, :], mask=(o_g[:, None] < HQ) & (o_d2[None, :] < K), other=0.0)
+            b_q2 = tl.load(
+                q_base + o_g[:, None] * K + o_d2[None, :], mask=(o_g[:, None] < HQ) & (o_d2[None, :] < K), other=0.0
+            )
             b_dq1 = tl.zeros([G, 128], dtype=tl.float32)
             b_dq2 = tl.zeros([G, 64], dtype=tl.float32)
         else:
             o_d = tl.arange(0, BK)
-            b_q = tl.load(q_base + o_g[:, None] * K + o_d[None, :], mask=(o_g[:, None] < HQ) & (o_d[None, :] < K), other=0.0)
+            b_q = tl.load(
+                q_base + o_g[:, None] * K + o_d[None, :], mask=(o_g[:, None] < HQ) & (o_d[None, :] < K), other=0.0
+            )
             b_dq = tl.zeros([G, BK], dtype=tl.float32)
 
         o_v = (i_v * BV).to(tl.int32) + tl.arange(0, BV)
@@ -542,7 +623,11 @@ def parallel_nsa_bwd_kernel_dq(
                     if USE_TMA:
                         b_v = v_desc.load([tma_row, i_v_off])
                     else:
-                        b_v = tl.load(v_base + o_s.to(tl.int64)[:, None] * (H * V) + o_v[None, :], mask=(o_s[:, None] < T) & (o_v[None, :] < V), other=0.0)
+                        b_v = tl.load(
+                            v_base + o_s.to(tl.int64)[:, None] * (H * V) + o_v[None, :],
+                            mask=(o_s[:, None] < T) & (o_v[None, :] < V),
+                            other=0.0,
+                        )
                     b_dp = tl.dot(b_do, tl.trans(b_v))
                 if USE_TMA:
                     if SPLIT_K:
@@ -552,10 +637,22 @@ def parallel_nsa_bwd_kernel_dq(
                         b_k = k_desc.load([tma_row, 0])
                 else:
                     if SPLIT_K:
-                        b_k1 = tl.load(k_base + o_s.to(tl.int64)[:, None] * (H * K) + o_d1[None, :], mask=(o_s[:, None] < T), other=0.0)
-                        b_k2 = tl.load(k_base + o_s.to(tl.int64)[:, None] * (H * K) + o_d2[None, :], mask=(o_s[:, None] < T) & (o_d2[None, :] < K), other=0.0)
+                        b_k1 = tl.load(
+                            k_base + o_s.to(tl.int64)[:, None] * (H * K) + o_d1[None, :],
+                            mask=(o_s[:, None] < T),
+                            other=0.0,
+                        )
+                        b_k2 = tl.load(
+                            k_base + o_s.to(tl.int64)[:, None] * (H * K) + o_d2[None, :],
+                            mask=(o_s[:, None] < T) & (o_d2[None, :] < K),
+                            other=0.0,
+                        )
                     else:
-                        b_k = tl.load(k_base + o_s.to(tl.int64)[:, None] * (H * K) + o_d[None, :], mask=(o_s[:, None] < T) & (o_d[None, :] < K), other=0.0)
+                        b_k = tl.load(
+                            k_base + o_s.to(tl.int64)[:, None] * (H * K) + o_d[None, :],
+                            mask=(o_s[:, None] < T) & (o_d[None, :] < K),
+                            other=0.0,
+                        )
                 if SPLIT_K:
                     b_s = tl.dot(b_q1, tl.trans(b_k1))
                     b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
@@ -566,7 +663,11 @@ def parallel_nsa_bwd_kernel_dq(
                     if USE_TMA:
                         b_v = v_desc.load([tma_row, i_v_off])
                     else:
-                        b_v = tl.load(v_base + o_s.to(tl.int64)[:, None] * (H * V) + o_v[None, :], mask=(o_s[:, None] < T) & (o_v[None, :] < V), other=0.0)
+                        b_v = tl.load(
+                            v_base + o_s.to(tl.int64)[:, None] * (H * V) + o_v[None, :],
+                            mask=(o_s[:, None] < T) & (o_v[None, :] < V),
+                            other=0.0,
+                        )
                     b_dp = tl.dot(b_do, tl.trans(b_v))
                 b_ds = b_p * (b_dp.to(tl.float32) - b_delta[:, None])
                 if SPLIT_K:
@@ -580,49 +681,74 @@ def parallel_nsa_bwd_kernel_dq(
             b_dq2 *= scale
             if ACCUM_DQ:
                 add_base = dq_add + (bos + i_t) * HQ * K
-                b_dq1 += tl.load(add_base + o_g[:, None] * K + o_d1[None, :], mask=o_g[:, None] < HQ, other=0).to(tl.float32)
-                b_dq2 += tl.load(add_base + o_g[:, None] * K + o_d2[None, :], mask=(o_g[:, None] < HQ) & (o_d2[None, :] < K), other=0).to(tl.float32)
-            tl.store(dq_base + o_g[:, None] * K + o_d1[None, :], b_dq1.to(dq.dtype.element_ty), mask=(o_g[:, None] < HQ))
-            tl.store(dq_base + o_g[:, None] * K + o_d2[None, :], b_dq2.to(dq.dtype.element_ty), mask=(o_g[:, None] < HQ) & (o_d2[None, :] < K))
+                b_dq1 += tl.load(add_base + o_g[:, None] * K + o_d1[None, :], mask=o_g[:, None] < HQ, other=0).to(
+                    tl.float32
+                )
+                b_dq2 += tl.load(
+                    add_base + o_g[:, None] * K + o_d2[None, :], mask=(o_g[:, None] < HQ) & (o_d2[None, :] < K), other=0
+                ).to(tl.float32)
+            tl.store(
+                dq_base + o_g[:, None] * K + o_d1[None, :], b_dq1.to(dq.dtype.element_ty), mask=(o_g[:, None] < HQ)
+            )
+            tl.store(
+                dq_base + o_g[:, None] * K + o_d2[None, :],
+                b_dq2.to(dq.dtype.element_ty),
+                mask=(o_g[:, None] < HQ) & (o_d2[None, :] < K),
+            )
         else:
             b_dq *= scale
             if ACCUM_DQ:
                 add_base = dq_add + (bos + i_t) * HQ * K
-                b_dq += tl.load(add_base + o_g[:, None] * K + o_d[None, :], mask=(o_g[:, None] < HQ) & (o_d[None, :] < K), other=0).to(tl.float32)
-            tl.store(dq_base + o_g[:, None] * K + o_d[None, :], b_dq.to(dq.dtype.element_ty), mask=(o_g[:, None] < HQ) & (o_d[None, :] < K))
+                b_dq += tl.load(
+                    add_base + o_g[:, None] * K + o_d[None, :], mask=(o_g[:, None] < HQ) & (o_d[None, :] < K), other=0
+                ).to(tl.float32)
+            tl.store(
+                dq_base + o_g[:, None] * K + o_d[None, :],
+                b_dq.to(dq.dtype.element_ty),
+                mask=(o_g[:, None] < HQ) & (o_d[None, :] < K),
+            )
 
 
 def _prune_dkv_bq(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
-    G = args.get('G', 1)
+    G = args.get("G", 1)
     # Two-warp Blackwell dKV spills the live K/V and gradient tiles heavily.
     # Retain it for small groups, where the gather/accumulator footprint is smaller.
-    kept = [c for c in configs
-            if c.kwargs['BQ'] * G >= 16
-            and c.kwargs['BQ'] * G <= 256
-            and not (IS_NVIDIA_BLACKWELL and G >= 16 and c.num_warps == 2)]
+    kept = [
+        c
+        for c in configs
+        if c.kwargs["BQ"] * G >= 16
+        and c.kwargs["BQ"] * G <= 256
+        and not (IS_NVIDIA_BLACKWELL and G >= 16 and c.num_warps == 2)
+    ]
     simt_configs = _prune_non_tensor_core_configs(kept, args)
     return kept if simt_configs is None else simt_configs
 
 
 def _build_dkv_configs():
-    return [triton.Config({'BQ': bq}, num_warps=w, num_stages=st,
-                          **({} if reg is None else {'maxnreg': reg}))
-            for bq in (2, 4, 8) for w in (2, 4) for st in (1, 2, 3) for reg in (None, 168, 255)]
+    return [
+        triton.Config({"BQ": bq}, num_warps=w, num_stages=st, **({} if reg is None else {"maxnreg": reg}))
+        for bq in (2, 4, 8)
+        for w in (2, 4)
+        for st in (1, 2, 3)
+        for reg in (None, 168, 255)
+    ]
 
 
-@triton.heuristics({
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-    'USE_SPLIT_Q': lambda args: args['task_offsets'] is not None,
-})
+@triton.heuristics(
+    {
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+        "USE_SPLIT_Q": lambda args: args["task_offsets"] is not None,
+    }
+)
 @triton.autotune(
     configs=_build_dkv_configs(),
-    key=['T_BUCKET', 'BS', 'BK', 'BV', 'G', 'USE_SPLIT_Q', 'SPLIT_K', 'Q_SPLIT'],
-    prune_configs_by={'early_config_prune': _prune_dkv_bq},
-    reset_to_zero=['dk', 'dv'],
+    key=["T_BUCKET", "BS", "BK", "BV", "G", "USE_SPLIT_Q", "SPLIT_K", "Q_SPLIT"],
+    prune_configs_by={"early_config_prune": _prune_dkv_bq},
+    reset_to_zero=["dk", "dv"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T', 'TC', 'NB', 'Q_SPLIT'])
+@triton.jit(do_not_specialize=["T", "TC", "NB", "Q_SPLIT"])
 def parallel_nsa_bwd_kernel_dkv(
     q,
     k,
@@ -675,10 +801,8 @@ def parallel_nsa_bwd_kernel_dkv(
             extra = total_tasks % 32
             cutoff = extra * (rows + 1)
             short_rows = tl.maximum(rows, 1)
-            col = tl.where(i_task < cutoff, i_task // (rows + 1),
-                           extra + (i_task - cutoff) // short_rows)
-            row = tl.where(i_task < cutoff, i_task % (rows + 1),
-                           (i_task - cutoff) % short_rows)
+            col = tl.where(i_task < cutoff, i_task // (rows + 1), extra + (i_task - cutoff) // short_rows)
+            row = tl.where(i_task < cutoff, i_task % (rows + 1), (i_task - cutoff) % short_rows)
             i_task = row * 32 + col
         all = B * T.to(tl.int64)
 
@@ -751,9 +875,10 @@ def parallel_nsa_bwd_kernel_dkv(
         b_dk = tl.zeros([BS, BK], dtype=tl.float32)
         b_dv = tl.zeros([BS, BV], dtype=tl.float32)
         if SPLIT_K:
-            b_k2 = tl.load(k_head + o_t[:, None] * (H * K) + o_d2[None, :], mask=m_t[:, None] & (o_d2[None, :] < K), other=0.0)
+            b_k2 = tl.load(
+                k_head + o_t[:, None] * (H * K) + o_d2[None, :], mask=m_t[:, None] & (o_d2[None, :] < K), other=0.0
+            )
             b_dk2 = tl.zeros([BS, 64], dtype=tl.float32)
-
 
         for i in range(tl.cdiv(NQ, BQ)):
             # BQ queries x G group heads flattened to [BQ*G] columns; row r -> query slot i*BQ + r//G, head o_h[r]
@@ -763,10 +888,18 @@ def parallel_nsa_bwd_kernel_dkv(
 
             # gather q/do/lse/delta for the [BQ*G] (query, group-head) columns
             # [BQ*G, BK]
-            b_q = tl.load(q_head + o_q[:, None] * (HQ * K) + o_h[:, None] * K + o_d[None, :], mask=m_q[:, None] & m_d[None, :], other=0.0)
+            b_q = tl.load(
+                q_head + o_q[:, None] * (HQ * K) + o_h[:, None] * K + o_d[None, :],
+                mask=m_q[:, None] & m_d[None, :],
+                other=0.0,
+            )
             # [BQ*G, BV]
             if not LATE_DO:
-                b_do = tl.load(do_head + o_q[:, None] * (HQ * V) + o_h[:, None] * V + o_v[None, :], mask=m_q[:, None] & m_v[None, :], other=0.0)
+                b_do = tl.load(
+                    do_head + o_q[:, None] * (HQ * V) + o_h[:, None] * V + o_v[None, :],
+                    mask=m_q[:, None] & m_v[None, :],
+                    other=0.0,
+                )
             # [BQ*G]
             b_lse_log2 = tl.load(lse_head + o_q * HQ + o_h, mask=m_q, other=0.0).to(tl.float32) * RCP_LN2
             b_delta = tl.where(i_v == 0, tl.load(delta_head + o_q * HQ + o_h, mask=m_q, other=0.0).to(tl.float32), 0.0)
@@ -774,12 +907,16 @@ def parallel_nsa_bwd_kernel_dkv(
             # [BS, BK] @ [BK, BQ*G] -> [BS, BQ*G]
             b_s = tl.dot(b_k, tl.trans(b_q))
             if SPLIT_K:
-                b_q2 = tl.load(q_head + o_q[:, None] * (HQ * K) + o_h[:, None] * K + o_d2[None, :], mask=m_q[:, None] & (o_d2[None, :] < K), other=0.0)
+                b_q2 = tl.load(
+                    q_head + o_q[:, None] * (HQ * K) + o_h[:, None] * K + o_d2[None, :],
+                    mask=m_q[:, None] & (o_d2[None, :] < K),
+                    other=0.0,
+                )
                 b_s = tl.dot(b_k2, tl.trans(b_q2), b_s)
             b_p = exp2(b_s * scale_log2 - b_lse_log2[None, :])
             # causal: a key contributes only to queries at or after its position
             if CAUSAL_FAST:
-                if tl.min(tl.where(m_q, o_q, 0x7fffffff)) >= bos + (i_s + 1) * BS - 1:
+                if tl.min(tl.where(m_q, o_q, 0x7FFFFFFF)) >= bos + (i_s + 1) * BS - 1:
                     b_p = tl.where(m_q[None, :], b_p, 0.0)
                 else:
                     b_p = tl.where((o_q[None, :] >= o_t[:, None]) & m_q[None, :], b_p, 0.0)
@@ -787,7 +924,11 @@ def parallel_nsa_bwd_kernel_dkv(
                 b_p = tl.where((o_q[None, :] >= o_t[:, None]) & m_q[None, :], b_p, 0.0)
 
             if LATE_DO:
-                b_do = tl.load(do_head + o_q[:, None] * (HQ * V) + o_h[:, None] * V + o_v[None, :], mask=m_q[:, None] & m_v[None, :], other=0.0)
+                b_do = tl.load(
+                    do_head + o_q[:, None] * (HQ * V) + o_h[:, None] * V + o_v[None, :],
+                    mask=m_q[:, None] & m_v[None, :],
+                    other=0.0,
+                )
             # [BS, BQ*G] @ [BQ*G, BV] -> [BS, BV]
             b_dv = tl.dot(b_p.to(b_do.dtype), b_do, b_dv)
             # [BS, BV] @ [BV, BQ*G] -> [BS, BQ*G]
@@ -818,7 +959,9 @@ def parallel_nsa_bwd_kernel_dkv(
             if USE_SPLIT_Q and num_splits > 1:
                 tl.atomic_add(dk_head + o_dk2, b_dk2 * scale, mask=m_t[:, None] & (o_d2[None, :] < K), sem="relaxed")
             else:
-                tl.store(dk_head + o_dk2, (b_dk2 * scale).to(dk.dtype.element_ty), mask=m_t[:, None] & (o_d2[None, :] < K))
+                tl.store(
+                    dk_head + o_dk2, (b_dk2 * scale).to(dk.dtype.element_ty), mask=m_t[:, None] & (o_d2[None, :] < K)
+                )
 
 
 @contiguous
@@ -839,7 +982,7 @@ def parallel_nsa_fwd(
     G = HQ // H
     BS = block_size
     split_k = 128 < K <= 192
-    if check_shared_mem('hopper', q.device.index):
+    if check_shared_mem("hopper", q.device.index):
         BK = 192 if split_k else min(256, max(16, triton.next_power_of_2(K)))
         BV = min(256, max(16, triton.next_power_of_2(V)))
     else:
@@ -861,13 +1004,13 @@ def parallel_nsa_fwd(
     # Overrides allow comparing contiguous slices, micro-tiles, and a non-persistent grid.
     if TQ > 0 and (use_tma or TQ >= 8192):
         num_sms = get_multiprocessor_count(q.device.index)
-        ctas_per_sm = int(os.environ.get('FLAG_ATTN_SELECTED_CTAS', '32' if G <= 16 else '4'))
+        ctas_per_sm = int(os.environ.get("FLAG_ATTN_SELECTED_CTAS", "32" if G <= 16 else "4"))
         target_ctas = max(1, num_sms * ctas_per_sm)
         grid_t = min(TQ, max(1, triton.cdiv(target_ctas, max(1, B * H * NV))))
     else:
         grid_t = TQ
 
-    if os.environ.get('FLAG_ATTN_SELECTED_CTAS') == '0':
+    if os.environ.get("FLAG_ATTN_SELECTED_CTAS") == "0":
         grid_t = TQ
     grid = (grid_t, NV, B * H)
     o = torch.empty(B, TQ, HQ, V, dtype=v.dtype, device=q.device)
@@ -899,7 +1042,7 @@ def parallel_nsa_fwd(
         BV=BV,
         SPLIT_K=split_k,
         USE_TMA=use_tma,
-        TILE_T=int(os.environ.get('FLAG_ATTN_SELECTED_TILE_T', '1')),
+        TILE_T=int(os.environ.get("FLAG_ATTN_SELECTED_TILE_T", "1")),
         COND_RESCALE=cond_rescale,
         EXP2_MODE=exp2_mode,
     )
@@ -955,7 +1098,7 @@ def parallel_nsa_bwd(
     if need_dq:
         # Separate read-only addend and output make accumulation idempotent during autotuning.
         dq = torch.empty(NV, *q.shape, dtype=q.dtype if NV == 1 else torch.float, device=q.device)
-        ctas_per_sm = int(os.environ.get('FLAG_ATTN_SELECTED_DQ_CTAS', '32' if G <= 16 else '8'))
+        ctas_per_sm = int(os.environ.get("FLAG_ATTN_SELECTED_DQ_CTAS", "32" if G <= 16 else "8"))
         target_ctas = get_multiprocessor_count(q.device.index) * ctas_per_sm
         grid_t = min(T, max(1, triton.cdiv(target_ctas, B * H * NV))) if ctas_per_sm > 0 else T
         grid = (grid_t, NV, B * H)
@@ -1016,16 +1159,11 @@ def parallel_nsa_bwd(
     # Split-Q load balancing: NSA always selects block 0 for every query (NQ = T), causing a severe
     # straggler on wide GPUs like B200 (148 SMs). Partition hot blocks into Q_SPLIT chunks so all SMs
     # stay saturated; blocks with 1 split still store directly without atomics.
-    use_split_q = (
-        NV == 1
-        and NB > 0
-        and T >= 1024
-        and _env_flag('FLAG_ATTN_NSA_SPLIT_Q', 'FLA_NSA_SPLIT_Q', '1') != '0'
-    )
+    use_split_q = NV == 1 and NB > 0 and T >= 1024 and _env_flag("FLAG_ATTN_NSA_SPLIT_Q", "FLA_NSA_SPLIT_Q", "1") != "0"
     BK_dkv = 128 if split_k else max(triton.next_power_of_2(K), 16)
 
     if use_split_q:
-        q_split = int(_env_flag('FLAG_ATTN_NSA_DKV_Q_SPLIT', 'FLA_NSA_DKV_Q_SPLIT', '0'))
+        q_split = int(_env_flag("FLAG_ATTN_NSA_DKV_Q_SPLIT", "FLA_NSA_DKV_Q_SPLIT", "0"))
         if q_split <= 0:
             q_split = 512 if T <= 8192 else 1024
         counts = csr_offsets[1:] - csr_offsets[:-1]
@@ -1033,7 +1171,7 @@ def parallel_nsa_bwd(
         task_offsets = F.pad(n_splits.cumsum(0, dtype=torch.int32), (1, 0))
         dk_acc = torch.zeros(k.shape, dtype=torch.float32, device=q.device)
         dv_acc = torch.zeros(v.shape, dtype=torch.float32, device=q.device)
-        grid_mult = int(_env_flag('FLAG_ATTN_NSA_DKV_GRID_MULT', 'FLA_NSA_DKV_GRID_MULT', '24'))
+        grid_mult = int(_env_flag("FLAG_ATTN_NSA_DKV_GRID_MULT", "FLA_NSA_DKV_GRID_MULT", "24"))
         grid = (min(NB * 8, get_multiprocessor_count(q.device.index) * max(1, grid_mult)) * NV,)
         parallel_nsa_bwd_kernel_dkv[grid](
             q=q,
@@ -1067,7 +1205,7 @@ def parallel_nsa_bwd(
             BV=BV,
             LOG_NB=_bucket_log2(NB),
             LATE_DO=split_k,
-            TASK_INTERLEAVE=_env_flag('FLAG_ATTN_NSA_DKV_INTERLEAVE', 'FLA_NSA_DKV_INTERLEAVE', '0') != '0',
+            TASK_INTERLEAVE=_env_flag("FLAG_ATTN_NSA_DKV_INTERLEAVE", "FLA_NSA_DKV_INTERLEAVE", "0") != "0",
         )
         dk = dk_acc.to(k.dtype)
         dv = dv_acc.to(v.dtype)
@@ -1112,9 +1250,7 @@ def parallel_nsa_bwd(
     return dq, dk, dv
 
 
-
 class ParallelNSAFunction(torch.autograd.Function):
-
     @staticmethod
     @contiguous
     @autocast_custom_fwd
@@ -1158,7 +1294,8 @@ class ParallelNSAFunction(torch.autograd.Function):
         ctx.scale = scale
         # q/k cu_seqlens differ only in cached inference (TQ != TK), where backward is not supported
         ctx.tq_ne_tk = q.shape[1] != k.shape[1] or (
-            cu_seqlens_q is not cu_seqlens_k and not torch.equal(cu_seqlens_q, cu_seqlens_k))
+            cu_seqlens_q is not cu_seqlens_k and not torch.equal(cu_seqlens_q, cu_seqlens_k)
+        )
         return o.to(q.dtype)
 
     @staticmethod
@@ -1185,16 +1322,22 @@ class ParallelNSAFunction(torch.autograd.Function):
             scale=ctx.scale,
             cu_seqlens=ctx.cu_seqlens,
             token_indices=ctx.token_indices,
-            need_dq=ctx.needs_input_grad[0], need_dkv=any(ctx.needs_input_grad[1:3]),
+            need_dq=ctx.needs_input_grad[0],
+            need_dkv=any(ctx.needs_input_grad[1:3]),
         )
-        return (dq.to(q) if ctx.needs_input_grad[0] else None,
-                dk.to(k) if ctx.needs_input_grad[1] else None,
-                dv.to(v) if ctx.needs_input_grad[2] else None,
-                None, None, None, None, None)
+        return (
+            dq.to(q) if ctx.needs_input_grad[0] else None,
+            dk.to(k) if ctx.needs_input_grad[1] else None,
+            dv.to(v) if ctx.needs_input_grad[2] else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
-def _combined_forward(ctx, q, k, v, g_cmp, g_slc, block_indices, block_counts,
-                      block_size, scale, cu_seqlens):
+def _combined_forward(ctx, q, k, v, g_cmp, g_slc, block_indices, block_counts, block_size, scale, cu_seqlens):
     ensure_triton_allocator()
     if isinstance(cu_seqlens, tuple):
         cu_q, cu_k = cu_seqlens
@@ -1206,27 +1349,40 @@ def _combined_forward(ctx, q, k, v, g_cmp, g_slc, block_indices, block_counts,
     if g_cmp is not None:
         kc, vc = nvidia_mean_pooling_kv_fwd(k, v, block_size, cu_k, ci)
         compressed = parallel_nsa_compression_fwd(
-            q, kc, vc, k.shape[1], block_size, scale, cu_q, cu_k, ti,
-            block_counts if block_indices is None else None)
+            q, kc, vc, k.shape[1], block_size, scale, cu_q, cu_k, ti, block_counts if block_indices is None else None
+        )
         oc, lc = compressed[:2]
         computed = compressed[2] if len(compressed) == 3 else None
         if block_indices is None:
             block_indices = computed
             if block_indices is None:
                 block_indices = parallel_nsa_topk(
-                    q=q, k=kc, lse=lc, TK=k.shape[1], block_counts=block_counts,
-                    block_size=block_size, scale=scale, cu_seqlens=cu_seqlens,
-                    token_indices=ti)
+                    q=q,
+                    k=kc,
+                    lse=lc,
+                    TK=k.shape[1],
+                    block_counts=block_counts,
+                    block_size=block_size,
+                    scale=scale,
+                    cu_seqlens=cu_seqlens,
+                    token_indices=ti,
+                )
         elif g_cmp is not None:
-            warnings.warn('`block_indices` is provided, overriding the selection computed from compression')
+            warnings.warn("`block_indices` is provided, overriding the selection computed from compression")
     if block_indices is None:
         kc, _ = nvidia_mean_pooling_kv_fwd(k, v, block_size, cu_k, ci)
         block_indices = parallel_nsa_topk(
-            q=q, k=kc, lse=None, TK=k.shape[1], block_counts=block_counts,
-            block_size=block_size, scale=scale, cu_seqlens=cu_seqlens,
-            token_indices=ti)
-    oslc, ls = parallel_nsa_fwd(q, k, v, block_indices, block_counts,
-                               block_size, scale, cu_q, cu_k, ti)
+            q=q,
+            k=kc,
+            lse=None,
+            TK=k.shape[1],
+            block_counts=block_counts,
+            block_size=block_size,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            token_indices=ti,
+        )
+    oslc, ls = parallel_nsa_fwd(q, k, v, block_indices, block_counts, block_size, scale, cu_q, cu_k, ti)
     oslc = oslc.to(q.dtype)
     oc = oc.to(q.dtype) if g_cmp is not None else None
     out = fused_nsa_gate_combine(oslc, g_slc, oc, g_cmp)
@@ -1243,8 +1399,8 @@ def _combined_forward(ctx, q, k, v, g_cmp, g_slc, block_indices, block_counts,
     ctx.token_indices = ti
     ctx.chunk_indices = ci
     ctx.tq_ne_tk = q.shape[1] != k.shape[1] or (
-        cu_q is not cu_k and (
-            cu_q is None or cu_k is None or not torch.equal(cu_q, cu_k)))
+        cu_q is not cu_k and (cu_q is None or cu_k is None or not torch.equal(cu_q, cu_k))
+    )
     return out
 
 
@@ -1254,10 +1410,8 @@ class FusedParallelNSACombinedFunction(torch.autograd.Function):
     @staticmethod
     @contiguous
     @autocast_custom_fwd
-    def forward(ctx, q, k, v, g_cmp, g_slc, block_indices, block_counts,
-                block_size, scale, cu_seqlens):
-        return _combined_forward(ctx, q, k, v, g_cmp, g_slc, block_indices,
-                                 block_counts, block_size, scale, cu_seqlens)
+    def forward(ctx, q, k, v, g_cmp, g_slc, block_indices, block_counts, block_size, scale, cu_seqlens):
+        return _combined_forward(ctx, q, k, v, g_cmp, g_slc, block_indices, block_counts, block_size, scale, cu_seqlens)
 
     @staticmethod
     @contiguous
@@ -1268,32 +1422,73 @@ class FusedParallelNSACombinedFunction(torch.autograd.Function):
         cu_q, cu_k = ctx.cu_seqlens_q, ctx.cu_seqlens_k
         ti, ci = ctx.token_indices, ctx.chunk_indices
         if ctx.tq_ne_tk:
-            raise NotImplementedError('Backward is not supported when TQ != TK (cached inference).')
-        grads, dgs, deltas = fused_nsa_gate_combine_backward_with_delta(
-            do, oslc, gs, oc, gc, rounded_delta=True)
+            raise NotImplementedError("Backward is not supported when TQ != TK (cached inference).")
+        grads, dgs, deltas = fused_nsa_gate_combine_backward_with_delta(do, oslc, gs, oc, gc, rounded_delta=True)
         dq = dk = dv = None
         if any(ctx.needs_input_grad[:3]):
             dqc = dkc = dvc = None
             if gc is not None:
                 # Compression KV tiles index the pooled sequence, unlike pooling CI.
                 dqc, dkc, dvc = parallel_nsa_compression_bwd(
-                    q, kc, vc, oc, lc, grads[1], bs, scale, cu_q,
-                    token_indices=ti, delta=deltas[1],
-                    need_dq=ctx.needs_input_grad[0], need_dkv=any(ctx.needs_input_grad[1:3]))
+                    q,
+                    kc,
+                    vc,
+                    oc,
+                    lc,
+                    grads[1],
+                    bs,
+                    scale,
+                    cu_q,
+                    token_indices=ti,
+                    delta=deltas[1],
+                    need_dq=ctx.needs_input_grad[0],
+                    need_dkv=any(ctx.needs_input_grad[1:3]),
+                )
             dq, dk, dv = parallel_nsa_bwd(
-                q, k, v, oslc, ls, grads[0], indices, counts, bs, scale,
-                cu_q, ti, ci, delta=deltas[0], dq_accum=dqc,
-                need_dq=ctx.needs_input_grad[0], need_dkv=any(ctx.needs_input_grad[1:3]))
+                q,
+                k,
+                v,
+                oslc,
+                ls,
+                grads[0],
+                indices,
+                counts,
+                bs,
+                scale,
+                cu_q,
+                ti,
+                ci,
+                delta=deltas[0],
+                dq_accum=dqc,
+                need_dq=ctx.needs_input_grad[0],
+                need_dkv=any(ctx.needs_input_grad[1:3]),
+            )
             if gc is not None and any(ctx.needs_input_grad[1:3]):
                 dk, dv = nvidia_mean_pooling_kv_bwd(
-                    dkc, dvc, k.shape[0], k.shape[1], bs, cu_k, ci,
-                    out_dxk=dk.contiguous(), out_dxv=dv.contiguous(), accum=True)
+                    dkc,
+                    dvc,
+                    k.shape[0],
+                    k.shape[1],
+                    bs,
+                    cu_k,
+                    ci,
+                    out_dxk=dk.contiguous(),
+                    out_dxv=dv.contiguous(),
+                    accum=True,
+                )
         needs = ctx.needs_input_grad
-        return (dq.to(q) if needs[0] else None,
-                dk.to(k) if needs[1] else None,
-                dv.to(v) if needs[2] else None,
-                dgs[1] if needs[3] else None, dgs[0] if needs[4] else None,
-                None, None, None, None, None)
+        return (
+            dq.to(q) if needs[0] else None,
+            dk.to(k) if needs[1] else None,
+            dv.to(v) if needs[2] else None,
+            dgs[1] if needs[3] else None,
+            dgs[0] if needs[4] else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 @contiguous
@@ -1379,13 +1574,16 @@ def parallel_nsa(
     else:
         cu_seqlens_q = cu_seqlens_k = None
     needs_grad = torch.is_grad_enabled() and any(
-        t is not None and t.requires_grad for t in (q, k, v, g_cmp, g_slc, g_swa))
+        t is not None and t.requires_grad for t in (q, k, v, g_cmp, g_slc, g_swa)
+    )
     if window_size == 0 and (g_cmp is not None or g_slc is not None):
         if not needs_grad:
-            return _combined_forward(None, q, k, v, g_cmp, g_slc, block_indices,
-                                     block_counts, block_size, scale, cu_seqlens)
+            return _combined_forward(
+                None, q, k, v, g_cmp, g_slc, block_indices, block_counts, block_size, scale, cu_seqlens
+            )
         return FusedParallelNSACombinedFunction.apply(
-            q, k, v, g_cmp, g_slc, block_indices, block_counts, block_size, scale, cu_seqlens)
+            q, k, v, g_cmp, g_slc, block_indices, block_counts, block_size, scale, cu_seqlens
+        )
     o_cmp, lse_cmp = None, None
     if g_cmp is not None:
         k_cmp, v_cmp = nvidia_mean_pooling_kv(k, v, block_size, cu_seqlens_k)
@@ -1425,20 +1623,27 @@ def parallel_nsa(
     if block_indices is None:
         k_select, _ = nvidia_mean_pooling_kv_fwd(k, v, block_size, cu_seqlens_k)
         block_indices = parallel_nsa_topk(
-            q=q, k=k_select, TK=k.shape[1], lse=None,
-            block_counts=block_counts, block_size=block_size,
-            scale=scale, cu_seqlens=cu_seqlens)
+            q=q,
+            k=k_select,
+            TK=k.shape[1],
+            lse=None,
+            block_counts=block_counts,
+            block_size=block_size,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+        )
     if needs_grad:
         o_slc = ParallelNSAFunction.apply(q, k, v, block_indices, block_counts, block_size, scale, cu_seqlens)
     else:
-        o_slc, _ = parallel_nsa_fwd(q, k, v, block_indices, block_counts, block_size,
-                                  scale, cu_seqlens_q, cu_seqlens_k)
+        o_slc, _ = parallel_nsa_fwd(q, k, v, block_indices, block_counts, block_size, scale, cu_seqlens_q, cu_seqlens_k)
         o_slc = o_slc.to(q.dtype)
     o_swa = None
     if window_size > 0:
         if cu_seqlens is not None:
             o_swa = flash_attn_varlen_func(
-                q.squeeze(0), k.squeeze(0), v.squeeze(0),
+                q.squeeze(0),
+                k.squeeze(0),
+                v.squeeze(0),
                 cu_seqlens_q=cu_seqlens_q,
                 cu_seqlens_k=cu_seqlens_k,
                 max_seqlen_q=q.shape[1],
@@ -1448,7 +1653,9 @@ def parallel_nsa(
             ).unsqueeze(0)
         else:
             o_swa = flash_attn_func(
-                q, k, v,
+                q,
+                k,
+                v,
                 causal=True,
                 window_size=(window_size - 1, 0),
             )

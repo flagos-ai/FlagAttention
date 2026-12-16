@@ -17,12 +17,25 @@ import triton.language as tl
 
 from flag_attn.parallel_nsa.index import prepare_chunk_indices, prepare_chunk_offsets, prepare_token_indices
 from ._compat import (
-    IS_NVIDIA_BLACKWELL, autotune_cache_kwargs, contiguous, exp2,
-    get_multiprocessor_count, log2, make_tensor_descriptor, maxnreg_kwargs,
+    IS_NVIDIA_BLACKWELL,
+    autotune_cache_kwargs,
+    contiguous,
+    exp2,
+    get_multiprocessor_count,
+    log2,
+    make_tensor_descriptor,
+    maxnreg_kwargs,
 )
 from .utils import (
-    RCP_LN2, SUPPORTS_NSA_WARP_SPEC, _HAS_NATIVE_TOPK, _bitonic_merge,
-    _env_flag, can_use_tma, ensure_triton_allocator, nsa_exp2, nsa_num_warps,
+    RCP_LN2,
+    SUPPORTS_NSA_WARP_SPEC,
+    _HAS_NATIVE_TOPK,
+    _bitonic_merge,
+    _env_flag,
+    can_use_tma,
+    ensure_triton_allocator,
+    nsa_exp2,
+    nsa_num_warps,
     select_nsa_exp2_mode,
 )
 
@@ -43,7 +56,7 @@ def _build_topk_score_configs():
     warps = nsa_num_warps((2, 4, 8) if IS_NVIDIA_BLACKWELL else (1, 2, 4))
     stages = [2, 3, 4] if IS_NVIDIA_BLACKWELL else [2]
     configs = [
-        triton.Config({'WARP_SPECIALIZE': False}, num_warps=w, num_stages=s, **regs)
+        triton.Config({"WARP_SPECIALIZE": False}, num_warps=w, num_stages=s, **regs)
         for w in warps
         for s in stages
         for regs in ({}, maxnreg_kwargs)
@@ -51,51 +64,62 @@ def _build_topk_score_configs():
     if SUPPORTS_NSA_WARP_SPEC:
         ws_warps = [w for w in warps if w >= 4]
         configs += [
-            triton.Config({'WARP_SPECIALIZE': True}, num_warps=w, num_stages=s)
-            for w in ws_warps
-            for s in [2, 3, 4]
+            triton.Config({"WARP_SPECIALIZE": True}, num_warps=w, num_stages=s) for w in ws_warps for s in [2, 3, 4]
         ]
     return configs
 
 
 def _prune_non_tensor_core_configs(configs, args):
     """Keep IEEE/SIMT compilation small without changing fp16/bf16 tuning."""
-    q = args.get('q')
+    q = args.get("q")
     if q is None or q.dtype in (torch.float16, torch.bfloat16):
         return None
-    ordinary = [c for c in configs if not c.kwargs.get('WARP_SPECIALIZE', False)]
+    ordinary = [c for c in configs if not c.kwargs.get("WARP_SPECIALIZE", False)]
     if not ordinary:
         return []
     warps = min(4, max(c.num_warps for c in ordinary))
     candidates = [c for c in ordinary if c.num_warps == warps]
-    return [min(candidates, key=lambda c: (
-        c.kwargs.get('BQ', 1), c.num_stages, c.maxnreg is not None,
-    ))]
+    return [
+        min(
+            candidates,
+            key=lambda c: (
+                c.kwargs.get("BQ", 1),
+                c.num_stages,
+                c.maxnreg is not None,
+            ),
+        )
+    ]
 
 
 def _prune_topk_score_ws(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
-    use_tma = args.get('USE_TMA', False)
-    m_tile = args.get('BQ', 1) * args.get('G', 16)
-    if (use_tma and args.get('G') == 16 and args.get('BQ') == 8
-            and args.get('BK') in (128, 192) and args.get('BC') in (32, 64)):
+    use_tma = args.get("USE_TMA", False)
+    m_tile = args.get("BQ", 1) * args.get("G", 16)
+    if (
+        use_tma
+        and args.get("G") == 16
+        and args.get("BQ") == 8
+        and args.get("BK") in (128, 192)
+        and args.get("BC") in (32, 64)
+    ):
         # B200 sweeps favor four ordinary warps and two pipeline stages.
         # Keep both register policies; WS remains available for other shapes.
-        kept = [c for c in configs if not c.kwargs.get('WARP_SPECIALIZE', False)
-                and c.num_warps == 4 and c.num_stages == 2]
+        kept = [
+            c for c in configs if not c.kwargs.get("WARP_SPECIALIZE", False) and c.num_warps == 4 and c.num_stages == 2
+        ]
     else:
-        kept = [c for c in configs if not c.kwargs.get('WARP_SPECIALIZE', False) or (use_tma and m_tile >= 64)]
+        kept = [c for c in configs if not c.kwargs.get("WARP_SPECIALIZE", False) or (use_tma and m_tile >= 64)]
     simt_configs = _prune_non_tensor_core_configs(kept, args)
     return kept if simt_configs is None else simt_configs
 
 
 @triton.autotune(
     configs=_build_topk_score_configs(),
-    key=['BC', 'BS', 'BK', 'G', 'BQ', 'SPLIT_K', 'USE_TMA', 'T_BUCKET', 'Q_TMA'],
-    prune_configs_by={'early_config_prune': _prune_topk_score_ws},
+    key=["BC", "BS", "BK", "G", "BQ", "SPLIT_K", "USE_TMA", "T_BUCKET", "Q_TMA"],
+    prune_configs_by={"early_config_prune": _prune_topk_score_ws},
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['TQ_CHUNK', 'TQ_TOTAL', 'Q_START', 'TC', 'TC_TOTAL', 'Q_OFFSET', 'NTQ'])
+@triton.jit(do_not_specialize=["TQ_CHUNK", "TQ_TOTAL", "Q_START", "TC", "TC_TOTAL", "Q_OFFSET", "NTQ"])
 def parallel_nsa_topk_scores_kernel(
     q,
     k,
@@ -162,15 +186,18 @@ def parallel_nsa_topk_scores_kernel(
     if USE_TMA and Q_TMA:
         q_base = q + bos_q * (HQ * K) + i_h * G * K
         if SPLIT_K:
-            q_desc1 = make_tensor_descriptor(base=q_base, shape=[TQ_i32, G, K],
-                strides=[HQ * K, K, 1], block_shape=[BQ, G, 128])
-            q_desc2 = make_tensor_descriptor(base=q_base, shape=[TQ_i32, G, K],
-                strides=[HQ * K, K, 1], block_shape=[BQ, G, 64])
+            q_desc1 = make_tensor_descriptor(
+                base=q_base, shape=[TQ_i32, G, K], strides=[HQ * K, K, 1], block_shape=[BQ, G, 128]
+            )
+            q_desc2 = make_tensor_descriptor(
+                base=q_base, shape=[TQ_i32, G, K], strides=[HQ * K, K, 1], block_shape=[BQ, G, 64]
+            )
             b_q1 = tl.reshape(q_desc1.load([t_first, 0, 0]), [BQ * G, 128])
             b_q2 = tl.reshape(q_desc2.load([t_first, 0, 128]), [BQ * G, 64])
         else:
-            q_desc = make_tensor_descriptor(base=q_base, shape=[TQ_i32, G, K],
-                strides=[HQ * K, K, 1], block_shape=[BQ, G, BK])
+            q_desc = make_tensor_descriptor(
+                base=q_base, shape=[TQ_i32, G, K], strides=[HQ * K, K, 1], block_shape=[BQ, G, BK]
+            )
             b_q = tl.reshape(q_desc.load([t_first, 0, 0]), [BQ * G, BK])
     else:
         q_row_base = q + (bos_q + o_q[:, None].to(tl.int64)) * (HQ * K) + o_g[:, None].to(tl.int64) * K
@@ -183,7 +210,7 @@ def parallel_nsa_topk_scores_kernel(
     if lse is None:
         nc_r = tl.where(m_row, (o_q + Q_OFF + 1) // BS, 0)
         nc_max = (t_last + Q_OFF + 1) // BS
-        b_m = tl.full((BQ * G,), float('-inf'), tl.float32)
+        b_m = tl.full((BQ * G,), float("-inf"), tl.float32)
         b_acc = tl.full((BQ * G,), 0, tl.float32)
         for i_c in range(0, nc_max, BC):
             o_c = i_c + tl.arange(0, BC)
@@ -195,24 +222,33 @@ def parallel_nsa_topk_scores_kernel(
                     b_k = k_desc.load([i_c, 0])
             else:
                 if SPLIT_K:
-                    b_k1 = tl.load(k_base + o_c[:, None].to(tl.int64) * H * K + o_d1[None, :],
-                                   mask=(o_c[:, None] < TC_i32), other=0.)
-                    b_k2 = tl.load(k_base + o_c[:, None].to(tl.int64) * H * K + o_d2[None, :],
-                                   mask=(o_c[:, None] < TC_i32) & (o_d2[None, :] < K), other=0.)
+                    b_k1 = tl.load(
+                        k_base + o_c[:, None].to(tl.int64) * H * K + o_d1[None, :],
+                        mask=(o_c[:, None] < TC_i32),
+                        other=0.0,
+                    )
+                    b_k2 = tl.load(
+                        k_base + o_c[:, None].to(tl.int64) * H * K + o_d2[None, :],
+                        mask=(o_c[:, None] < TC_i32) & (o_d2[None, :] < K),
+                        other=0.0,
+                    )
                 else:
-                    b_k = tl.load(k_base + o_c[:, None].to(tl.int64) * H * K + o_d[None, :],
-                                  mask=(o_c[:, None] < TC_i32) & (o_d[None, :] < K), other=0.)
+                    b_k = tl.load(
+                        k_base + o_c[:, None].to(tl.int64) * H * K + o_d[None, :],
+                        mask=(o_c[:, None] < TC_i32) & (o_d[None, :] < K),
+                        other=0.0,
+                    )
             if SPLIT_K:
                 logits = tl.dot(b_q1, tl.trans(b_k1), tl.full((BQ * G, BC), 0, tl.float32))
                 logits = tl.dot(b_q2, tl.trans(b_k2), logits)
             else:
                 logits = tl.dot(b_q, tl.trans(b_k))
-            logits = tl.where(o_c[None, :] < nc_r[:, None], logits * scale_log2, float('-inf'))
+            logits = tl.where(o_c[None, :] < nc_r[:, None], logits * scale_log2, float("-inf"))
             m_new = tl.maximum(b_m, tl.max(logits, 1))
-            safe_m = tl.where(m_new == float('-inf'), 0., m_new)
+            safe_m = tl.where(m_new == float("-inf"), 0.0, m_new)
             b_acc = b_acc * exp2(b_m - safe_m) + tl.sum(exp2(logits - safe_m[:, None]), 1)
             b_m = m_new
-        lse_log2 = tl.where(nc_r > 0, b_m + log2(tl.maximum(b_acc, 1.e-30)), 0.)
+        lse_log2 = tl.where(nc_r > 0, b_m + log2(tl.maximum(b_acc, 1.0e-30)), 0.0)
         b_lse_3d = tl.reshape(lse_log2, (BQ, G))
     else:
         p_lse = lse + (bos_q + o_q.to(tl.int64)) * HQ + o_g.to(tl.int64)
@@ -222,7 +258,9 @@ def parallel_nsa_topk_scores_kernel(
     m_q_tok = o_q_tok < TQ_i32
     ic_r = tl.where(m_q_tok, (o_q_tok + Q_OFF) // BS, 0)
     IC_max = (t_last + Q_OFF) // BS
-    scores_row_base = scores + ((i_b * TQ_CHUNK.to(tl.int64) + o_q_tok[:, None].to(tl.int64)) * H + i_h) * TC_i32.to(tl.int64)
+    scores_row_base = scores + ((i_b * TQ_CHUNK.to(tl.int64) + o_q_tok[:, None].to(tl.int64)) * H + i_h) * TC_i32.to(
+        tl.int64
+    )
 
     if WARP_SPECIALIZE:
         for i_c in tl.range(0, IC_max, BC, warp_specialize=True):
@@ -256,11 +294,19 @@ def parallel_nsa_topk_scores_kernel(
                 o_c64 = o_c.to(tl.int64)
                 if SPLIT_K:
                     b_k1 = tl.load(k_base + o_c64[:, None] * (H * K) + o_d1[None, :], mask=m_c_load[:, None], other=0.0)
-                    b_k2 = tl.load(k_base + o_c64[:, None] * (H * K) + o_d2[None, :], mask=m_c_load[:, None] & (o_d2[None, :] < K), other=0.0)
+                    b_k2 = tl.load(
+                        k_base + o_c64[:, None] * (H * K) + o_d2[None, :],
+                        mask=m_c_load[:, None] & (o_d2[None, :] < K),
+                        other=0.0,
+                    )
                     b_s2 = tl.dot(b_q1, tl.trans(b_k1), tl.full((BQ * G, BC), 0, tl.float32))
                     b_s2 = tl.dot(b_q2, tl.trans(b_k2), b_s2)
                 else:
-                    b_k = tl.load(k_base + o_c64[:, None] * (H * K) + o_d[None, :], mask=m_c_load[:, None] & (o_d[None, :] < K), other=0.0)
+                    b_k = tl.load(
+                        k_base + o_c64[:, None] * (H * K) + o_d[None, :],
+                        mask=m_c_load[:, None] & (o_d[None, :] < K),
+                        other=0.0,
+                    )
                     b_s2 = tl.dot(b_q, tl.trans(b_k))
             b_s3 = tl.reshape(b_s2, [BQ, G, BC])
             b_p = tl.sum(exp2(b_s3 * scale_log2 - b_lse_3d[:, :, None]), 1)
@@ -268,8 +314,7 @@ def parallel_nsa_topk_scores_kernel(
             tl.store(scores_row_base + o_c[None, :], tl.minimum(b_p, 65504.0).to(scores.dtype.element_ty), mask=m_st)
 
 
-
-@triton.jit(do_not_specialize=['N_ROWS', 'TQ_CHUNK', 'TQ_TOTAL', 'Q_START', 'TC', 'Q_OFFSET'])
+@triton.jit(do_not_specialize=["N_ROWS", "TQ_CHUNK", "TQ_TOTAL", "Q_START", "TC", "Q_OFFSET"])
 def parallel_nsa_topk_select_kernel(
     scores,
     block_indices,
@@ -299,9 +344,11 @@ def parallel_nsa_topk_select_kernel(
     # Only ic <= 2 makes every available block a forced block.
     if tl.max(tl.where(valid[:, None], ic, 0)) <= 2:
         idx = tl.arange(0, S)[None, :]
-        tl.store(block_indices + out_row[:, None] * S + idx,
-                 tl.where(idx <= ic, idx, -1).to(block_indices.dtype.element_ty),
-                 mask=valid[:, None])
+        tl.store(
+            block_indices + out_row[:, None] * S + idx,
+            tl.where(idx <= ic, idx, -1).to(block_indices.dtype.element_ty),
+            mask=valid[:, None],
+        )
     else:
         o_c = tl.arange(0, TC_PAD)[None, :]
         m_load = o_c < ic
@@ -317,17 +364,17 @@ def parallel_nsa_topk_select_kernel(
         packed = tl.where(in_range, (key << 16) | (0xFFFF - o_c), 0)
         top_packed = tl.topk(packed, S, dim=1)
         top_idx = tl.where(top_packed > 0, 0xFFFF - (top_packed & 0xFFFF), -1)
-        tl.store(block_indices + out_row[:, None] * S + tl.arange(0, S)[None, :], top_idx.to(block_indices.dtype.element_ty), mask=valid[:, None])
+        tl.store(
+            block_indices + out_row[:, None] * S + tl.arange(0, S)[None, :],
+            top_idx.to(block_indices.dtype.element_ty),
+            mask=valid[:, None],
+        )
 
 
 def _build_topk_configs():
     warps = nsa_num_warps((2, 4, 8) if IS_NVIDIA_BLACKWELL else (1, 2, 4))
     stages = [2, 3, 4] if IS_NVIDIA_BLACKWELL else [2]
-    return [
-        triton.Config({}, num_warps=w, num_stages=s, **maxnreg_kwargs)
-        for w in warps
-        for s in stages
-    ]
+    return [triton.Config({}, num_warps=w, num_stages=s, **maxnreg_kwargs) for w in warps for s in stages]
 
 
 def _prune_topk_configs(configs, nargs, **kwargs):
@@ -335,16 +382,18 @@ def _prune_topk_configs(configs, nargs, **kwargs):
     return configs if simt_configs is None else simt_configs
 
 
-@triton.heuristics({
-    'IS_VARLEN': lambda args: args['cu_seqlens_q'] is not None,
-})
+@triton.heuristics(
+    {
+        "IS_VARLEN": lambda args: args["cu_seqlens_q"] is not None,
+    }
+)
 @triton.autotune(
     configs=_build_topk_configs(),
-    key=['BC', 'BS', 'BK', 'G', 'BQ', 'S', 'SPLIT_K', 'USE_TMA', 'USE_NATIVE_TOPK', 'EXP2_MODE'],
-    prune_configs_by={'early_config_prune': _prune_topk_configs},
+    key=["BC", "BS", "BK", "G", "BQ", "S", "SPLIT_K", "USE_TMA", "USE_NATIVE_TOPK", "EXP2_MODE"],
+    prune_configs_by={"early_config_prune": _prune_topk_configs},
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['TQ', 'TK', 'TC_TOTAL', 'NTQ'])
+@triton.jit(do_not_specialize=["TQ", "TK", "TC_TOTAL", "NTQ"])
 def parallel_nsa_kernel_topk(
     q,
     k,
@@ -393,10 +442,16 @@ def parallel_nsa_kernel_topk(
         if USE_TMA:
             TC_all = TC_TOTAL.to(tl.int32)
             if SPLIT_K:
-                k_desc1 = make_tensor_descriptor(base=k_base_global, shape=[TC_all, K], strides=[H * K, 1], block_shape=[BC, 128])
-                k_desc2 = make_tensor_descriptor(base=k_base_global, shape=[TC_all, K], strides=[H * K, 1], block_shape=[BC, 64])
+                k_desc1 = make_tensor_descriptor(
+                    base=k_base_global, shape=[TC_all, K], strides=[H * K, 1], block_shape=[BC, 128]
+                )
+                k_desc2 = make_tensor_descriptor(
+                    base=k_base_global, shape=[TC_all, K], strides=[H * K, 1], block_shape=[BC, 64]
+                )
             else:
-                k_desc = make_tensor_descriptor(base=k_base_global, shape=[TC_all, K], strides=[H * K, 1], block_shape=[BC, BK])
+                k_desc = make_tensor_descriptor(
+                    base=k_base_global, shape=[TC_all, K], strides=[H * K, 1], block_shape=[BC, BK]
+                )
     else:
         TQ_seq = TQ.to(tl.int32)
         TK_seq = TK.to(tl.int32)
@@ -406,10 +461,16 @@ def parallel_nsa_kernel_topk(
         k_base_seq = k + (boc * H + i_h) * K
         if USE_TMA:
             if SPLIT_K:
-                k_desc1 = make_tensor_descriptor(base=k_base_seq, shape=[TC_seq, K], strides=[H * K, 1], block_shape=[BC, 128])
-                k_desc2 = make_tensor_descriptor(base=k_base_seq, shape=[TC_seq, K], strides=[H * K, 1], block_shape=[BC, 64])
+                k_desc1 = make_tensor_descriptor(
+                    base=k_base_seq, shape=[TC_seq, K], strides=[H * K, 1], block_shape=[BC, 128]
+                )
+                k_desc2 = make_tensor_descriptor(
+                    base=k_base_seq, shape=[TC_seq, K], strides=[H * K, 1], block_shape=[BC, 64]
+                )
             else:
-                k_desc = make_tensor_descriptor(base=k_base_seq, shape=[TC_seq, K], strides=[H * K, 1], block_shape=[BC, BK])
+                k_desc = make_tensor_descriptor(
+                    base=k_base_seq, shape=[TC_seq, K], strides=[H * K, 1], block_shape=[BC, BK]
+                )
 
     m_i = tl.arange(0, BC) < (BC // 2)
     m_top = tl.arange(0, BC // S) == 0
@@ -458,7 +519,7 @@ def parallel_nsa_kernel_topk(
         else:
             nc_r = tl.where(m_row, (o_q + Q_OFFSET + 1) // BS, 0)
             NC_max = (t_last + Q_OFFSET + 1) // BS
-            b_m = tl.full([BQ * G], float('-inf'), dtype=tl.float32)
+            b_m = tl.full([BQ * G], float("-inf"), dtype=tl.float32)
             b_acc = tl.zeros([BQ * G], dtype=tl.float32)
             for i_c in range(0, NC_max, BC):
                 o_c = i_c + tl.arange(0, BC)
@@ -475,18 +536,28 @@ def parallel_nsa_kernel_topk(
                     m_c_load = o_c < TC_seq
                     o_c64 = o_c.to(tl.int64)
                     if SPLIT_K:
-                        b_k1 = tl.load(k_base + o_c64[:, None] * (H * K) + o_d1[None, :], mask=m_c_load[:, None], other=0.0)
-                        b_k2 = tl.load(k_base + o_c64[:, None] * (H * K) + o_d2[None, :], mask=m_c_load[:, None] & (o_d2[None, :] < K), other=0.0)
+                        b_k1 = tl.load(
+                            k_base + o_c64[:, None] * (H * K) + o_d1[None, :], mask=m_c_load[:, None], other=0.0
+                        )
+                        b_k2 = tl.load(
+                            k_base + o_c64[:, None] * (H * K) + o_d2[None, :],
+                            mask=m_c_load[:, None] & (o_d2[None, :] < K),
+                            other=0.0,
+                        )
                         b_s = tl.dot(b_q1, tl.trans(b_k1), tl.full((BQ * G, BC), 0, tl.float32))
                         b_s = tl.dot(b_q2, tl.trans(b_k2), b_s) * scale_log2
                     else:
-                        b_k = tl.load(k_base + o_c64[:, None] * (H * K) + o_d[None, :], mask=m_c_load[:, None] & (o_d[None, :] < K), other=0.0)
+                        b_k = tl.load(
+                            k_base + o_c64[:, None] * (H * K) + o_d[None, :],
+                            mask=m_c_load[:, None] & (o_d[None, :] < K),
+                            other=0.0,
+                        )
                         b_s = tl.dot(b_q, tl.trans(b_k)) * scale_log2
 
-                b_s = tl.where(o_c[None, :] < nc_r[:, None], b_s, float('-inf'))
+                b_s = tl.where(o_c[None, :] < nc_r[:, None], b_s, float("-inf"))
 
                 b_m, b_mp = tl.maximum(b_m, tl.max(b_s, 1)), b_m
-                b_mw = tl.where(b_m == float('-inf'), 0.0, b_m)
+                b_mw = tl.where(b_m == float("-inf"), 0.0, b_m)
                 b_r = exp2(b_mp - b_mw)
                 b_p = nsa_exp2(b_s - b_mw[:, None], EXP2_MODE)
                 b_acc = b_acc * b_r + tl.sum(b_p, 1)
@@ -524,16 +595,26 @@ def parallel_nsa_kernel_topk(
                     m_c_load = o_c < TC_seq
                     o_c64 = o_c.to(tl.int64)
                     if SPLIT_K:
-                        b_k1 = tl.load(k_base + o_c64[:, None] * (H * K) + o_d1[None, :], mask=m_c_load[:, None], other=0.0)
-                        b_k2 = tl.load(k_base + o_c64[:, None] * (H * K) + o_d2[None, :], mask=m_c_load[:, None] & (o_d2[None, :] < K), other=0.0)
+                        b_k1 = tl.load(
+                            k_base + o_c64[:, None] * (H * K) + o_d1[None, :], mask=m_c_load[:, None], other=0.0
+                        )
+                        b_k2 = tl.load(
+                            k_base + o_c64[:, None] * (H * K) + o_d2[None, :],
+                            mask=m_c_load[:, None] & (o_d2[None, :] < K),
+                            other=0.0,
+                        )
                         b_s2 = tl.dot(b_q1, tl.trans(b_k1), tl.full((BQ * G, BC), 0, tl.float32))
                         b_s2 = tl.dot(b_q2, tl.trans(b_k2), b_s2) * scale_log2
                     else:
-                        b_k = tl.load(k_base + o_c64[:, None] * (H * K) + o_d[None, :], mask=m_c_load[:, None] & (o_d[None, :] < K), other=0.0)
+                        b_k = tl.load(
+                            k_base + o_c64[:, None] * (H * K) + o_d[None, :],
+                            mask=m_c_load[:, None] & (o_d[None, :] < K),
+                            other=0.0,
+                        )
                         b_s2 = tl.dot(b_q, tl.trans(b_k)) * scale_log2
 
                 b_s3 = tl.reshape(b_s2, [BQ, G, BC])
-                b_s3 = tl.where(o_c[None, None, :] < ic_r[:, None, None], b_s3, float('-inf'))
+                b_s3 = tl.where(o_c[None, None, :] < ic_r[:, None, None], b_s3, float("-inf"))
                 p_sum = tl.sum(nsa_exp2(b_s3 - b_lse_3d[:, :, None], EXP2_MODE), 1)
                 forced = (o_c[None, :] == 0) | (o_c[None, :] == ic_r[:, None] - 1) | (o_c[None, :] == ic_r[:, None])
                 in_range = o_c[None, :] <= ic_r[:, None]
@@ -566,16 +647,26 @@ def parallel_nsa_kernel_topk(
                     m_c_load = o_c < TC_seq
                     o_c64 = o_c.to(tl.int64)
                     if SPLIT_K:
-                        b_k1 = tl.load(k_base + o_c64[:, None] * (H * K) + o_d1[None, :], mask=m_c_load[:, None], other=0.0)
-                        b_k2 = tl.load(k_base + o_c64[:, None] * (H * K) + o_d2[None, :], mask=m_c_load[:, None] & (o_d2[None, :] < K), other=0.0)
+                        b_k1 = tl.load(
+                            k_base + o_c64[:, None] * (H * K) + o_d1[None, :], mask=m_c_load[:, None], other=0.0
+                        )
+                        b_k2 = tl.load(
+                            k_base + o_c64[:, None] * (H * K) + o_d2[None, :],
+                            mask=m_c_load[:, None] & (o_d2[None, :] < K),
+                            other=0.0,
+                        )
                         b_s2 = tl.dot(b_q1, tl.trans(b_k1), tl.full((BQ * G, BC), 0, tl.float32))
                         b_s2 = tl.dot(b_q2, tl.trans(b_k2), b_s2) * scale_log2
                     else:
-                        b_k = tl.load(k_base + o_c64[:, None] * (H * K) + o_d[None, :], mask=m_c_load[:, None] & (o_d[None, :] < K), other=0.0)
+                        b_k = tl.load(
+                            k_base + o_c64[:, None] * (H * K) + o_d[None, :],
+                            mask=m_c_load[:, None] & (o_d[None, :] < K),
+                            other=0.0,
+                        )
                         b_s2 = tl.dot(b_q, tl.trans(b_k)) * scale_log2
 
                 b_s3 = tl.reshape(b_s2, [BQ, G, BC])
-                b_s3 = tl.where(o_c[None, None, :] < ic_r[:, None, None], b_s3, float('-inf'))
+                b_s3 = tl.where(o_c[None, None, :] < ic_r[:, None, None], b_s3, float("-inf"))
                 forced = (o_c[None, :] == 0) | (o_c[None, :] == ic_r[:, None] - 1) | (o_c[None, :] == ic_r[:, None])
                 b_p3 = tl.where(forced[:, None, :], 1.0, nsa_exp2(b_s3 - b_lse_3d[:, :, None], EXP2_MODE))
 
@@ -615,7 +706,7 @@ def parallel_nsa_topk(
 ) -> torch.LongTensor:
     B, TQ, HQ, K, H = *q.shape, k.shape[2]
     if scale is None:
-        scale = K ** -0.5
+        scale = K**-0.5
 
     assert k.shape[0] == q.shape[0] and k.shape[-1] == q.shape[-1], "The last dimension of k and q must match"
     assert lse is None or lse.shape == (B, TQ, HQ), "The shape of lse must be (B, TQ, HQ)"
@@ -633,32 +724,52 @@ def parallel_nsa_topk(
 
     if cu_seqlens_q is not None and _HAS_NATIVE_TOPK:
         if B != 1:
-            raise ValueError('Packed variable-length Top-K requires batch size one')
+            raise ValueError("Packed variable-length Top-K requires batch size one")
         bounds_q = cu_seqlens_q.tolist()
         bounds_k = cu_seqlens_k.tolist()
         if len(bounds_q) != len(bounds_k):
-            raise ValueError('Query and key sequence counts must match')
+            raise ValueError("Query and key sequence counts must match")
         selections = []
         k_start = 0
         for qa, qb, ka, kb in zip(bounds_q[:-1], bounds_q[1:], bounds_k[:-1], bounds_k[1:]):
             kc = triton.cdiv(kb - ka, block_size)
-            selections.append(parallel_nsa_topk(
-                q[:, qa:qb], k[:, k_start:k_start + kc], kb - ka,
-                lse[:, qa:qb] if lse is not None else None,
-                block_counts[:, qa:qb] if torch.is_tensor(block_counts) else block_counts, block_size, scale))
+            selections.append(
+                parallel_nsa_topk(
+                    q[:, qa:qb],
+                    k[:, k_start : k_start + kc],
+                    kb - ka,
+                    lse[:, qa:qb] if lse is not None else None,
+                    block_counts[:, qa:qb] if torch.is_tensor(block_counts) else block_counts,
+                    block_size,
+                    scale,
+                )
+            )
             k_start += kc
         if selections:
-            width = max(1, triton.next_power_of_2(
-                block_counts if isinstance(block_counts, int) else int(block_counts.max().item())))
-            selections = [torch.nn.functional.pad(x, (0, width - x.shape[-1]), value=-1)
-                          for x in selections]
+            width = max(
+                1,
+                triton.next_power_of_2(
+                    block_counts if isinstance(block_counts, int) else int(block_counts.max().item())
+                ),
+            )
+            selections = [torch.nn.functional.pad(x, (0, width - x.shape[-1]), value=-1) for x in selections]
             return torch.cat(selections, dim=1)
-        s = max(1, triton.next_power_of_2(block_counts if isinstance(block_counts, int) else (int(block_counts.max().item()) if block_counts.numel() else 0)))
+        s = max(
+            1,
+            triton.next_power_of_2(
+                block_counts
+                if isinstance(block_counts, int)
+                else (int(block_counts.max().item()) if block_counts.numel() else 0)
+            ),
+        )
         return torch.empty(B, TQ, H, s, dtype=torch.int32, device=q.device)
 
     # the number of selected blocks for each token
-    count_max = block_counts if isinstance(block_counts, int) else (
-        int(block_counts.max().item()) if block_counts.numel() else 0)
+    count_max = (
+        block_counts
+        if isinstance(block_counts, int)
+        else (int(block_counts.max().item()) if block_counts.numel() else 0)
+    )
     S = max(1, triton.next_power_of_2(count_max))
     if count_max <= 0 or TQ == 0:
         return torch.full((B, TQ, H, S), -1, dtype=torch.int32, device=q.device)
@@ -669,9 +780,7 @@ def parallel_nsa_topk(
     split_k = 128 < K <= 192
     BK = 192 if split_k else max(triton.next_power_of_2(K), 16)
     use_native_topk = (
-        _HAS_NATIVE_TOPK
-        and TC < 65535
-        and _env_flag('FLAG_ATTN_NSA_NATIVE_TOPK', 'FLA_NSA_NATIVE_TOPK', '1') != '0'
+        _HAS_NATIVE_TOPK and TC < 65535 and _env_flag("FLAG_ATTN_NSA_NATIVE_TOPK", "FLA_NSA_NATIVE_TOPK", "1") != "0"
     )
 
     # Fast B200 Two-Stage Top-K (Stage 1: pure tcgen05+TMA+WS score GEMM -> FP16 scores;
@@ -681,7 +790,7 @@ def parallel_nsa_topk(
         and use_native_topk
         and 1 <= TC <= 4096
         and TQ >= 1
-        and _env_flag('FLAG_ATTN_NSA_TWO_STAGE_TOPK', 'FLA_NSA_TWO_STAGE_TOPK', '1') != '0'
+        and _env_flag("FLAG_ATTN_NSA_TWO_STAGE_TOPK", "FLA_NSA_TWO_STAGE_TOPK", "1") != "0"
     )
     if use_two_stage:
         # GPU 1 B200 sweep: BC=32 for K=128/192; query TMA wins only at K<=128.
@@ -693,7 +802,7 @@ def parallel_nsa_topk(
         if use_tma:
             ensure_triton_allocator()
         # Keep score scratch below L2 capacity, including multi-batch workloads.
-        q_chunk_size = min(TQ, int(os.environ.get('FLAG_ATTN_NSA_TOPK_CHUNK', '16384')))
+        q_chunk_size = min(TQ, int(os.environ.get("FLAG_ATTN_NSA_TOPK_CHUNK", "16384")))
         q_chunk_size = min(q_chunk_size, max(BQ_s1, (128 * 1024 * 1024) // (2 * B * H * TC)))
         q_chunk_size = max(BQ_s1, q_chunk_size // BQ_s1 * BQ_s1)
         block_indices = torch.empty(B, TQ, H, S, dtype=torch.int32, device=q.device)
@@ -707,7 +816,7 @@ def parallel_nsa_topk(
             tq_c = q_end - q_start
             tc_chunk = min(TC, max(16, triton.cdiv((q_end - 1 + q_offset_base) // BS + 1, 16) * 16))
             tc_pad = max(S, triton.next_power_of_2(tc_chunk))
-            sc_c = scores_flat[:B * tq_c * H * tc_chunk].view(B, tq_c, H, tc_chunk)
+            sc_c = scores_flat[: B * tq_c * H * tc_chunk].view(B, tq_c, H, tc_chunk)
             ntq_c = triton.cdiv(tq_c, BQ_s1)
             grid_t = ntq_c
             parallel_nsa_topk_scores_kernel[(grid_t, B * H)](
@@ -734,8 +843,10 @@ def parallel_nsa_topk(
                 BQ=BQ_s1,
                 SPLIT_K=split_k,
                 USE_TMA=use_tma,
-                Q_TMA=(os.environ.get("FLAG_ATTN_NSA_TOPK_Q_TMA", "1" if K <= 128 else "0") == "1"
-                       and can_use_tma(q, max_block_dim=max(128 if split_k else BK, G, BQ_s1))),
+                Q_TMA=(
+                    os.environ.get("FLAG_ATTN_NSA_TOPK_Q_TMA", "1" if K <= 128 else "0") == "1"
+                    and can_use_tma(q, max_block_dim=max(128 if split_k else BK, G, BQ_s1))
+                ),
             )
             n_rows = B * tq_c * H
             rows_default = 4 if TC <= 128 else (2 if TC <= 512 else 1)
@@ -767,7 +878,15 @@ def parallel_nsa_topk(
     is_decode = (cu_seqlens_q is not cu_seqlens_k) or (cu_seqlens_q is None and TQ < TK)
     BQ = _select_topk_bq(G=G, TQ=TQ, BS=BS, is_decode=is_decode, use_native_topk=use_native_topk)
     if cu_seqlens_q is not None:
-        chunk_indices_q = prepare_chunk_indices(cu_seqlens_q, BQ) if BQ > 1 else (token_indices if token_indices is not None else (token_indices if token_indices is not None else prepare_token_indices(cu_seqlens_q)))
+        chunk_indices_q = (
+            prepare_chunk_indices(cu_seqlens_q, BQ)
+            if BQ > 1
+            else (
+                token_indices
+                if token_indices is not None
+                else (token_indices if token_indices is not None else prepare_token_indices(cu_seqlens_q))
+            )
+        )
         NTQ = len(chunk_indices_q)
     else:
         chunk_indices_q = None

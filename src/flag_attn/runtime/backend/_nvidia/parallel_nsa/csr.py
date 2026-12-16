@@ -13,15 +13,17 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_attn.parallel_nsa.index import prepare_chunk_offsets, prepare_lens, prepare_token_indices
+from flag_attn.parallel_nsa.index import prepare_chunk_offsets
 from flag_attn.parallel_nsa.utils import tensor_cache
 
 
-@triton.heuristics({
-    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
-    'USE_BLOCK_COUNTS': lambda args: isinstance(args['block_counts'], torch.Tensor),
-})
-@triton.jit(do_not_specialize=['T', 'N', 'TC'])
+@triton.heuristics(
+    {
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+        "USE_BLOCK_COUNTS": lambda args: isinstance(args["block_counts"], torch.Tensor),
+    }
+)
+@triton.jit(do_not_specialize=["T", "N", "TC"])
 def prepare_block_csr_kernel(
     block_indices,
     block_counts,
@@ -79,15 +81,18 @@ def prepare_block_csr_kernel(
     if COUNT_ONLY:
         if HIST_BINS > 0 and not IS_VARLEN:
             # Combine duplicate block selections inside each CTA before global atomics.
-            counts = tl.histogram(tl.reshape(b_i.to(tl.int32), [BT * S]), HIST_BINS,
-                                  mask=tl.reshape(b_m, [BT * S]))
+            counts = tl.histogram(tl.reshape(b_i.to(tl.int32), [BT * S]), HIST_BINS, mask=tl.reshape(b_m, [BT * S]))
             bins = tl.arange(0, HIST_BINS)
             if TILE_CURSOR:
                 # A private histogram row per query tile removes inter-CTA contention.
                 tl.store(cursor + (i_bh * tl.cdiv(T, BT) + i_t) * HIST_BINS + bins, counts)
             else:
-                tl.atomic_add(csr_offsets + (i_b * H + i_h) * TC + bins + 1, counts,
-                              mask=(bins < TC) & (counts > 0), sem="relaxed")
+                tl.atomic_add(
+                    csr_offsets + (i_b * H + i_h) * TC + bins + 1,
+                    counts,
+                    mask=(bins < TC) & (counts > 0),
+                    sem="relaxed",
+                )
         else:
             tl.atomic_add(csr_offsets + block_id + 1, 1, mask=b_m, sem="relaxed")
     else:
@@ -95,7 +100,9 @@ def prepare_block_csr_kernel(
             counter = (i_bh * tl.cdiv(T, BT) + i_t) * HIST_BINS + b_i
         else:
             counter = block_id
-        dst = tl.load(csr_offsets + block_id, mask=b_m, other=0).to(tl.int64) + tl.atomic_add(cursor + counter, 1, mask=b_m, sem="relaxed")
+        dst = tl.load(csr_offsets + block_id, mask=b_m, other=0).to(tl.int64) + tl.atomic_add(
+            cursor + counter, 1, mask=b_m, sem="relaxed"
+        )
         b_q = tl.broadcast_to((i_b * T + o_t)[:, None], (BT, S))
         tl.store(csr_indices + dst, b_q.to(csr_indices.dtype.element_ty), mask=b_m)
 
@@ -170,14 +177,16 @@ def prepare_block_csr(
     chunk_offsets = prepare_chunk_offsets(cu_seqlens, block_size) if cu_seqlens is not None else None
 
     workspace = block_indices.new_zeros(2 * NB + 1, dtype=torch.int32)
-    csr_offsets = workspace[:NB + 1]
-    cursor = workspace[NB + 1:]
+    csr_offsets = workspace[: NB + 1]
+    cursor = workspace[NB + 1 :]
     csr_indices = block_indices.new_empty(B * T * H * S, dtype=torch.int32)
 
     BT = 256 if T >= 8192 and S <= 16 else max(1, min(128, triton.next_power_of_2(max(1, 2048 // S))))
     grid = (triton.cdiv(T, BT), B * H)
     tile_cursor = (
-        cu_seqlens is None and T >= 8192 and num_blocks <= 2048
+        cu_seqlens is None
+        and T >= 8192
+        and num_blocks <= 2048
         and B * H * grid[0] * triton.next_power_of_2(num_blocks) <= 16 * 1024 * 1024
     )
     if tile_cursor:
@@ -220,7 +229,7 @@ def prepare_block_csr(
         prefixes = cursor.cumsum(1, dtype=torch.int32)
         csr_offsets[1:] = prefixes[:, -1, :num_blocks].reshape(-1)
         prefixes -= cursor
-        kwargs['cursor'] = prefixes
+        kwargs["cursor"] = prefixes
     csr_offsets.cumsum_(0)
     prepare_block_csr_kernel[grid](**kwargs, COUNT_ONLY=False, num_warps=4)
     return csr_indices, csr_offsets
