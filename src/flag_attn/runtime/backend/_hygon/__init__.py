@@ -51,6 +51,8 @@ _OPERATOR_EXPORTS = {
     "chunk_gla": (".FLA.gla", "chunk_gla"),
     "chunk_log_linear_attn": (".FLA.log_linear_attn", "chunk_log_linear_attn"),
     "log_linear_attn": (".FLA.log_linear_attn", "log_linear_attn"),
+    "forgetting_attention_fwd_config": (".forgetting_attention.parallel", "get_fwd_config"),
+    "parallel_forgetting_attn": (".forgetting_attention", "parallel_forgetting_attn"),
     "fused_attnres": (".FLA.attnres", "fused_attnres"),
     "minimax_m3_index_decode": (".msa", "minimax_m3_index_decode"),
     "minimax_m3_index_decode_score": (".msa", "minimax_m3_index_decode_score"),

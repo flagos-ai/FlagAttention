@@ -413,3 +413,16 @@ parallel_parallax_bwd_kernel_dkv:
 - {META: {BK: 256, BS: 128}, num_warps: 4, num_stages: 2}
 - {META: {BK: 256, BS: 128}, num_warps: 8, num_stages: 1}
 - {META: {BK: 256, BS: 128}, num_warps: 8, num_stages: 2}
+
+_forgetting_attention_fwd:
+  - META: {BLOCK_M: 64, BLOCK_N: 32}
+    num_warps: 4
+    num_stages: 1
+_forgetting_attention_decode:
+  - META: {BLOCK_N: 128}
+    num_warps: 4
+    num_stages: 1
+_forgetting_attention_search:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
