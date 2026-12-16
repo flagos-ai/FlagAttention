@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Heuristics keyed by operation. Add per-device overrides only after measuring
-# them on the corresponding Hygon device.
+# AttnRes policy keyed by operation. The default preserves the current Hygon
+# threshold; add per-device overrides only after measuring them.
 HEURISTICS_CONFIGS = {
     "fused_attnres": {
         "default": {"join_reductions_max_rows": 1024},
@@ -25,19 +25,16 @@ HEURISTICS_CONFIGS = {
             "auto_split_min_k_blocks": 8,
             "auto_split_min_blocks_per_split": 32,
             "auto_split_max_splits": 64,
+            "large_grid_rows": 1024,
+            "single_split_max_k": 128,
+            "extra_split_min_k": 512,
+            "dense_splits": 4,
+            "dense_max_splits": 8,
+            # (query tile, KV tile, waves)
+            "dense_tile": (32, 64, 4),
+            "dense_large_tile": (32, 64, 2),
+            "flagtree_large_tile": (16, 32, 1),
         },
         "by_sm_count": {},
     },
 }
-
-
-def get_heuristics_config(op_name: str) -> dict:
-    """Return the operation heuristics selected for the active Hygon device."""
-    from flag_attn.runtime.backend._hygon.device_info import get_device_info
-
-    op_heuristics = HEURISTICS_CONFIGS.get(op_name, {})
-    defaults = op_heuristics.get("default", {})
-    device_overrides = op_heuristics.get("by_sm_count", {}).get(
-        get_device_info().sm_count, {}
-    )
-    return {**defaults, **device_overrides}

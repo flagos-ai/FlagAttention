@@ -12,10 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hygon backend implementation of Inkling FA4 relative attention."""
-
-from flag_attn.runtime.backend._hygon.inkling_fa4.inkling_fa4 import (
-    inkling_fa4_rel_attention,
-)
+from .inkling_fa4 import inkling_fa4_rel_attention
 
 __all__ = ["inkling_fa4_rel_attention"]
