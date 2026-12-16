@@ -19,7 +19,10 @@ from __future__ import annotations
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "chunk_gdn2": (".FLA.gdn2", "chunk_gdn2"),
+    "fused_attnres": (".FLA.attnres", "fused_attnres"),
     "diffkv_attention": (".diffkv.diffkv_attention", "diffkv_attention"),
+    "chunk_gla": (".FLA.gated_linear_attention", "chunk_gla"),
     "chunk_gated_delta_rule": (".FLA.gated_delta_rule", "chunk_gated_delta_rule"),
     "fused_recurrent_gated_delta_rule_fwd": (
         ".FLA.gated_delta_rule",
@@ -53,13 +56,15 @@ _OPERATOR_EXPORTS = {
         "parallel_wall_attn",
     ),
     "log_linear_attn": (
-        ".FLA.log_linear_attn.chunk",
+        ".FLA.log_linear_attn.log_linear_attn",
         "log_linear_attn",
     ),
     "chunk_log_linear_attn": (
-        ".FLA.log_linear_attn.chunk",
+        ".FLA.log_linear_attn.log_linear_attn",
         "chunk_log_linear_attn",
     ),
+    "chunk_gka": (".FLA.gka", "chunk_gka"),
+    "fused_recurrent_gka": (".FLA.gka", "fused_recurrent_gka"),
 }
 
 

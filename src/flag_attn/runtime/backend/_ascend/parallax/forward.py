@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ._utils import _launch_on_device
+
 from flag_attn.FLA.index import prepare_chunk_indices
 from ._utils import supports_staged
 
@@ -170,7 +172,8 @@ def parallax_forward(
     scale: float,
     cu_seqlens: torch.Tensor | None = None,
     window_size_left: int = -1,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    *, save_state: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Compute Parallax attention and return its saved forward state.
 
     Dense inputs use ``[B, T, H, D]``. Packed inputs use ``B == 1`` and
@@ -209,6 +212,13 @@ def parallax_forward(
     q, r, k, v = (tensor.contiguous() for tensor in (q, r, k, v))
     if cu_seqlens is not None:
         cu_seqlens = cu_seqlens.contiguous()
+
+    if not save_state and cu_seqlens is None and window_size_left < 0:
+        from .inference_forward import inference_forward
+
+        inferred = inference_forward(q, r, k, v, float(scale))
+        if inferred is not None:
+            return inferred, None, None, None, None
 
     if (
         cu_seqlens is None
@@ -267,29 +277,9 @@ def parallax_forward(
         chunk_indices = prepare_chunk_indices(cu_seqlens, block_t)
         query_tiles = chunk_indices.shape[0]
 
-    _parallax_forward_kernel[(query_tiles, batch * hq)](
-        q,
-        r,
-        k,
-        v,
-        output,
-        barv,
-        d1,
-        bart,
-        m,
-        float(scale),
-        cu_seqlens,
-        chunk_indices,
-        time,
-        HQ=hq,
-        H=h,
-        G=group_size,
-        D=dim,
-        BD=block_d,
-        BT=block_t,
-        BS=block_s,
-        WINDOW_SIZE_LEFT=window_size_left,
-        IS_VARLEN=cu_seqlens is not None,
+    _launch_on_device(
+        _parallax_forward_kernel, (query_tiles, batch * hq),
+        (q, r, k, v, output, barv, d1, bart, m, float(scale), cu_seqlens, chunk_indices, time, hq, h, group_size, dim, block_d, block_t, block_s, window_size_left, cu_seqlens is not None,),
         num_warps=4,
         num_stages=1,
     )

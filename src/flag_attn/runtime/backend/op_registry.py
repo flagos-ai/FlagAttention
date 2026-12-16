@@ -15,6 +15,7 @@ from functools import lru_cache
 import os
 from importlib import import_module
 from importlib.util import resolve_name
+import os
 
 
 @lru_cache(maxsize=None)
@@ -56,6 +57,7 @@ def resolve_operator(
     public facade that would recursively resolve the same operator. Stage
     facades resolve each primitive separately, preserving their controls.
     Unknown symbols and dependency errors in declared overrides propagate.
+    FLAG_ATTN_FORCE_GENERIC=1 disables overrides for portable-kernel validation.
     """
     if os.environ.get("FLAG_ATTN_FORCE_GENERIC", "0") == "1":
         vendor = "generic"

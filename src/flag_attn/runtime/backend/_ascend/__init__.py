@@ -4,6 +4,8 @@
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "infllmv2_attention": (".infllmv2", "infllmv2_attention"),
+    "infllmv2_decode": (".infllmv2", "infllmv2_decode"),
     "SPARSE_BLOCK_SIZE": (".msa", "SPARSE_BLOCK_SIZE"),
     "minimax_m3_index_score": (".msa", "minimax_m3_index_score"),
     "minimax_m3_index_topk": (".msa", "minimax_m3_index_topk"),
@@ -24,8 +26,14 @@ _OPERATOR_EXPORTS = {
     "chunk_gdn2": (".gdn2", "chunk_gdn2"),
     "diffkv_attention": (".diffkv.api", "diffkv_attention"),
     "inkling_fa4_rel_attention": (".inkling_fa4.api", "inkling_fa4_rel_attention"),
+    "log_linear_attn": (".FLA.log_linear_attn.chunk", "log_linear_attn"),
+    "chunk_log_linear_attn": (".FLA.log_linear_attn.chunk", "chunk_log_linear_attn"),
     "parallel_moba": (".FLA.moba.parallel", "parallel_moba"),
+    "parallel_forgetting_attn": (".forgetting_attention", "parallel_forgetting_attn"),
+    "forgetting_attention_fwd_config": (".forgetting_attention", "get_fwd_config"),
     "chunk_gla": (".FLA.gated_linear_attention.api", "chunk_gla"),
+    "chunk_gka": (".gka.chunk", "chunk_gka"),
+    "fused_recurrent_gka": (".gka.fused_recurrent", "fused_recurrent_gka"),
     "parallel_parallax": (".parallax", "parallel_parallax"),
     "parallax_decode": (".parallax", "parallax_decode"),
     "parallax_attn_with_kvcache": (".parallax", "parallax_attn_with_kvcache"),

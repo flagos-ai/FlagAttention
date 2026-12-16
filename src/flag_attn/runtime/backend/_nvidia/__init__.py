@@ -17,6 +17,13 @@
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "infllmv2_stage1": (".infllmv2", "stage1"),
+    "infllmv2_select_blocks": (".infllmv2", "select_blocks"),
+    "infllmv2_sparse_attention": (".infllmv2", "sparse_attention"),
+    "infllmv2_dense_packed": (".infllmv2", "_dense_packed"),
+    "parallel_parallax": (".parallax", "parallel_parallax"),
+    "parallax_decode": (".parallax", "parallax_decode"),
+    "parallax_attn_with_kvcache": (".parallax", "parallax_attn_with_kvcache"),
     "parallel_forgetting_attn": (".hopper.forgetting.dispatch", "parallel_forgetting_attn"),
     "prepare_forgetting_attention": (".hopper.forgetting.dispatch", "prepare_forgetting_attention"),
     "forgetting_attention_fwd_config": (".forgetting.config", "get_fwd_config"),
@@ -38,6 +45,8 @@ _OPERATOR_EXPORTS = {
         )
     },
     "chunk_gdn2": (".gdn2.chunk", "chunk_gdn2"),
+    "chunk_gka": (".gka.chunk", "chunk_gka"),
+    "fused_recurrent_gka": (".gka.fused_recurrent", "fused_recurrent_gka"),
     "minimax_m3_index_topk": (".minimax_sparse_attention.index_topk", "minimax_m3_index_topk"),
     "minimax_m3_index_score": (".minimax_sparse_attention.index_topk", "minimax_m3_index_score"),
     "minimax_m3_index_decode_score": (".minimax_sparse_attention.index_topk", "minimax_m3_index_decode_score"),

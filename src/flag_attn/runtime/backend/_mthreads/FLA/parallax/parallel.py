@@ -42,6 +42,7 @@ def parallel_parallax_fwd_kernel(
     WINDOW_SIZE_LEFT: tl.constexpr,
     FULL_TILES: tl.constexpr,
     LONG_CONTEXT: tl.constexpr,
+    INDEX_32: tl.constexpr,
 ):
     HQ: tl.constexpr = HEAD_SHAPE[0]
     H: tl.constexpr = HEAD_SHAPE[1]
@@ -52,28 +53,28 @@ def parallel_parallax_fwd_kernel(
     BS: tl.constexpr = BT
     IS_VARLEN: tl.constexpr = varlen is not None
     SAVE_STATS: tl.constexpr = stats is not None
+    index_type: tl.constexpr = tl.int32 if INDEX_32 else tl.int64
     if LONG_CONTEXT:
         # Schedule the longest causal tiles first, across all heads in each wave.
         i_bh = tl.program_id(0)
-        i_t = (tl.num_programs(1) - 1 - tl.program_id(1)).to(tl.int64)
+        i_t = (tl.num_programs(1) - 1 - tl.program_id(1)).to(index_type)
     else:
-        i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1)
+        i_t, i_bh = tl.program_id(0).to(index_type), tl.program_id(1)
     i_b, i_hq = i_bh // HQ, i_bh % HQ
     i_h = i_hq // G
 
     if IS_VARLEN:
         cu_seqlens, chunk_indices = varlen
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(index_type)
+        bos, eos = tl.load(cu_seqlens + i_n).to(index_type), tl.load(cu_seqlens + i_n + 1).to(index_type)
         T = eos - bos
     else:
-        bos = (i_b * T).to(tl.int64)
+        bos = i_b.to(index_type) * T
     RCP_LN2: tl.constexpr = 1.4426950216
 
     row_offset = i_t * BT
     row_indices = row_offset + tl.arange(0, BT)
     row_mask = FULL_TILES | (row_indices[:, None] < T)
-    NUM_TOTAL_BLOCKS = tl.cdiv(tl.minimum(T, row_offset + BT), BS)
     NUM_SAFE_BLOCKS = tl.minimum(row_offset, T) // BS
 
     # SWA col-block boundaries. WINDOW_SIZE_LEFT < 0 disables SWA.
@@ -89,7 +90,6 @@ def parallel_parallax_fwd_kernel(
         SAFE_LEFT_START = 0
     LEFT_BORDER_END = tl.minimum(SAFE_LEFT_START, NUM_SAFE_BLOCKS)
     SAFE_MIDDLE_START = tl.maximum(FIRST_COL_BLOCK, SAFE_LEFT_START)
-    RIGHT_BORDER_START = tl.maximum(FIRST_COL_BLOCK, NUM_SAFE_BLOCKS)
 
     o_k = tl.arange(0, BK)
     m_k = o_k < K
@@ -115,7 +115,7 @@ def parallel_parallax_fwd_kernel(
 
     # Phase 0: left-border blocks (SWA only). Window mask only.
     for col_block_id in range(FIRST_COL_BLOCK, LEFT_BORDER_END):
-        col_indices = col_block_id.to(tl.int64) * BS + tl.arange(0, BS)
+        col_indices = col_block_id.to(index_type) * BS + tl.arange(0, BS)
         m_kv = (FULL_TILES | (col_indices[:, None] < T)) & m_k[None, :]
         p_k = k + (bos * H + i_h) * K + col_indices[:, None] * (H * K) + o_k[None, :]
         p_v = v + (bos * H + i_h) * K + col_indices[:, None] * (H * K) + o_k[None, :]
@@ -146,7 +146,7 @@ def parallel_parallax_fwd_kernel(
 
     # Phase A: safe blocks (no mask).
     for _safe in range(SAFE_MIDDLE_START, NUM_SAFE_BLOCKS):
-        o_kv = _safe.to(tl.int64) * BS + tl.arange(0, BS)
+        o_kv = _safe.to(index_type) * BS + tl.arange(0, BS)
         m_kv = (FULL_TILES | (o_kv[:, None] < T)) & m_k[None, :]
         p_k = k + (bos * H + i_h) * K + o_kv[:, None] * (H * K) + o_k[None, :]
         p_v = v + (bos * H + i_h) * K + o_kv[:, None] * (H * K) + o_k[None, :]
@@ -171,41 +171,39 @@ def parallel_parallax_fwd_kernel(
         Rv_acc = tl.dot(wr.to(b_v.dtype), b_v, out_dtype=tl.float32, acc=Rv_acc)
         m_acc = m_new
 
-    # Phase B: right-border blocks (causal + boundary + window mask).
-    for col_block_id in range(RIGHT_BORDER_START, NUM_TOTAL_BLOCKS):
-        col_indices = col_block_id.to(tl.int64) * BS + tl.arange(0, BS)
-        m_kv = (FULL_TILES | (col_indices[:, None] < T)) & m_k[None, :]
-        p_k = k + (bos * H + i_h) * K + col_indices[:, None] * (H * K) + o_k[None, :]
-        p_v = v + (bos * H + i_h) * K + col_indices[:, None] * (H * K) + o_k[None, :]
-        b_k = tl.load(p_k, mask=m_kv, other=0.0)
-        b_v = tl.load(p_v, mask=m_kv, other=0.0)
-        if WINDOW_SIZE_LEFT >= 0:
-            mask = (
-                (row_indices[:, None] >= col_indices[None, :])
-                & (col_indices[None, :] >= row_indices[:, None] - WINDOW_SIZE_LEFT + 1)
-                & row_mask
-                & (FULL_TILES | (col_indices[None, :] < T))
-            )
-        else:
-            mask = (row_indices[:, None] >= col_indices[None, :]) & row_mask & (FULL_TILES | (col_indices[None, :] < T))
-        qk = tl.dot(b_q, tl.trans(b_k), out_dtype=tl.float32) * scale_log2
-        qk = tl.where(mask, qk, -float("inf"))
-        if LONG_CONTEXT:
-            rk = tl.dot(b_r, tl.trans(b_k), out_dtype=tl.float32)
-        m_new = tl.maximum(m_acc, tl.max(qk, axis=1, keep_dims=True))
-        safe_m = tl.where(m_new == -float("inf"), 0.0, m_new)
-        alpha = exp2(m_acc - safe_m)
-        w = exp2(qk - safe_m)
-        d1_acc = alpha * d1_acc + tl.sum(w, axis=1, keep_dims=True)
-        barv_acc = alpha * barv_acc
-        barv_acc = tl.dot(w.to(b_v.dtype), b_v, out_dtype=tl.float32, acc=barv_acc)
-        if not LONG_CONTEXT:
-            rk = tl.dot(b_r, tl.trans(b_k), out_dtype=tl.float32)
-        wr = w * rk
-        d2_acc = alpha * d2_acc + tl.sum(wr, axis=1, keep_dims=True)
-        Rv_acc = alpha * Rv_acc
-        Rv_acc = tl.dot(wr.to(b_v.dtype), b_v, out_dtype=tl.float32, acc=Rv_acc)
-        m_acc = m_new
+    # The diagonal key tile shares its token indices with the query tile (BS == BT).
+    col_indices = row_indices
+    p_k = k + (bos * H + i_h) * K + col_indices[:, None] * (H * K) + o_k[None, :]
+    p_v = v + (bos * H + i_h) * K + col_indices[:, None] * (H * K) + o_k[None, :]
+    b_k = tl.load(p_k, mask=m_qk, other=0.0)
+    b_v = tl.load(p_v, mask=m_qk, other=0.0)
+    if WINDOW_SIZE_LEFT >= 0:
+        mask = (
+            (row_indices[:, None] >= col_indices[None, :])
+            & (col_indices[None, :] >= row_indices[:, None] - WINDOW_SIZE_LEFT + 1)
+            & row_mask
+            & (FULL_TILES | (col_indices[None, :] < T))
+        )
+    else:
+        mask = (row_indices[:, None] >= col_indices[None, :]) & row_mask & (FULL_TILES | (col_indices[None, :] < T))
+    qk = tl.dot(b_q, tl.trans(b_k), out_dtype=tl.float32) * scale_log2
+    qk = tl.where(mask, qk, -float("inf"))
+    if LONG_CONTEXT:
+        rk = tl.dot(b_r, tl.trans(b_k), out_dtype=tl.float32)
+    m_new = tl.maximum(m_acc, tl.max(qk, axis=1, keep_dims=True))
+    safe_m = tl.where(m_new == -float("inf"), 0.0, m_new)
+    alpha = exp2(m_acc - safe_m)
+    w = exp2(qk - safe_m)
+    d1_acc = alpha * d1_acc + tl.sum(w, axis=1, keep_dims=True)
+    barv_acc = alpha * barv_acc
+    barv_acc = tl.dot(w.to(b_v.dtype), b_v, out_dtype=tl.float32, acc=barv_acc)
+    if not LONG_CONTEXT:
+        rk = tl.dot(b_r, tl.trans(b_k), out_dtype=tl.float32)
+    wr = w * rk
+    d2_acc = alpha * d2_acc + tl.sum(wr, axis=1, keep_dims=True)
+    Rv_acc = alpha * Rv_acc
+    Rv_acc = tl.dot(wr.to(b_v.dtype), b_v, out_dtype=tl.float32, acc=Rv_acc)
+    m_acc = m_new
 
     inv_d1 = tl.where(row_mask, 1.0 / d1_acc, 0.0)
     b_barv = barv_acc * inv_d1
@@ -253,7 +251,7 @@ def parallel_parallax_bwd_kernel_preprocess(
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
     else:
-        bos = (i_b * T).to(tl.int64)
+        bos = i_b * total_t
 
     row_offset = i_t * BP
     o_t = row_offset + tl.arange(0, BP)
@@ -340,7 +338,7 @@ def parallel_parallax_bwd_kernel_dqr(
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
     else:
-        bos = (i_b * T).to(tl.int64)
+        bos = i_b * total_t
     stats += i_bh.to(tl.int64) * 5 * total_t + (bos if IS_VARLEN else 0)
     RCP_LN2: tl.constexpr = 1.4426950216
 
@@ -509,7 +507,7 @@ def parallel_parallax_bwd_kernel_dkv(
         bos, eos = (tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64))
         T = eos - bos
     else:
-        bos = (i_b * T).to(tl.int64)
+        bos = i_b * total_t
     stats += i_bh.to(tl.int64) * 5 * total_t + (bos if IS_VARLEN else 0)
     RCP_LN2: tl.constexpr = 1.4426950216
     col_offset = i_t * BS
@@ -675,7 +673,11 @@ def _block_t(head_dim: int) -> int:
 
 
 @lru_cache(maxsize=None)
-def _long_context_options(target):
+def _long_context_options(device):
+    # The caller has already selected the tensor's device.
+    driver = getattr(triton.runtime.driver, "active", None)
+    get_target = getattr(driver, "get_current_target", None)
+    target = get_target() if get_target is not None else None
     if getattr(target, "arch", None) != 31:
         return {}
     make_backend = getattr(triton.compiler, "make_backend", None)
@@ -693,31 +695,39 @@ def _long_context_options(target):
     return kwargs
 
 
+@lru_cache(maxsize=128)
+def _fwd_launch_config(device, shape, heads, packed_tiles, window, save_stats):
+    batch, length, query_heads, dim = shape
+    block_t = _block_t(dim)
+    packed = packed_tiles is not None
+    num_tiles = packed_tiles if packed else triton.cdiv(length, block_t)
+    options = {}
+    if not (save_stats or packed) and window < 0 and dim in (64, 128) and length >= block_t and num_tiles <= 65535:
+        options = _long_context_options(device)
+    long_context = bool(options)
+    grid = (batch * query_heads, num_tiles) if long_context else (num_tiles, batch * query_heads)
+    return grid, {
+        "HEAD_SHAPE": (query_heads, heads, dim),
+        "BLOCK_SHAPE": (block_t, triton.next_power_of_2(dim)),
+        "LONG_CONTEXT": long_context,
+        "INDEX_32": not packed and window < 2**31 and batch * length * query_heads * dim < 2**31,
+        "WINDOW_SIZE_LEFT": window,
+        "FULL_TILES": not packed and length % block_t == 0,
+        "num_warps": 4 if dim > 128 else 8,
+        "num_stages": 1,
+        **options,
+    }
+
+
 def parallel_parallax_fwd(q, r, k, v, scale, cu_seqlens=None, chunk_indices=None, window_size_left=-1, save_stats=True):
     """Return output and FP32 statistics for dense or packed causal attention."""
-    B, T, HQ, K = q.shape
+    shape = q.shape
+    B, T, HQ, K = shape
     H = k.shape[2]
-    BT = _block_t(K)
-    BK = triton.next_power_of_2(K)
     if cu_seqlens is not None and chunk_indices is None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    num_tiles = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
-    options = {}
-    # Keep the tile count within the grid Y limit after swapping axes.
-    if (
-        not save_stats
-        and cu_seqlens is None
-        and window_size_left < 0
-        and K == 128
-        and T >= 1024
-        and num_tiles <= 65535
-    ):
-        driver = getattr(triton.runtime.driver, "active", None)
-        get_target = getattr(driver, "get_current_target", None)
-        if get_target is not None:
-            options = _long_context_options(get_target())
-    long_context = bool(options)
-    grid = (B * HQ, num_tiles) if long_context else (num_tiles, B * HQ)
+        chunk_indices = prepare_chunk_indices(cu_seqlens, _block_t(K))
+    packed_tiles = len(chunk_indices) if cu_seqlens is not None else None
+    grid, config = _fwd_launch_config(q.device, shape, H, packed_tiles, window_size_left, save_stats)
     o = torch.empty_like(q)
     if save_stats:
         barv = torch.empty_like(q)
@@ -728,14 +738,7 @@ def parallel_parallax_fwd(q, r, k, v, scale, cu_seqlens=None, chunk_indices=None
     varlen = (cu_seqlens, chunk_indices) if cu_seqlens is not None else None
     parallel_parallax_fwd_kernel[grid](
         q, r, k, v, o, stats, scale, varlen, T,
-        HEAD_SHAPE=(HQ, H, K),
-        BLOCK_SHAPE=(BT, BK),
-        LONG_CONTEXT=long_context,
-        WINDOW_SIZE_LEFT=window_size_left,
-        FULL_TILES=cu_seqlens is None and T % BT == 0,
-        num_warps=4 if K > 128 else 8,
-        num_stages=1,
-        **options,
+        **config,
     )
     return (o, *stats) if save_stats else (o, None, None, None, None)
 
@@ -786,32 +789,34 @@ def parallel_parallax_bwd(
 
 
 def _validate_parallel_parallax_inputs(q, r, k, v, window_size, cu_seqlens):
-    tensors = {"q": q, "r": r, "k": k, "v": v}
-    for name, tensor in tensors.items():
+    for name, tensor in (("q", q), ("r", r), ("k", k), ("v", v)):
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
         if tensor.ndim != 4:
             raise ValueError(f"{name} must have shape [B, T, H, D], got {tuple(tensor.shape)}")
-        if tensor.device.type != "musa":
-            raise ValueError(f"{name} must be a MUSA tensor, got device={tensor.device}")
 
-    if r.shape != q.shape:
-        raise ValueError(f"r shape {tuple(r.shape)} must match q shape {tuple(q.shape)}")
-    if v.shape != k.shape:
-        raise ValueError(f"v shape {tuple(v.shape)} must match k shape {tuple(k.shape)}")
-    if any(tensor.device != q.device for tensor in (r, k, v)):
+    device = q.device
+    if device.type != "musa":
+        raise ValueError(f"q must be a MUSA tensor, got device={device}")
+    if not (device == r.device == k.device == v.device):
         raise ValueError("q, r, k, and v must be on the same MUSA device")
-    if any(tensor.dtype != q.dtype for tensor in (r, k, v)):
+    dtype = q.dtype
+    if not (dtype == r.dtype == k.dtype == v.dtype):
         raise TypeError("q, r, k, and v must have the same dtype")
-    if q.dtype not in (torch.bfloat16, torch.float16):
-        raise TypeError(f"parallel_parallax requires bf16 or fp16 inputs, got q.dtype={q.dtype}")
+    if dtype not in (torch.bfloat16, torch.float16):
+        raise TypeError(f"parallel_parallax requires bf16 or fp16 inputs, got q.dtype={dtype}")
 
-    B, T, HQ, K = q.shape
-    if k.shape[0] != B or k.shape[1] != T or k.shape[3] != K:
+    q_shape, k_shape = q.shape, k.shape
+    if r.shape != q_shape:
+        raise ValueError(f"r shape {tuple(r.shape)} must match q shape {tuple(q_shape)}")
+    if v.shape != k_shape:
+        raise ValueError(f"v shape {tuple(v.shape)} must match k shape {tuple(k_shape)}")
+    B, T, HQ, K = q_shape
+    Bk, Tk, H, Kk = k_shape
+    if Bk != B or Tk != T or Kk != K:
         raise ValueError(
-            f"k/v shape {tuple(k.shape)} is incompatible with q/r shape {tuple(q.shape)}; B, T, and D must match"
+            f"k/v shape {tuple(k_shape)} is incompatible with q/r shape {tuple(q_shape)}; B, T, and D must match"
         )
-    H = k.shape[2]
     if T <= 0 or H <= 0 or HQ <= 0:
         raise ValueError("sequence length and query/KV head counts must be positive")
     if HQ % H != 0:
@@ -837,12 +842,10 @@ def _validate_parallel_parallax_inputs(q, r, k, v, window_size, cu_seqlens):
             raise ValueError("cu_seqlens must be on the same MUSA device as q")
 
 
-@input_guard
 def _parallel_parallax_inference(q, r, k, v, scale, window_size_left, cu_seqlens):
-    # Inference needs the same online moments for the output, but has no
-    # consumer for saved backward statistics or their global stores.
     return parallel_parallax_fwd(
-        q, r, k, v, scale, cu_seqlens=cu_seqlens,
+        q.contiguous(), r.contiguous(), k.contiguous(), v.contiguous(), scale,
+        cu_seqlens=cu_seqlens.contiguous() if cu_seqlens is not None else None,
         window_size_left=window_size_left, save_stats=False,
     )[0]
 
@@ -946,5 +949,8 @@ def parallel_parallax(
     # matching FLA's `window_size=W` semantics exactly (no off-by-one).
     window_size_left = -1 if window_size is None else window_size
     if not torch.is_grad_enabled() or not any(t.requires_grad for t in (q, r, k, v)):
+        if torch.musa.current_device() != q.device.index:
+            with torch.musa.device(q.device):
+                return _parallel_parallax_inference(q, r, k, v, float(scale), window_size_left, cu_seqlens)
         return _parallel_parallax_inference(q, r, k, v, float(scale), window_size_left, cu_seqlens)
     return ParallaxFunction.apply(q, r, k, v, float(scale), window_size_left, cu_seqlens)

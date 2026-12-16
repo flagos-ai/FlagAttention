@@ -33,6 +33,10 @@ error = _Error()
 
 
 _OPERATOR_EXPORTS = {
+    "parallel_parallax": (".FLA.parallax.parallel", "parallel_parallax"),
+    "parallax_decode": (".FLA.parallax.decode", "parallax_decode"),
+    "parallax_attn_with_kvcache": (".FLA.parallax.decode", "parallax_attn_with_kvcache"),
+    "chunk_gdn2": (".FLA.gdn2", "chunk_gdn2"),
     "sage_attention": (".sageattention.attn_qk_int8_per_block", "forward"),
     "sage_attention_forward": (".sageattention.attn_qk_int8_per_block", "forward"),
     "SPARSE_BLOCK_SIZE": (".msa.index_topk", "SPARSE_BLOCK_SIZE"),
@@ -43,7 +47,10 @@ _OPERATOR_EXPORTS = {
     "chunk_kda_fwd_infer": (".FLA.kda.chunk", "chunk_kda_fwd_infer"),
     "parallel_nsa": (".FLA.nsa.parallel", "parallel_nsa"),
     "parallel_nsa_compression": (".FLA.nsa.compression", "parallel_nsa_compression"),
+    "chunk_gated_delta_rule": (".FLA.gated_delta_rule.api", "chunk_gated_delta_rule"),
     "chunk_gla": (".FLA.gla", "chunk_gla"),
+    "chunk_log_linear_attn": (".FLA.log_linear_attn", "chunk_log_linear_attn"),
+    "log_linear_attn": (".FLA.log_linear_attn", "log_linear_attn"),
     "fused_attnres": (".FLA.attnres", "fused_attnres"),
     "minimax_m3_index_decode": (".msa", "minimax_m3_index_decode"),
     "minimax_m3_index_decode_score": (".msa", "minimax_m3_index_decode_score"),
@@ -55,6 +62,7 @@ _OPERATOR_EXPORTS = {
     # reaches the prefill path on its own.
     "_minimax_m3_sparse_attn_prefill": (".msa", "minimax_m3_sparse_attn"),
     "minimax_m3_sparse_attn_decode": (".msa", "minimax_m3_sparse_attn_decode"),
+    "diffkv_attention": (".diffkv.api", "diffkv_attention"),
 }
 
 

@@ -51,7 +51,7 @@ def _cuda_tle_available() -> bool:
 @lru_cache(maxsize=1)
 def _require_vllm_reference():
     try:
-        return importlib.import_module("vllm.model_executor.layers.fla.ops.chunk").chunk_gated_delta_rule_fwd
+        return importlib.import_module("vllm.third_party.flash_linear_attention.ops.chunk").chunk_gated_delta_rule_fwd
     except (ImportError, RuntimeError) as exc:
         # Optional native baselines can be absent or incompatible with the
         # installed CUDA runtime. Candidate timings must still be recorded.
@@ -190,6 +190,7 @@ def _record_result(
     record_property(f"{prefix}.speedup_vs_vllm", _speedup(vllm_ms, flag_attn_ms))
 
 
+@pytest.mark.op_timeout(1200)
 @pytest.mark.chunk_gated_delta_rule
 @pytest.mark.skipif(not test_backend.is_available(), reason="requires an available accelerator")
 def test_chunk_gated_delta_rule_benchmark(

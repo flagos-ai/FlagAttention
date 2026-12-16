@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 from triton._C.libtriton import ir
 
+from flag_attn import runtime
 from flag_attn.FLA.index import prepare_chunk_indices, prepare_chunk_offsets
 from flag_attn.gdn2.chunk import chunk_gdn2 as generic_chunk_gdn2
 from flag_attn.gdn2.triton_ops_helper import autotune_cache_kwargs, exp2
@@ -26,7 +27,6 @@ if HAS_TLE_GDN2:
 
 __all__ = ["chunk_gdn2"]
 
-K1_TLE_MAXNREG_CANDIDATES = (64,)
 K1_TLE_SMEM_REUSE_MIN_K = 256
 
 
@@ -67,8 +67,6 @@ NUM_REG: tl.constexpr = tl.constexpr(_NUM_REG)
 
 @triton.jit
 def softplus_nv(x):
-    # equivalent to:
-    # return tl.where(x < 20.0, tl.math.log(1 + tl.math.exp(x)), x)
     return tl.inline_asm_elementwise(
         asm=s_softplus,
         constraints=s_constraints,
@@ -83,14 +81,10 @@ def softplus_nv(x):
 
 softplus = softplus_nv
 
-# triton实现
 
-# 3. TLE kernels for GDN-2 prefill, BT=16, inference path.
 if HAS_TLE_GDN2:
 
-    # =============================================================================
-    # K1: fused intra-chunk kernel, parallel over (chunk, batch*head)
-    # =============================================================================
+    # Parallel over chunks and batch-head pairs.
 
     @triton.heuristics(
         {
@@ -105,23 +99,11 @@ if HAS_TLE_GDN2:
         }
     )
     @triton.autotune(
-        configs=[
-            triton.Config(
-                {"BK": BK, "BV": BV},
-                num_warps=num_warps,
-                num_stages=num_stages,
-                maxnreg=maxnreg,
-            )
-            for BK in [16, 32, 64]
-            for BV in [16, 32, 64]
-            for num_warps in [1, 2, 4]
-            for num_stages in [1, 2]
-            for maxnreg in [None, *K1_TLE_MAXNREG_CANDIDATES]
-        ],
+        configs=runtime.get_tuned_config("chunk_gdn2_fwd_intra_infer_kernel"),
         key=["H", "K", "V", "BT"],
         **autotune_cache_kwargs,
     )
-    @triton.jit(do_not_specialize=["T"])
+    @triton.jit(do_not_specialize=["T", "H"])
     def _chunk_gdn2_fwd_intra_infer_kernel(
         q,  # [B, T, H, K]
         k,  # [B, T, H, K]
@@ -146,7 +128,7 @@ if HAS_TLE_GDN2:
         cu_seqlens,
         chunk_indices,
         T,
-        H: tl.constexpr,
+        H,
         K: tl.constexpr,
         V: tl.constexpr,
         BT: tl.constexpr,
@@ -161,10 +143,7 @@ if HAS_TLE_GDN2:
           HAS_DT_BIAS: tl.constexpr,
           USE_K1_SMEM_REUSE: tl.constexpr,
       ):
-        i_t = tl.program_id(0)
-        i_bh = tl.program_id(1)
-        i_b = i_bh // H
-        i_h = i_bh % H
+        i_t, i_h, i_b = tl.program_id(0), tl.program_id(1), tl.program_id(2)
 
         if IS_VARLEN:
             i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
@@ -505,7 +484,7 @@ if HAS_TLE_GDN2:
             chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
 
         NT = triton.cdiv(T_len, BT) if cu_seqlens is None else len(chunk_indices)
-        grid = (NT, B * H)
+        grid = (NT, H, B)
 
         g_out = torch.empty(B, T_len, H, K, device=q.device, dtype=torch.float32)
         w_wy = torch.empty(B, T_len, H, K, device=q.device, dtype=q.dtype)
@@ -546,9 +525,7 @@ if HAS_TLE_GDN2:
         )
         return w_wy, u_wy, qg, kg, Aqk, Akk, g_out
 
-    # =============================================================================
-    # K2: fused state propagation + output, sequential over chunks per (batch, head, V-tile)
-    # =============================================================================
+    # Sequential over chunks for each (batch, head, V-tile).
 
     @triton.jit(do_not_specialize=["T"])
     def _chunk_gdn2_fwd_h_o_g_last_producer(
@@ -766,7 +743,6 @@ if HAS_TLE_GDN2:
             h += (boh * H + i_h).to(tl.int64) * K * V
 
         for i_t in range(NT):
-            # Optional: store the pre-chunk state.
             if STORE_H:
                 i_t64 = i_t.to(tl.int64)
                 if STATE_V_FIRST:
