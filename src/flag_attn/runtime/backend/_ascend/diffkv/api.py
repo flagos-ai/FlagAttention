@@ -149,25 +149,6 @@ def diffkv_attention(
     Select ``backend="tle"`` to gather paged BF16 K/V directly into L1
     on supported layouts with a single KV split.
     """
-    if (
-        path in ("2d", "3d")
-        and backend in (None, "auto", "triton")
-        and (path == "2d" or num_segments in (None, 1))
-        and isinstance(window_size, int)
-        and 0 < window_size <= 128
-        and isinstance(query, torch.Tensor)
-        and query.ndim == 3
-    ):
-        from .short_launch import launch as launch_short
-
-        short_scale = query.shape[-1] ** -0.5 if attn_scale is None else float(attn_scale)
-        short_result = launch_short(
-            query, key_cache, value_cache, context_lens, block_tables,
-            short_scale, window_size,
-        )
-        if short_result is not None:
-            return short_result
-
     _validate_inputs(query, key_cache, value_cache, context_lens, block_tables, window_size)
     path = path.strip().lower()
     if path not in ("2d", "3d"):

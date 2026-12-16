@@ -105,12 +105,17 @@ def _varlen_attn_fwd_kernel(
         scores = tl.where(valid, scores, -float("inf"))
 
         block_max = tl.max(scores, axis=1)
-        new_max = tl.maximum(row_max, block_max)
-        alpha = tl.exp2(row_max - new_max)
-        probabilities = tl.exp2(scores - new_max[:, None])
-        probabilities = tl.where(valid, probabilities, 0.0)
-        row_sum = row_sum * alpha + tl.sum(probabilities, axis=1)
-        acc *= alpha[:, None]
+        if MAX_SEQLEN_K <= BLOCK_N:
+            new_max = block_max
+            probabilities = tl.exp2(scores - new_max[:, None])
+            row_sum = tl.sum(probabilities, axis=1)
+        else:
+            new_max = tl.maximum(row_max, block_max)
+            alpha = tl.exp2(row_max - new_max)
+            probabilities = tl.exp2(scores - new_max[:, None])
+            probabilities = tl.where(valid, probabilities, 0.0)
+            row_sum = row_sum * alpha + tl.sum(probabilities, axis=1)
+            acc *= alpha[:, None]
 
         v = tl.load(
             v_ptr + (k_start + offs_n[:, None]) * stride_v_t + kv_head * stride_v_h + offs_d[None, :] * stride_v_d,
@@ -407,35 +412,56 @@ def _routed_gqa_attn_fwd_kernel(
         other=0.0,
     )
 
-    row_max = tl.full([BLOCK_M], -float("inf"), tl.float32)
-    row_sum = tl.zeros([BLOCK_M], tl.float32)
-    acc = tl.zeros([BLOCK_M, BLOCK_D], tl.float32)
-    scale_log2 = softmax_scale * _LOG2E
-    for n_start in tl.range(0, CHUNK_SIZE, BLOCK_N):
-        offs_n = n_start + tl.arange(0, BLOCK_N)
-        mask_n = offs_n < CHUNK_SIZE
+    if BLOCK_N == CHUNK_SIZE:
+        # A historical chunk is full and strictly precedes every routed query.
+        # Padding on the query axis is invisible to other rows and masked at store.
+        # Load both operands before the dot so V can be fetched during QK.
+        keys = key_start + tl.arange(0, BLOCK_N)
         k_values = tl.load(
-            k_ptr + (key_start + offs_n[:, None]) * stride_k_t + kv_head * stride_k_h + offs_d[None, :] * stride_k_d,
-            mask=mask_n[:, None] & mask_d[None, :],
+            k_ptr + keys[:, None] * stride_k_t + kv_head * stride_k_h + offs_d[None, :] * stride_k_d,
+            mask=mask_d[None, :],
             other=0.0,
         )
-        scores = tl.dot(q, tl.trans(k_values), out_dtype=tl.float32) * scale_log2
-        valid = mask_m[:, None] & mask_n[None, :]
-        scores = tl.where(valid, scores, -float("inf"))
-        block_max = tl.max(scores, axis=1)
-        new_max = tl.maximum(row_max, block_max)
-        alpha = tl.exp2(row_max - new_max)
-        probabilities = tl.exp2(scores - new_max[:, None])
-        probabilities = tl.where(valid, probabilities, 0.0)
-        row_sum = row_sum * alpha + tl.sum(probabilities, axis=1)
-        acc *= alpha[:, None]
         v_values = tl.load(
-            v_ptr + (key_start + offs_n[:, None]) * stride_v_t + kv_head * stride_v_h + offs_d[None, :] * stride_v_d,
-            mask=mask_n[:, None] & mask_d[None, :],
+            v_ptr + keys[:, None] * stride_v_t + kv_head * stride_v_h + offs_d[None, :] * stride_v_d,
+            mask=mask_d[None, :],
             other=0.0,
         )
-        acc += tl.dot(probabilities.to(v_values.dtype), v_values, out_dtype=tl.float32)
-        row_max = new_max
+        scores = tl.dot(q, tl.trans(k_values), out_dtype=tl.float32) * (softmax_scale * _LOG2E)
+        row_max = tl.max(scores, axis=1)
+        probabilities = tl.exp2(scores - row_max[:, None])
+        row_sum = tl.sum(probabilities, axis=1)
+        acc = tl.dot(probabilities.to(v_values.dtype), v_values, out_dtype=tl.float32)
+    else:
+        row_max = tl.full([BLOCK_M], -float("inf"), tl.float32)
+        row_sum = tl.zeros([BLOCK_M], tl.float32)
+        acc = tl.zeros([BLOCK_M, BLOCK_D], tl.float32)
+        scale_log2 = softmax_scale * _LOG2E
+        for n_start in tl.range(0, CHUNK_SIZE, BLOCK_N):
+            offs_n = n_start + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < CHUNK_SIZE
+            k_values = tl.load(
+                k_ptr + (key_start + offs_n[:, None]) * stride_k_t + kv_head * stride_k_h + offs_d[None, :] * stride_k_d,
+                mask=mask_n[:, None] & mask_d[None, :],
+                other=0.0,
+            )
+            scores = tl.dot(q, tl.trans(k_values), out_dtype=tl.float32) * scale_log2
+            valid = mask_m[:, None] & mask_n[None, :]
+            scores = tl.where(valid, scores, -float("inf"))
+            block_max = tl.max(scores, axis=1)
+            new_max = tl.maximum(row_max, block_max)
+            alpha = tl.exp2(row_max - new_max)
+            probabilities = tl.exp2(scores - new_max[:, None])
+            probabilities = tl.where(valid, probabilities, 0.0)
+            row_sum = row_sum * alpha + tl.sum(probabilities, axis=1)
+            acc *= alpha[:, None]
+            v_values = tl.load(
+                v_ptr + (key_start + offs_n[:, None]) * stride_v_t + kv_head * stride_v_h + offs_d[None, :] * stride_v_d,
+                mask=mask_n[:, None] & mask_d[None, :],
+                other=0.0,
+            )
+            acc += tl.dot(probabilities.to(v_values.dtype), v_values, out_dtype=tl.float32)
+            row_max = new_max
 
     acc /= row_sum[:, None]
     tl.store(
@@ -577,6 +603,11 @@ def _triton_varlen_forward(
     out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
     lse = torch.empty((num_heads, total_q), device=q.device, dtype=torch.float32)
     block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim)
+    # Share the 64 x 128 output fragment across eight warps to avoid stack traffic.
+    if block_d == 128:
+        num_warps = 8
+        if causal and max_seqlen_q == max_seqlen_k and block_n < max_seqlen_k <= 128:
+            block_n = 128
     num_blocks = cdiv(max_seqlen_q, block_m)
     grid = (num_blocks * num_sequences * num_heads,)
     _varlen_attn_fwd_kernel[grid](
@@ -782,6 +813,11 @@ def _routed_sparse_attention_triton(
     group_size = num_q_heads // num_kv_heads
     head_dim = q.shape[2]
     block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim)
+    # Share the 64 x 128 output fragment across eight warps to avoid stack traffic.
+    if block_d == 128:
+        num_warps = 8
+    if block_d == 128 and chunk_size == 2 * block_n:
+        block_n = chunk_size
     route_out = torch.empty((query_indices.numel(), head_dim), device=q.device, dtype=q.dtype)
     route_lse = torch.empty((query_indices.numel(),), device=q.device, dtype=torch.float32)
     _routed_gqa_attn_fwd_kernel[(descriptor_experts.numel(),)](
@@ -868,7 +904,7 @@ def _fused_merge_softmax_triton(
         num_heads=self_lse.shape[0],
         TOPK=block_topk,
         NUM_ROUTES=topk,
-        BLOCK_D=64,
-        num_warps=4,
+        BLOCK_D=min(128, triton.next_power_of_2(head_dim)),
+        num_warps=1 if topk <= 8 else 4,
         num_stages=1,
     )

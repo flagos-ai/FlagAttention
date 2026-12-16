@@ -22,6 +22,7 @@ import torch_npu  # noqa: F401 - initialise the Ascend runtime
 import triton
 import triton.language as tl
 
+from .packed import _packed_forward
 from .workspace import (
     _inter_add,
     _inter_dot,
@@ -35,7 +36,6 @@ from .workspace import (
 CHUNK_SIZE = 64
 BLOCK_KEY = 64
 BLOCK_VALUE = 64
-BLOCK_T = tl.constexpr(64)
 
 
 @triton.jit
@@ -91,6 +91,7 @@ def _chunk_local_cumsum(g: torch.Tensor) -> torch.Tensor:
 @triton.jit
 def _merge_states_kernel(
     states,
+    inter_states,
     chunk_gates,
     B: tl.constexpr,
     H: tl.constexpr,
@@ -152,6 +153,18 @@ def _merge_states_kernel(
         )
         tl.store(states + output_base, merged)
 
+        # Compact layout [B, NT - 1, H, K, V]. Read-only left siblings
+        # occupy disjoint ranges per level. Keep the FP32 tree intact.
+        tile = offsets_k[:, None] * V + offsets_v[None, :]
+        node_base = batch_index * (NT - 1)
+        if BLOCK == 2:
+            leaf = ((node_base + node_index) * H + head_index) * K * V
+            tl.store(inter_states + leaf + tile, left_state)
+        if node_index % 2 == 0:
+            compact = NT - parent_count + node_index // 2
+            parent = ((node_base + compact) * H + head_index) * K * V
+            tl.store(inter_states + parent + tile, merged)
+
 
 @triton.jit
 def _inter_decay_kernel(
@@ -180,38 +193,6 @@ def _inter_decay_kernel(
                     offsets = start + tl.arange(0, 1 << level)
                     gates = tl.load(chunk_gates + (batch * NT + offsets) * H + head)
                     later_decay += tl.sum(gates, axis=0)
-
-
-@triton.jit
-def _reduce_output_kernel(
-    partial,
-    output,
-    T: tl.constexpr,
-    H: tl.constexpr,
-    BH: tl.constexpr,
-    V: tl.constexpr,
-    NK: tl.constexpr,
-    BV: tl.constexpr,
-    GRID_SIZE: tl.constexpr,
-):
-    chunks: tl.constexpr = T // BLOCK_T
-    for work_index in range(tl.program_id(0), chunks * BH * (V // BV), GRID_SIZE):
-        chunk_index = (work_index % chunks).to(tl.int64)
-        batch_head = (work_index // chunks) % BH
-        value_tile = work_index // (chunks * BH)
-        batch_index = (batch_head // H).to(tl.int64)
-        head_index = batch_head % H
-        token_index = chunk_index * BLOCK_T + tl.arange(0, BLOCK_T)
-        token_head = (batch_index * T + token_index) * H + head_index
-        offsets_v = value_tile * BV + tl.arange(0, BV)
-
-        accumulator = tl.zeros((BLOCK_T, BV), dtype=tl.float32)
-        for key_tile in tl.static_range(NK):
-            partial_ptrs = partial + (token_head[:, None] * NK + key_tile) * V + offsets_v[None, :]
-            accumulator += tl.load(partial_ptrs).to(tl.float32)
-
-        output_ptrs = output + token_head[:, None] * V + offsets_v[None, :]
-        tl.store(output_ptrs, accumulator.to(output.dtype.element_ty))
 
 
 def _validate_inputs(q, k, v, g, level_scales):
@@ -262,7 +243,6 @@ def _prepare_triton_forward(
     local_warps=4,
     merge_warps=4,
     inter_warps=4,
-    reduction_warps=4,
     num_stages=2,
 ):
     batch, sequence, heads, key_dim, value_dim, levels = _validate_inputs(q, k, v, g, level_scales)
@@ -319,25 +299,25 @@ def _prepare_triton_forward(
     level_scales = level_scales.contiguous()
     num_chunks = sequence // CHUNK_SIZE
     num_levels = max(1, math.ceil(math.log2(num_chunks)))
-    num_key_tiles = key_dim // BLOCK_KEY
+    num_qk_reduction_tiles = key_dim // BLOCK_KEY
+    num_output_partial_tiles = 1
+    num_state_key_tiles = key_dim // BLOCK_KEY
     num_value_tiles = value_dim // block_value
-    num_tiles = num_key_tiles * num_value_tiles
+    num_state_tiles = num_state_key_tiles * num_value_tiles
     batch_heads = batch * heads
     device_properties = triton.runtime.driver.active.utils.get_device_properties(q.device.index)
     cube_cores = device_properties["num_aicore"]
     vector_cores = device_properties["num_vectorcore"]
     local_g = _chunk_local_cumsum(g)
     level_lut = _level_lut(q.device)
-    partial_shape = (
-        batch,
-        sequence,
-        heads,
-        num_key_tiles,
-        value_dim,
+    # Per-call input, unlike the constant LUT. Keep the original for inter-chunk queries.
+    local_scales = (
+        level_scales.view(batch, num_chunks, CHUNK_SIZE, heads, levels)[..., :7]
+        .permute(0, 1, 3, 4, 2)
+        .contiguous()
     )
-    local_output = torch.empty(partial_shape, device=v.device, dtype=v.dtype)
-    output_partial = torch.empty_like(local_output)
-    output = output_partial.squeeze(3) if num_key_tiles == 1 else torch.empty_like(v)
+    local_output = torch.empty_like(v)
+    output = torch.empty_like(v) if num_chunks > 1 else local_output
     # The full-sequence root has no consumer; for N=1 keep the leaf.
     num_state_nodes = 1 if num_chunks == 1 else 2 * num_chunks - 2
     states = torch.empty(
@@ -349,7 +329,7 @@ def _prepare_triton_forward(
         dtype=torch.float32,
     )
     chunk_gates = torch.empty(batch, num_chunks, heads, device=v.device, dtype=torch.float32)
-    raw_work = batch * num_chunks * num_key_tiles
+    raw_work = batch * num_chunks
     score_work = raw_work * heads
     value_work = batch_heads * num_chunks * num_value_tiles
     raw_qk = torch.empty((raw_work, CHUNK_SIZE, CHUNK_SIZE), device=q.device, dtype=torch.float32)
@@ -358,16 +338,20 @@ def _prepare_triton_forward(
 
     if num_chunks > 1:
         inter_partial = torch.empty(
-            (num_key_tiles, num_value_tiles, batch * sequence * heads, block_value),
+            (num_value_tiles, batch * sequence * heads, block_value),
             device=v.device,
             dtype=torch.float32,
         )
         inter_next_partial = torch.empty_like(inter_partial)
         inter_decays = torch.empty((num_levels, batch * heads, num_chunks), device=v.device, dtype=torch.float32)
-        inter_states = torch.empty_like(states, dtype=q.dtype)
+        inter_states = torch.empty(
+            (batch, num_chunks - 1, heads, key_dim, value_dim), device=q.device, dtype=q.dtype
+        )
         inter_query_work = score_work // 2
         inter_work = inter_query_work * num_value_tiles
-        inter_query = torch.empty((inter_query_work, CHUNK_SIZE, BLOCK_KEY), device=q.device, dtype=q.dtype)
+        inter_query = torch.empty(
+            (inter_query_work, num_qk_reduction_tiles, CHUNK_SIZE, BLOCK_KEY), device=q.device, dtype=q.dtype
+        )
         contributions = torch.empty((inter_work, CHUNK_SIZE, block_value), device=q.device, dtype=torch.float32)
 
     def launch(kernel, grid, *args, **options):
@@ -389,7 +373,7 @@ def _prepare_triton_forward(
             k,
             raw_qk,
             K=key_dim,
-            NK=num_key_tiles,
+            KEY_TILES=num_qk_reduction_tiles,
             WORK=raw_work,
             GRID=raw_grid,
             **common,
@@ -401,12 +385,10 @@ def _prepare_triton_forward(
             score_grid,
             raw_qk,
             local_g,
-            level_scales,
+            local_scales,
             level_lut,
             weights,
             H=heads,
-            L=levels,
-            NK=num_key_tiles,
             WORK=score_work,
             GRID=score_grid,
             **common,
@@ -428,12 +410,13 @@ def _prepare_triton_forward(
             **common,
             **local_options,
         )
-        product_work = score_work * num_value_tiles
-        product_grid = min(product_work, cube_cores)
         for left, right, destination, make_state in (
             (weights, v, local_output, False),
             (k, scaled_values, states, True),
         ):
+            key_rows = num_state_key_tiles if make_state else num_output_partial_tiles
+            product_work = score_work * key_rows * num_value_tiles
+            product_grid = min(product_work, cube_cores)
             launch(
                 _local_product,
                 product_grid,
@@ -443,7 +426,7 @@ def _prepare_triton_forward(
                 H=heads,
                 K=key_dim,
                 V=value_dim,
-                NK=num_key_tiles,
+                STATE_KEY_TILES=num_state_key_tiles,
                 NV=num_value_tiles,
                 STATE=make_state,
                 WORK=product_work,
@@ -454,11 +437,12 @@ def _prepare_triton_forward(
         for level in range(1, num_levels):
             block = 1 << level
             half = block >> 1
-            merge_grid_size = min((num_chunks // block) * batch_heads * num_tiles, vector_cores)
+            merge_grid_size = min((num_chunks // block) * batch_heads * num_state_tiles, vector_cores)
             launch(
                 _merge_states_kernel,
                 merge_grid_size,
                 states,
+                inter_states,
                 chunk_gates,
                 B=batch,
                 H=heads,
@@ -476,9 +460,9 @@ def _prepare_triton_forward(
             )
         if num_chunks > 1:
             # Keep inter-level partials in FP32, then round at the BF16 output boundary.
-            tile_view = (batch * sequence * heads, num_key_tiles, num_value_tiles, block_value)
+            tile_view = (batch * sequence * heads, num_value_tiles, block_value)
             partial, next_partial = inter_partial, inter_next_partial
-            partial.copy_(local_output.view(tile_view).permute(1, 2, 0, 3))
+            partial.copy_(local_output.view(tile_view).permute(1, 0, 2))
             decay_grid = min(batch_heads * num_chunks, vector_cores)
             launch(
                 _inter_decay_kernel,
@@ -491,7 +475,9 @@ def _prepare_triton_forward(
                 NUM_LEVELS=num_levels,
                 GRID_SIZE=decay_grid,
             )
-            inter_states.copy_(states)
+            if num_chunks == 2:
+                # No merge is launched. Pack just the even leaf for each batch.
+                inter_states[:, 0].copy_(states[::2])
             query_grid = min(inter_query_work, vector_cores)
             dot_grid = min(inter_work, cube_cores)
             add_grid = min(inter_work, vector_cores)
@@ -552,25 +538,7 @@ def _prepare_triton_forward(
                     **inter_options,
                 )
                 partial, next_partial = next_partial, partial
-            output_partial.view(tile_view).copy_(partial.permute(2, 0, 1, 3))
-        else:
-            output_partial.copy_(local_output)
-        if num_key_tiles > 1:
-            reduction_grid_size = min(value_work, vector_cores)
-            launch(
-                _reduce_output_kernel,
-                reduction_grid_size,
-                output_partial,
-                output,
-                T=sequence,
-                H=heads,
-                BH=batch * heads,
-                V=value_dim,
-                NK=num_key_tiles,
-                BV=block_value,
-                GRID_SIZE=reduction_grid_size,
-                num_warps=reduction_warps,
-            )
+            output.view(tile_view).copy_(partial.permute(1, 0, 2))
 
     return run, output
 
@@ -594,6 +562,11 @@ def chunk_log_linear_attn(q, k, v, g, level_scales):
     if q.device.type != "npu":
         raise ValueError("chunk_log_linear_attn requires NPU tensors")
     with torch.npu.device(q.device):
+        # Use the packed product only when at least two 128-token
+        # chunks fit. Preserve the original single-token and short paths.
+        if q.ndim == 4 and q.shape[1] >= 256 and v.numel():
+            _validate_inputs(q, k, v, g, level_scales)
+            return _packed_forward(q, k, v, g, level_scales, _level_lut(q.device))
         run, output = _prepare_triton_forward(q, k, v, g, level_scales)
         if run is not None:
             run()

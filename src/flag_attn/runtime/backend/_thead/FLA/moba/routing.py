@@ -525,7 +525,6 @@ def _validated_chunk_metadata(
 def _dense_chunk_metadata_kernel(
     cu_seqlens_ptr,
     cu_chunk_ptr,
-    chunk_end_ptr,
     valid_historical_ptr,
     num_chunk_slots,
     MAX_CHUNKS_PER_SEQUENCE: tl.constexpr,
@@ -549,18 +548,9 @@ def _dense_chunk_metadata_kernel(
     # must not participate in historical routing.
     is_historical = mask & (next_chunk_start < sequence_end)
     tl.store(cu_chunk_ptr + slots, chunk_start, mask=mask)
-    tl.store(
-        chunk_end_ptr + slots,
-        tl.where(is_historical, next_chunk_start, 0),
-        mask=mask,
-    )
     tl.store(valid_historical_ptr + slots, is_historical.to(tl.int8), mask=mask)
-
-
-@triton.jit
-def _store_last_chunk_boundary_kernel(cu_seqlens_ptr, cu_chunk_ptr, batch_size, num_chunk_slots):
-    total_tokens = tl.load(cu_seqlens_ptr + batch_size)
-    tl.store(cu_chunk_ptr + num_chunk_slots, total_tokens)
+    # Only the final slot owns the sentinel, including padded final sequences.
+    tl.store(cu_chunk_ptr + slots + 1, sequence_end, mask=slots == num_chunk_slots - 1)
 
 
 def _build_dense_chunk_metadata_triton(
@@ -573,30 +563,19 @@ def _build_dense_chunk_metadata_triton(
     max_chunks_per_sequence = cdiv(max_seqlen, chunk_size)
     num_chunk_slots = batch_size * max_chunks_per_sequence
     cu_chunk = torch.empty((num_chunk_slots + 1,), device=cu_seqlens.device, dtype=torch.int32)
-    chunk_end = torch.empty((num_chunk_slots,), device=cu_seqlens.device, dtype=torch.int32)
     valid_historical = torch.empty((num_chunk_slots,), device=cu_seqlens.device, dtype=torch.int8)
     block = 256
     _dense_chunk_metadata_kernel[(cdiv(num_chunk_slots, block),)](
         cu_seqlens,
         cu_chunk,
-        chunk_end,
         valid_historical,
         num_chunk_slots,
         MAX_CHUNKS_PER_SEQUENCE=max_chunks_per_sequence,
         CHUNK_SIZE=chunk_size,
         BLOCK=block,
     )
-    # A one-program launch keeps the terminal boundary on device and ordered
-    # on the current stream.
-    _store_last_chunk_boundary_kernel[(1,)](
-        cu_seqlens,
-        cu_chunk,
-        batch_size,
-        num_chunk_slots,
-    )
     return (
         cu_chunk,
-        chunk_end,
         valid_historical,
         max_chunks_per_sequence,
     )
@@ -1021,7 +1000,6 @@ def _compute_selected_chunks_streaming_triton(
 def _chunk_topk_batched_streaming_kernel(
     q_ptr,
     chunk_means_ptr,
-    chunk_end_ptr,
     cu_seqlens_ptr,
     selected_chunks_ptr,
     num_heads,
@@ -1037,6 +1015,7 @@ def _chunk_topk_batched_streaming_kernel(
     HEAD_DIM: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     MAX_CHUNKS_PER_SEQUENCE: tl.constexpr,
+    CHUNK_SIZE: tl.constexpr,
     TOPK: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
     BLOCK_TOK: tl.constexpr,
@@ -1072,11 +1051,11 @@ def _chunk_topk_batched_streaming_kernel(
     max_index_key = tl.full([BLOCK_CHUNK], 0xFFFFFFFF, dtype=tl.uint32)
     chunk_base = batch * MAX_CHUNKS_PER_SEQUENCE
 
-    for local_start in range(
-        0,
-        MAX_CHUNKS_PER_SEQUENCE,
-        BLOCK_CHUNK,
-    ):
+    # The last live query bounds the complete historical chunks for this tile.
+    # The per-query mask below still handles tiles straddling chunk boundaries.
+    last = tl.minimum((pid_tok + 1) * BLOCK_TOK, sequence_end - sequence_start) - 1
+    limit = last // CHUNK_SIZE
+    for local_start in range(0, limit, BLOCK_CHUNK):
         local_chunks = local_start + chunk_rows
         chunk_mask = local_chunks < MAX_CHUNKS_PER_SEQUENCE
         chunk_offsets = chunk_base + local_chunks
@@ -1093,30 +1072,13 @@ def _chunk_topk_batched_streaming_kernel(
             mask=chunk_mask[:, None] & mask_d[None, :],
             other=0.0,
         )
-        gating = tl.dot(
-            chunk_values,
-            tl.trans(q_values),
-            out_dtype=tl.float32,
-        )
-
-        chunk_end = tl.load(
-            chunk_end_ptr + safe_chunk_offsets,
-            mask=chunk_mask,
-            other=0,
-        )
-        valid = (
-            chunk_mask[:, None]
-            & token_mask[None, :]
-            & (chunk_end[:, None] > sequence_start)
-            & (offs_token[None, :] >= chunk_end[:, None])
-        )
-
-        scores = tl.trans(gating)
+        scores = tl.dot(q_values, tl.trans(chunk_values), out_dtype=tl.float32)
+        valid = (local_tokens[:, None] // CHUNK_SIZE) > local_chunks[None, :]
         score_keys = _streaming_topk_float_to_key(scores)
         index_keys = max_index_key - chunk_offsets.to(tl.uint32)
         packed = (score_keys.to(tl.uint64) << 32) | index_keys[None, :].to(tl.uint64)
         packed = tl.where(
-            tl.trans(valid),
+            valid,
             packed,
             tl.zeros(packed.shape, dtype=tl.uint64),
         )
@@ -1128,7 +1090,10 @@ def _chunk_topk_batched_streaming_kernel(
             best_packed = tl.bitonic_merge(best_packed)
             best_packed = tl.maximum(best_packed, local_packed)
 
-    best_packed = tl.sort(best_packed, descending=True)
+    # The maximum of ascending and descending sequences is bitonic.
+    # A single tile is already sorted by tl.topk.
+    if MAX_CHUNKS_PER_SEQUENCE > BLOCK_CHUNK:
+        best_packed = tl.bitonic_merge(best_packed, descending=True)
     best_rank_major = tl.trans(best_packed)
     selected_index_keys = best_rank_major.to(tl.uint32)
     selected_indices = (tl.full(best_rank_major.shape, 0xFFFFFFFF, dtype=tl.uint32) - selected_index_keys).to(tl.int32)
@@ -1141,38 +1106,38 @@ def _chunk_topk_batched_streaming_kernel(
     )
     tl.store(
         selected_ptrs,
-        selected_indices,
-        mask=((rank_offsets[:, None] < TOPK) & token_mask[None, :] & (best_rank_major != 0)),
+        tl.where(best_rank_major != 0, selected_indices, -1),
+        mask=(rank_offsets[:, None] < TOPK) & token_mask[None, :],
     )
 
 
 def _compute_selected_chunks_batched_streaming_triton(
     q: torch.Tensor,
     chunk_means: torch.Tensor,
-    chunk_end: torch.Tensor,
     cu_seqlens: torch.Tensor,
     max_seqlen: int,
     max_chunks_per_sequence: int,
     topk: int,
+    chunk_size: int,
 ) -> torch.Tensor:
-    """Batch-aware streaming top-k for dense-slot inference metadata."""
+    """Return contiguous [rank, token, head] routes, using -1 for missing ranks."""
     num_chunk_slots, num_kv_heads, head_dim = chunk_means.shape
     num_heads = q.shape[1]
     batch_size = cu_seqlens.numel() - 1
     if topk <= 0 or num_chunk_slots == 0:
         return torch.empty(
-            (0, num_heads, q.shape[0]),
+            (0, q.shape[0], num_heads),
             device=q.device,
             dtype=torch.int32,
         )
 
     block_topk = triton.next_power_of_2(topk)
+    # Interleave heads so adjacent lanes update different experts in the route builder.
     selected_chunks = torch.empty(
-        (topk, num_heads, q.shape[0]),
+        (topk, q.shape[0], num_heads),
         device=q.device,
         dtype=torch.int32,
     )
-    _fill_triton(selected_chunks, -1)
 
     block_chunk = max(32, block_topk)
     max_block_tok = 2048 // block_chunk
@@ -1184,7 +1149,6 @@ def _compute_selected_chunks_batched_streaming_triton(
     _chunk_topk_batched_streaming_kernel[grid](
         q,
         chunk_means,
-        chunk_end,
         cu_seqlens,
         selected_chunks,
         num_heads,
@@ -1195,11 +1159,12 @@ def _compute_selected_chunks_batched_streaming_triton(
         chunk_means.stride(1),
         chunk_means.stride(2),
         selected_chunks.stride(0),
-        selected_chunks.stride(1),
         selected_chunks.stride(2),
+        selected_chunks.stride(1),
         HEAD_DIM=head_dim,
         GROUP_SIZE=num_heads // num_kv_heads,
         MAX_CHUNKS_PER_SEQUENCE=max_chunks_per_sequence,
+        CHUNK_SIZE=chunk_size,
         TOPK=topk,
         BLOCK_TOPK=block_topk,
         BLOCK_TOK=block_tok,
@@ -1265,12 +1230,13 @@ def _count_sparse_routes_kernel(
     num_heads: tl.constexpr,
     seqlen,
     BLOCK: tl.constexpr,
+    TOKEN_MAJOR: tl.constexpr = False,
 ):
     slots = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = slots < num_slots
     chunks = tl.load(selected_chunks_ptr + slots, mask=mask, other=-1)
     within_rank = slots % (num_heads * seqlen)
-    heads = within_rank // seqlen
+    heads = slots % num_heads if TOKEN_MAJOR else within_rank // seqlen
     valid = mask & (chunks >= 0)
     experts = chunks * num_heads + heads
     # The next kernel is stream-ordered; only atomicity is needed here.
@@ -1510,11 +1476,13 @@ def _scatter_sparse_routes_device_kernel(
     expert_offsets_ptr,
     expert_write_ptr,
     query_indices_ptr,
-    route_experts_ptr,
+    descriptor_experts_ptr,
+    descriptor_starts_ptr,
     route_positions_ptr,
     num_slots,
     num_heads: tl.constexpr,
     seqlen,
+    BLOCK_M: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Compact routes while keeping every dynamic size on the device."""
@@ -1522,10 +1490,8 @@ def _scatter_sparse_routes_device_kernel(
     mask = slots < num_slots
     chunks = tl.load(selected_chunks_ptr + slots, mask=mask, other=-1)
     slots_per_rank = num_heads * seqlen
-    ranks = slots // slots_per_rank
-    within_rank = slots - ranks * slots_per_rank
-    heads = within_rank // seqlen
-    tokens = within_rank - heads * seqlen
+    within_rank = slots % slots_per_rank
+    heads = slots % num_heads
     valid = mask & (chunks >= 0)
     experts = chunks * num_heads + heads
     # Prefix offsets are immutable and the consumer launch is stream-ordered.
@@ -1537,52 +1503,15 @@ def _scatter_sparse_routes_device_kernel(
     )
     positions = tl.load(expert_offsets_ptr + experts, mask=valid, other=0)
     positions += local_positions
-    query_indices = tokens * num_heads + heads
-    tl.store(query_indices_ptr + positions, query_indices, mask=valid)
-    tl.store(route_experts_ptr + positions, experts, mask=valid)
-    route_slots = ranks * slots_per_rank + tokens * num_heads + heads
-    tl.store(route_positions_ptr + route_slots, positions, mask=valid)
+    tl.store(query_indices_ptr + positions, within_rank, mask=valid)
+    tl.store(route_positions_ptr + slots, tl.where(valid, positions, -1), mask=mask)
 
-
-@triton.jit
-def _build_route_block_descriptors_kernel(
-    query_indices_ptr,
-    route_experts_ptr,
-    expert_offsets_ptr,
-    descriptor_counter_ptr,
-    descriptor_experts_ptr,
-    descriptor_starts_ptr,
-    num_slots,
-    BLOCK_M: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    positions = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = positions < num_slots
-    query_indices = tl.load(query_indices_ptr + positions, mask=mask, other=-1)
-    experts = tl.load(route_experts_ptr + positions, mask=mask, other=-1)
-    valid = mask & (query_indices >= 0) & (experts >= 0)
-    safe_experts = tl.where(valid, experts, 0)
-    expert_starts = tl.load(expert_offsets_ptr + safe_experts, mask=valid, other=0)
-    local_positions = positions - expert_starts
-    is_block_start = valid & ((local_positions % BLOCK_M) == 0)
-    counter_ptrs = descriptor_counter_ptr + tl.zeros([BLOCK], dtype=tl.int32)
-    # Each descriptor needs a unique slot; no acquire/release ordering is used.
-    descriptor_positions = tl.atomic_add(
-        counter_ptrs,
-        1,
-        mask=is_block_start,
-        sem="relaxed",
-    )
-    tl.store(
-        descriptor_experts_ptr + descriptor_positions,
-        experts,
-        mask=is_block_start,
-    )
-    tl.store(
-        descriptor_starts_ptr + descriptor_positions,
-        positions,
-        mask=is_block_start,
-    )
+    # Each expert starts a new run of blocks. Adding its ordinal makes the
+    # descriptor unique even when two adjacent runs share a physical tile.
+    is_start = valid & (local_positions % BLOCK_M == 0)
+    descriptor = experts + positions // BLOCK_M
+    tl.store(descriptor_experts_ptr + descriptor, experts, mask=is_start)
+    tl.store(descriptor_starts_ptr + descriptor, positions, mask=is_start)
 
 
 def _build_sparse_routes_device_triton(
@@ -1600,7 +1529,6 @@ def _build_sparse_routes_device_triton(
     expert_offsets = torch.empty((num_experts + 1,), device=selected_chunks.device, dtype=torch.int32)
     expert_write = torch.empty_like(expert_counts)
     query_indices = torch.empty((num_slots,), device=selected_chunks.device, dtype=torch.int32)
-    route_experts = torch.empty_like(query_indices)
     route_positions = torch.empty(
         (topk, seqlen * num_heads),
         device=selected_chunks.device,
@@ -1608,9 +1536,6 @@ def _build_sparse_routes_device_triton(
     )
     _fill_triton(expert_counts, 0)
     _fill_triton(expert_write, 0)
-    _fill_triton(query_indices, -1)
-    _fill_triton(route_experts, -1)
-    _fill_triton(route_positions, -1)
 
     block = 256
     _count_sparse_routes_kernel[(cdiv(num_slots, block),)](
@@ -1619,42 +1544,31 @@ def _build_sparse_routes_device_triton(
         num_slots,
         num_heads=num_heads,
         seqlen=seqlen,
+        TOKEN_MAJOR=True,
         BLOCK=block,
     )
     _exclusive_prefix_sum_triton(expert_counts, expert_offsets)
+    # The descriptor is bounded by the last expert plus the last physical tile.
+    # Allocate that deterministic bound and mark unused descriptors with -1.
+    max_descriptors = cdiv(num_slots, block_m) + num_experts
+    descriptor_experts = torch.empty((max_descriptors,), device=selected_chunks.device, dtype=torch.int32)
+    descriptor_starts = torch.empty_like(descriptor_experts)
+    _fill_triton(descriptor_experts, -1)
     _scatter_sparse_routes_device_kernel[(cdiv(num_slots, block),)](
         selected_chunks,
         expert_offsets,
         expert_write,
         query_indices,
-        route_experts,
+        descriptor_experts,
+        descriptor_starts,
         route_positions,
         num_slots,
         num_heads=num_heads,
         seqlen=seqlen,
-        BLOCK=block,
-    )
-
-    # sum(ceil(count_i / block_m)) <= ceil(num_slots / block_m) + num_experts.
-    # Allocate that deterministic bound and mark unused descriptors with -1.
-    max_descriptors = cdiv(num_slots, block_m) + num_experts
-    descriptor_experts = torch.empty((max_descriptors,), device=selected_chunks.device, dtype=torch.int32)
-    descriptor_starts = torch.empty_like(descriptor_experts)
-    descriptor_counter = torch.empty((1,), device=selected_chunks.device, dtype=torch.int32)
-    _fill_triton(descriptor_experts, -1)
-    _fill_triton(descriptor_starts, -1)
-    _fill_triton(descriptor_counter, 0)
-    _build_route_block_descriptors_kernel[(cdiv(num_slots, block),)](
-        query_indices,
-        route_experts,
-        expert_offsets,
-        descriptor_counter,
-        descriptor_experts,
-        descriptor_starts,
-        num_slots,
         BLOCK_M=block_m,
         BLOCK=block,
     )
+
     return (
         query_indices,
         route_positions,

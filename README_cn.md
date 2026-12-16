@@ -71,7 +71,7 @@ FlagAttention 是一个使用 [Triton](https://github.com/triton-lang/triton) �
 | --- | --- | --- | --- | --- |
 | SageAttention | `flag_attn.sage_attention`、`from flag_attn.sageattention import per_block_int8` | Q/K 分块 INT8 量化及 attention；支持 HND/NHD | 前向 | Alpha |
 | DiffKV Attention | `flag_attn.diffkv_attention` | K/V head dimension 不对称的 paged decode；Triton 与 TLE 路径 | 推理 | Alpha |
-| Forgetting Attention | `flag_attn.parallel_forgetting_attn` | 带逐 token 对数遗忘门的注意力；自动选择 Hopper TLE 或通用 Triton | 前向 | Alpha |
+| Forgetting Attention | `flag_attn.parallel_forgetting_attn` | 带逐 token 对数遗忘门的注意力，支持 Ascend、Hopper TLE 或通用 Triton | 前向 | Alpha |
 | Fused AttnRes | `flag_attn.fused_attnres` | 对 RMS 归一化后的残差源做 softmax 混合，可选融合输出 RMSNorm | 推理 | Alpha |
 
 [`conf/operators.yaml`](./conf/operators.yaml) 中列出的算子均可通过 `flag_attn.<name>` 访问。SageAttention、Native Sparse Attention、DiffKV 和 Forgetting Attention 的实现分别位于 `flag_attn.sageattention`、`flag_attn.nsa`、`flag_attn.diffkv` 和 `flag_attn.forgetting`。`flag_attn.runtime.backend._<vendor>` 下还存在厂商开发接口，但这些路径不视为稳定公开 API。
@@ -98,7 +98,7 @@ FlagAttention 是一个使用 [Triton](https://github.com/triton-lang/triton) �
 | `_hygon` | `cuda` | MiniMax M3、SageAttention、NSA、GLA、KDA、AttnRes，以及私有的 `mla` 算子族 |
 | `_mthreads` | `musa` | MiniMax M3、SageAttention、NSA、GLA、KDA、GDN2、MoBA |
 | `_enflame` | `gcu` | MiniMax M3、SageAttention、NSA、GLA、KDA、GDN2、AttnRes、Parallax |
-| `_ascend` | `npu` | Gated Delta Rule、Parallax、GDN2、SageAttention、Log-Linear Attention |
+| `_ascend` | `npu` | Gated Delta Rule、Parallax、GDN2、SageAttention、Log-Linear Attention、Forgetting Attention、InfLLM-V2 |
 | `_thead` | `cuda` | MiniMax M3、Wall Attention |
 | `_iluvatar` | `cuda` | 尚未声明覆盖 |
 
@@ -324,11 +324,19 @@ GLA、GDN2 和 KDA 使用 sequence-first `[B,T,H,D]`。Gated Delta Rule 默认 `
 ### 其他稀疏与融合算子
 
 - [`infllmv2_attention`](./src/flag_attn/infllmv2) 默认执行连续 packed 因果 prefill，`stage="decode"` 时执行变长 decode。Prefill 接收 packed 的 `q/k/v` 以及 `cu_seqlens_q`、`cu_seqlens_k` 和两个最大长度；每个 Q 序列都是其 KV 序列的后缀，因此 KV 必须包含已缓存前缀和当前 chunk。块选择参数位于 `InfLLMV2Config`，目前仅支持因果模式。梯度可以回传到传入的所有 Q/K/V。该算子不执行 paged cache 或原地 cache 更新。
+  Ascend 在原生 Triton-Ascend 3.6.0.post2 上支持 FP16 和 BF16 的 packed 因果 prefill、反向和 decode。请在当前 NPU 上使用从零开始、非递减且终点等于 packed 总 token 数的 int32 偏移。softmax scale 必须有限。公开入口会将非连续输入转为连续张量。稀疏选块支持不超过 2048 的二次幂 TopK 和不超过 4096 个 KV 块。满足条件的 dense 和 sparse 推理按各序列的真实 KV 长度分配临时 CANN 页面。其他推理形状、超出 [-1, 1] 的 scale 以及训练均使用原生内核。Eager decode 仅读取一次 packed KV 偏移，并从 batch 形状推导查询长度。图捕获支持长度精确的单序列 dense 推理。回放按形状寻址，偏移非法时产生 NaN。超过 128 个查询时，反向使用 FP32 原子累加。反向在编译前拒绝 `max(16, next_pow2(block_size)) * next_pow2(head_dim) > 8192` 的 tile，例如 block size 96 且 head dimension 128。前向 K/V tile 上限为 `block_size * next_pow2(head_dim) <= 16384`；`block_size` 必须是正二次幂且为 `k1_stride` 的整数倍，不支持的值会在公开入口、任何分配或发射之前被拒绝。prefill、decode 与反向要求 query tile 至多 4096 个元素，即 `max(16, next_pow2(Hq/Hkv)) * next_pow2(head_dim) <= 4096`，且每个 KV head 至多对应 32 个查询 head。稀疏选块支持的最大 head dimension 为 128；dense 路径在 16 行 tile 下接受 256。更大的比例或 tile 会在公开入口、任何发射之前被拒绝。
 - [`parallel_moba`](./src/flag_attn/FLA/moba/parallel.py) 是面向 packed `[seqlen, heads, head_dim]` 张量的因果变长 MoBA，接收 `cu_seqlens`、`max_seqlen`、`moba_chunk_size` 和 `moba_topk`。`moba_topk` 包含当前因果 chunk，与 FlashMoBA 一致。支持 MHA/GQA/MQA、最大 256 的 head dimension 以及最大 64 的 top-k。推理路径有意跳过对依赖具体数值的元数据的 host 侧校验，autograd 路径仍保留该校验。
 - [`hy3_attention`](./src/flag_attn/hpc_ops_attention) 提供 FP8 paged 块稀疏 prefill（`stage="prefill"`）以及由 `variant=` 选择的六种 decode 实现：`bf16_static`、`bf16_dynamic`、`fp8_qk_static`、`fp8_qk_dynamic`、`fp8_kv_static`、`fp8_kv_dynamic`。其中 `qk` 表示逐 token 量化 Q/K 并逐 head 量化 V，`kv` 表示逐 token 量化 Q 并逐 tensor 量化 K/V；`static` 与 `dynamic` 选择调度策略。Decode 会原样转发 `(inputs, workspace)`；通过 `flag_attn.hy3_attention_prepare(inputs, variant=...)` 准备 workspace，输入类型由顶层 `flag_attn.Hy3StaticBF16Inputs`、`flag_attn.Hy3DynamicBF16Inputs` 和 `flag_attn.Hy3FP8DecodeInputs` 提供。运行时自动选择可用的后端实现。通用内核使用标准 Triton，包括 E4M3 软件转换；NVIDIA Hopper 特化内核位于 `runtime/backend/_nvidia/hopper/hpc_ops_attention`。启动 Python 前设置 `FLAG_ATTN_FORCE_GENERIC=1`，即可使用相同顶层 API 和 `pytest -m hy3_attention` 验证通用实现。该算子族要求 PyTorch 2.7.0。
 - [`inkling_fa4_rel_attention`](./src/flag_attn/inkling_fa4) 是仅用于推理的 paged varlen 注意力，并叠加相对位置 logits，参数与同名 vLLM 算子一致。Cache 使用 `[num_blocks, block_size, num_kv_heads, head_dim]` 布局。`backend=` 接受 `"auto"`（默认）、`"triton"` 或 `"tle"`，环境变量 `INKLING_FA4_BACKEND` 可做同样选择；auto 优先使用 TLE，当 TLE 不可用或布局不支持时回落到 Triton。
 - [`diffkv_attention`](./src/flag_attn/diffkv/api.py) 是 K/V head dimension 不对称的 paged decode：`query: [B,Hq,Dqk]`、`key_cache: [NB,BS,Hkv,Dqk]`、`value_cache: [NB,BS,Hkv,Dv]`，返回 `[B,Hq,Dv]`。`window_size=-1` 表示完整上下文；`path` 选择 `"2d"` 或 `"3d"` launch，`num_segments` 控制 3D 路径的 split-KV；`backend` 接受 `"auto"`、`"tle"` 或 `"triton"`。
-- [`parallel_forgetting_attn`](./src/flag_attn/forgetting/parallel.py) 通过 `log_fgate` 引入逐 token 的对数遗忘门，另有 `head_first=`、`seq_start=`、`sm_scale=` 和 `adaptive_threshold=`。通用实现保留在 `forgetting/`，使用标准 Triton 内核和跨后端的主机侧预处理；Hopper TMA/WGMMA 内核及专用前缀扫描位于 `runtime/backend/_nvidia/hopper/forgetting`，NVIDIA 启动配置位于 `runtime/backend/_nvidia/forgetting`。运行时自动选择兼容的 Hopper 实现，否则使用通用路径，支持 16、32、60、64、100、128 这些 head dimension。该接口仅支持前向。启动 Python 前设置 `FLAG_ATTN_FORCE_GENERIC=1`，即可通过相同顶层 API 和 `pytest -m parallel_forgetting_attn` 验证通用实现。顶层 `naive_forgetting_attention`、`prepare_forgetting_attention` 和 `capture_forgetting_attention` 分别提供测试使用的参考实现、前缀与剪枝边界准备、启动跟踪接口。
+- [`parallel_forgetting_attn`](./src/flag_attn/forgetting/parallel.py) 通过 `log_fgate` 引入逐 token 的对数遗忘门，另有 `head_first=`、`seq_start=`、`sm_scale=` 和 `adaptive_threshold=`。通用实现保留在 `forgetting/`，使用标准 Triton 内核和跨后端的主机侧预处理；Hopper TMA/WGMMA 内核及专用前缀扫描位于 `runtime/backend/_nvidia/hopper/forgetting`，NVIDIA 启动配置位于 `runtime/backend/_nvidia/forgetting`。在 NVIDIA 上，运行时自动选择兼容的 Hopper 实现，否则使用通用路径，支持 16、32、60、64、100、128 这些 head dimension。[Ascend 910B 实现](./src/flag_attn/runtime/backend/_ascend/forgetting_attention.py) 仅支持前向，支持 FP16 和 BF16，head dimension 为 16–128。Ascend ACP 会校验显式阈值在 FP32 中有限且非正，并将对数遗忘门非正作为调用方约定。Auto 使用输入 dtype 计算通用公式，再转换为 FP32。Auto 得到 `-inf` 时，该头保留所有 Key 块。启动 Python 前设置 `FLAG_ATTN_FORCE_GENERIC=1`，即可通过相同顶层 API 和 `pytest -m parallel_forgetting_attn` 验证通用实现。顶层 `naive_forgetting_attention`、`prepare_forgetting_attention` 和 `capture_forgetting_attention` 分别提供测试使用的参考实现、前缀与剪枝边界准备、启动跟踪接口。
+
+  `forgetting/naive.py` 中的上游通用参考实现是独立 Oracle：Ascend 后端只向其发布前向 tile 配置，参考实现与 Base 逐字节一致。验证脚本会补齐非 2 的幂 head dimension，展开分组 KV head，并将每个用例配置的 `sm_scale` 显式传给两条路径；上游测试会检查有限性，并将两条路径的输出逐位比较。
+
+  支持原生 Triton-Ascend 3.6.0.post2。私有子进程使用 `TRITON_ENABLE_TASKQUEUE=0`，根据原生启动器的参数打包代码生成带错误检查的启动适配器；所有实际提交 Kernel 的调用都经过它，无论是否使用 Workspace。MIX Kernel 绑定由调用方显式分配并保活的 Workspace；无 Workspace 的 Kernel 传入原生 null 指针，不分配任何缓冲区。适配器会检查编译资源元数据、CANN Kernel 提交与流同步返回码、原生 Capture 状态，以及提交后的执行状态。Eager 调用只有在提交与完成状态均确认后才释放本次调用的资源；任一状态不确定时，算子立即抛出异常，将本次调用的输入、输出、compiled kernel、launcher 与 Workspace 保留至进程退出，并拒绝该设备上的后续调用。JIT 编译、启动器构建、Poison 检查、Host 队列排空、Workspace 分配、Kernel 提交以及完成状态更新均在同一个每设备事务内完成：同一设备上的调用串行执行，包括冷编译与 Eager 完成等待；不同设备之间相互独立。
+
+  NPU Graph 捕获前需预热相同的 specialization。捕获支持标量阈值及 `None`；Auto 与 Tensor 阈值需要主机侧校验，会在捕获时抛出错误。捕获期间的 Workspace 是普通的 `torch.empty` NPU 分配，其生命周期遵循 torch_npu 的 Graph 捕获内存管理。适配器会校验原生 Capture 状态，在合法捕获期间跳过 eager 同步，因此捕获阶段的检查只覆盖提交，并不等同于 Graph Replay 的完成检查。启动器构建超时为 600 秒；超时会杀死整个构建进程组，回收等待有界。父进程退出也会终止构建进程组。Ascend 后端向逐位测试使用的通用参考实现发布 128 行 × 64 键的 tile 配置；Kernel 始终保留 128 查询的 ACP 分组：prefill 在 D<=64 时使用 128 行 tile，D>64 时使用 64 行 tile，同一组内的两个 64 行 tile 共享 ACP 起点，decode 每组 1 个查询。64 键块使 64 行 Ascend tile 与参考实现的 128 行 tile 都落在编译器 192 KiB 的向量缓冲区内。其他后端保持原有 tile 配置。
+
 - [`fused_attnres`](./src/flag_attn/FLA/attnres/fused.py) 聚合多个残差源：每个源先做 RMS 归一化用于与 `query` 打分，再由源维度上的 softmax 混合原始残差，`output_rms_weight` 可选地融合下一子层所需的 RMSNorm。该算子仅用于推理、不提供 autograd 公式，针对 Kimi K3 形状优化，支持最多 16 个源和最大 8192 的 hidden size。
 
 这些 alpha API 针对特定模型布局进行了优化。集成前请阅读对应 docstring 和测试，其参数与后端约束仍可能变化。
@@ -426,7 +434,7 @@ FlagAttention/
 │   ├── sage_attention/             # INT8 Q/K 量化与注意力
 │   ├── diffkv_attention/           # Paged DiffKV，Triton 与 TLE 路径
 │   ├── inkling_fa4/                # 纯 Triton FA4 相对注意力
-│   ├── forgetting_attention/       # Forgetting Attention 及 naive 参考实现
+│   ├── forgetting/                 # Forgetting Attention 及 naive 参考实现
 │   │
 │   │   # 第 2 层 —— 厂商分发
 │   ├── runtime/

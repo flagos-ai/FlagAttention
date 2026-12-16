@@ -18,7 +18,7 @@ import torch
 
 from flag_attn import runtime
 
-from .attention import (
+from .parallel_moba import (
     _attention_launch_config,
     _fused_merge_softmax_triton,
     _routed_sparse_attention_triton,
@@ -45,9 +45,10 @@ from .routing import (
 )
 
 
-# Soft budget for routed-attention output payloads processed in one pass. It
-# is neither a strict peak-memory limit nor an accounting of all workspace.
-_SPARSE_ROUTE_OUT_BUDGET_BYTES = 512 * 1024 * 1024
+# Batch routes to amortize routing and merging. Keep an individual FP16/BF16
+# payload within 2**31 elements for int32 element offsets. One rank is the
+# minimum allocation, so this is not a peak memory guarantee.
+_SPARSE_ROUTE_OUT_BUDGET_BYTES = 4 * 1024**3
 
 
 class MixedAttention(torch.autograd.Function):
@@ -272,7 +273,6 @@ def _moba_attn_varlen_inference(
     seqlen, num_q_heads, head_dim = q.shape
     (
         cu_chunk,
-        chunk_end,
         valid_historical,
         max_chunks_per_sequence,
     ) = _build_dense_chunk_metadata_triton(
@@ -308,11 +308,11 @@ def _moba_attn_varlen_inference(
     selected_chunks = _compute_selected_chunks_batched_streaming_triton(
         q,
         chunk_means,
-        chunk_end,
         cu_seqlens,
         max_seqlen,
         max_chunks_per_sequence,
         historical_topk,
+        moba_chunk_size,
     )
     block_m = _attention_launch_config(head_dim)[0]
     bytes_per_rank = seqlen * num_q_heads * head_dim * q.element_size()
@@ -320,6 +320,7 @@ def _moba_attn_varlen_inference(
         1,
         min(
             historical_topk,
+            (2**31 - 1) // (seqlen * num_q_heads),
             _SPARSE_ROUTE_OUT_BUDGET_BYTES // max(bytes_per_rank, 1),
         ),
     )
@@ -364,6 +365,7 @@ def _moba_attn_varlen_inference(
             next_out.view(-1, head_dim),
             next_lse,
         )
+        del route_out, route_lse
         current_out, next_out = next_out, current_out
         current_lse, next_lse = next_lse, current_lse
     return current_out

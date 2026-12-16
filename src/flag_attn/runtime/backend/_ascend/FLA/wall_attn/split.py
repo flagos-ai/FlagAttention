@@ -306,14 +306,15 @@ def _wall_split_impl(q, k, v, g, sink_bias, scale, window_size, cu_seqlens, g_sc
     if even:
         _wall_qk2_kernel[(T // (2 * qk_bt), HQ, B)](
             q, k, P, scores, scale, T, H=H, HQ=HQ, K=K, BT=qk_bt, BS=qk_bs,
-            COV=pv_bs, LD_S=ld_s)
+            COV=pv_bs, LD_S=ld_s, enable_auto_blockify=False)
     else:
         _wall_qk_kernel[(triton.cdiv(T, qk_bt), HQ, B)](
             q, k, P, scores, o, scale, T,
             B=B, H=H, HQ=HQ, K=K, BT=qk_bt, BS=qk_bs, BK=qk_bk,
-            LD_S=ld_s, COV=pv_bs, EVEN=even)
+            LD_S=ld_s, COV=pv_bs, EVEN=even, enable_auto_blockify=False)
     pv_grid = (triton.cdiv(T, pv_bt), HQ, B)
     _wall_pv_kernel[pv_grid](scores, v, o, T,
                              B=B, H=H, HQ=HQ, K=K, V=V, BT=pv_bt, BS=pv_bs, BV=pv_bv,
-                             LD_S=ld_s, EVEN=even, DOTDEN=q.dtype == torch.bfloat16)
+                             LD_S=ld_s, EVEN=even, DOTDEN=q.dtype == torch.bfloat16,
+                             enable_auto_blockify=False)
     return o, None
