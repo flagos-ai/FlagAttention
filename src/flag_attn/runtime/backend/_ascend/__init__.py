@@ -4,6 +4,8 @@
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "infllmv2_attention": (".infllmv2", "infllmv2_attention"),
+    "infllmv2_decode": (".infllmv2", "infllmv2_decode"),
     "SPARSE_BLOCK_SIZE": (".msa", "SPARSE_BLOCK_SIZE"),
     "minimax_m3_index_score": (".msa", "minimax_m3_index_score"),
     "minimax_m3_index_topk": (".msa", "minimax_m3_index_topk"),
