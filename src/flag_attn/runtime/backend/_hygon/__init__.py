@@ -47,6 +47,7 @@ _OPERATOR_EXPORTS = {
     "chunk_kda_fwd_infer": (".FLA.kda.chunk", "chunk_kda_fwd_infer"),
     "parallel_nsa": (".FLA.nsa.parallel", "parallel_nsa"),
     "parallel_nsa_compression": (".FLA.nsa.compression", "parallel_nsa_compression"),
+    "chunk_gated_delta_rule": (".FLA.gated_delta_rule.api", "chunk_gated_delta_rule"),
     "chunk_gla": (".FLA.gla", "chunk_gla"),
     "chunk_log_linear_attn": (".FLA.log_linear_attn", "chunk_log_linear_attn"),
     "log_linear_attn": (".FLA.log_linear_attn", "log_linear_attn"),
