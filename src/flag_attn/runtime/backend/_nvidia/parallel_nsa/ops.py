@@ -13,7 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_attn.parallel_nsa.index import prepare_chunk_indices
+from flag_attn.nsa.index import prepare_chunk_indices
 from ._compat import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, contiguous, maxnreg_kwargs
 from .utils import ensure_triton_allocator, nsa_num_warps
 

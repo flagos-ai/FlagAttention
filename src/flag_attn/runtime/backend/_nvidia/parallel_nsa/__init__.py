@@ -4,6 +4,8 @@
 """Blackwell-optimized NVIDIA Native Sparse Attention."""
 
 from .compression import (
+    can_use_compression_gluon,
+    compression_gluon_fwd,
     parallel_nsa_compression,
     parallel_nsa_compression_bwd,
     parallel_nsa_compression_fwd,
@@ -56,5 +58,3 @@ __all__ = [
     "parallel_nsa_topk_scores_kernel",
     "parallel_nsa_topk_select_kernel",
 ]
-
-from .compression_gluon import can_use_compression_gluon, compression_gluon_fwd

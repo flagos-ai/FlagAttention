@@ -27,7 +27,7 @@ import triton.language as tl
 import triton.language.extra.libdevice as tldevice
 from packaging.version import Version
 
-from flag_attn.parallel_nsa.utils import input_guard as contiguous  # noqa: F401
+from flag_attn.nsa.utils import input_guard as contiguous  # noqa: F401
 
 
 def _cuda_available():

@@ -15,7 +15,6 @@ import torch
 import triton
 import triton.language as tl
 
-from .compression_gluon import can_use_compression_gluon, compression_gluon_fwd
 from .ops import parallel_attn_bwd_preprocess
 from .utils import (
     _env_flag,
@@ -32,7 +31,7 @@ from .utils import (
     scalar_max_1d,
     select_nsa_exp2_mode,
 )
-from flag_attn.parallel_nsa.index import prepare_chunk_indices, prepare_chunk_offsets, prepare_token_indices
+from flag_attn.nsa.index import prepare_chunk_indices, prepare_chunk_offsets, prepare_token_indices
 from ._compat import exp2, log2, make_tensor_descriptor, unflatten_program_id
 from ._compat import (
     IS_NVIDIA_BLACKWELL,
@@ -46,6 +45,16 @@ from ._compat import (
     get_multiprocessor_count,
     maxnreg_kwargs,
 )
+
+try:
+    from .compression_gluon import can_use_compression_gluon, compression_gluon_fwd
+except ImportError:
+    # Older Triton releases lack Gluon or its Blackwell bindings.
+    def can_use_compression_gluon(*args, **kwargs):
+        return False
+
+    def compression_gluon_fwd(*args, **kwargs):
+        raise ImportError("Gluon compression requires Triton with Blackwell support")
 
 
 def _select_compression_bq(
@@ -1732,6 +1741,7 @@ class ParallelNSACompressionFunction(torch.autograd.Function):
         )
 
 
+@contiguous
 def parallel_nsa_compression(
     q: torch.Tensor,
     k: torch.Tensor,

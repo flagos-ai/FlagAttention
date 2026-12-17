@@ -41,7 +41,7 @@ from .utils import (
     select_nsa_exp2_mode,
 )
 from .csr import prepare_block_csr
-from flag_attn.parallel_nsa.index import prepare_chunk_indices, prepare_token_indices
+from flag_attn.nsa.index import prepare_chunk_indices, prepare_token_indices
 from ._compat import exp2, log2, make_tensor_descriptor
 from .topk import parallel_nsa_topk
 from ._compat import (
@@ -1348,33 +1348,16 @@ def _combined_forward(ctx, q, k, v, g_cmp, g_slc, block_indices, block_counts, b
     kc = vc = oc = lc = None
     if g_cmp is not None:
         kc, vc = nvidia_mean_pooling_kv_fwd(k, v, block_size, cu_k, ci)
-        compressed = parallel_nsa_compression_fwd(
-            q, kc, vc, k.shape[1], block_size, scale, cu_q, cu_k, ti, block_counts if block_indices is None else None
+        oc, lc, block_indices = parallel_nsa_compression_fwd(
+            q, kc, vc, k.shape[1], block_size, scale, cu_q, cu_k, ti, block_counts
         )
-        oc, lc = compressed[:2]
-        computed = compressed[2] if len(compressed) == 3 else None
-        if block_indices is None:
-            block_indices = computed
-            if block_indices is None:
-                block_indices = parallel_nsa_topk(
-                    q=q,
-                    k=kc,
-                    lse=lc,
-                    TK=k.shape[1],
-                    block_counts=block_counts,
-                    block_size=block_size,
-                    scale=scale,
-                    cu_seqlens=cu_seqlens,
-                    token_indices=ti,
-                )
-        elif g_cmp is not None:
-            warnings.warn("`block_indices` is provided, overriding the selection computed from compression")
     if block_indices is None:
-        kc, _ = nvidia_mean_pooling_kv_fwd(k, v, block_size, cu_k, ci)
+        if kc is None:
+            kc, _ = nvidia_mean_pooling_kv_fwd(k, v, block_size, cu_k, ci)
         block_indices = parallel_nsa_topk(
             q=q,
             k=kc,
-            lse=None,
+            lse=lc,
             TK=k.shape[1],
             block_counts=block_counts,
             block_size=block_size,
@@ -1525,7 +1508,7 @@ def parallel_nsa(
         block_indices (torch.LongTensor):
             Block indices of shape `[B, TQ, H, S]`.
             `S` is the number of selected blocks for each query token, which is set to 16 in the paper.
-            Will override the computed block indices from compression if provided.
+            Ignored when `g_cmp` is provided.
         block_counts (Optional[Union[torch.LongTensor, int]]):
             Number of selected blocks for each query.
             If a tensor is provided, with shape `[B, TQ, H]`,
@@ -1547,6 +1530,14 @@ def parallel_nsa(
         o (torch.Tensor):
             Outputs of shape `[B, T, HQ, V]`.
     """
+    if g_cmp is not None and block_indices is not None:
+        warnings.warn("`block_indices` will be ignored when `g_cmp` is provided")
+        block_indices = None
+    if window_size > 0 and flash_attn_func is None:
+        raise ImportError(
+            "Flash Attention is required for sliding window attention. "
+            "Install it via `pip install flash-attn --no-build-isolation`"
+        )
     # Tensor Core dot operands must share a dtype; casts retain input gradients.
     if k.dtype != q.dtype:
         k = k.to(q.dtype)
@@ -1584,49 +1575,27 @@ def parallel_nsa(
         return FusedParallelNSACombinedFunction.apply(
             q, k, v, g_cmp, g_slc, block_indices, block_counts, block_size, scale, cu_seqlens
         )
-    o_cmp, lse_cmp = None, None
+    o_cmp, lse_cmp, k_cmp = None, None, None
     if g_cmp is not None:
         k_cmp, v_cmp = nvidia_mean_pooling_kv(k, v, block_size, cu_seqlens_k)
-        if block_indices is None:
-            o_cmp, lse_cmp, block_indices = parallel_nsa_compression(
-                q=q,
-                k=k_cmp,
-                v=v_cmp,
-                TK=k.shape[1],
-                block_size=block_size,
-                scale=scale,
-                cu_seqlens=cu_seqlens,
-                block_counts=block_counts,
-            )
-            if block_indices is None:
-                block_indices = parallel_nsa_topk(
-                    q=q,
-                    k=k_cmp,
-                    lse=lse_cmp,
-                    TK=k.shape[1],
-                    block_counts=block_counts,
-                    block_size=block_size,
-                    scale=scale,
-                    cu_seqlens=cu_seqlens,
-                )
-        else:
-            o_cmp, lse_cmp = parallel_nsa_compression(
-                q=q,
-                k=k_cmp,
-                v=v_cmp,
-                TK=k.shape[1],
-                block_size=block_size,
-                scale=scale,
-                cu_seqlens=cu_seqlens,
-            )
-            warnings.warn("`block_indices` is provided, overriding the selection computed from compression")
+        o_cmp, lse_cmp, block_indices = parallel_nsa_compression(
+            q=q,
+            k=k_cmp,
+            v=v_cmp,
+            TK=k.shape[1],
+            block_size=block_size,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            block_counts=block_counts,
+        )
     if block_indices is None:
-        k_select, _ = nvidia_mean_pooling_kv_fwd(k, v, block_size, cu_seqlens_k)
+        if k_cmp is None:
+            k_cmp, _ = nvidia_mean_pooling_kv_fwd(k, v, block_size, cu_seqlens_k)
         block_indices = parallel_nsa_topk(
             q=q,
-            k=k_select,
+            k=k_cmp,
             TK=k.shape[1],
-            lse=None,
+            lse=lse_cmp,
             block_counts=block_counts,
             block_size=block_size,
             scale=scale,

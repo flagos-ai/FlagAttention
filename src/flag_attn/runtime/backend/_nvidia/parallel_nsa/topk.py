@@ -15,7 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_attn.parallel_nsa.index import prepare_chunk_indices, prepare_chunk_offsets, prepare_token_indices
+from flag_attn.nsa.index import prepare_chunk_indices, prepare_chunk_offsets, prepare_token_indices
 from ._compat import (
     IS_NVIDIA_BLACKWELL,
     autotune_cache_kwargs,
