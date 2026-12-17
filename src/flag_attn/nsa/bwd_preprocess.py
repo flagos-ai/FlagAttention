@@ -18,7 +18,7 @@ def parallel_attn_bwd_kernel_preprocess(
     B: tl.constexpr,
     V: tl.constexpr,
 ):
-    i_n = tl.program_id(0)
+    i_n = tl.program_id(0).to(tl.int64)
     o_d = tl.arange(0, B)
     m_d = o_d < V
 
