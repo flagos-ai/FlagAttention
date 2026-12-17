@@ -17,15 +17,65 @@
 from __future__ import annotations
 
 import os
-from typing import Any
+import threading
+from typing import Any, NamedTuple
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_attn.inkling_fa4.relative_attention import _validate_inputs
+
 from . import launch_configs
 
 _TLE_UNAVAILABLE = "TLE is unavailable on MetaX"
+
+
+class _LaunchInputs(NamedTuple):
+    q: torch.Tensor
+    key_cache: torch.Tensor
+    value_cache: torch.Tensor
+    rel_logits: torch.Tensor
+    out: torch.Tensor | None
+    block_table: torch.Tensor
+    cache_seqlens: torch.Tensor
+    cu_seqlens_q: torch.Tensor
+
+
+class _PagedLaunch(NamedTuple):
+    signature: tuple
+    launch: Any
+    strides: tuple
+    constants: tuple
+
+
+class _DecodeLaunch(NamedTuple):
+    signature: tuple
+    stage_qk: Any
+    stage_v: Any
+    scores_shape: tuple[int, int]
+    qk_meta: tuple
+    v_meta: tuple
+
+
+# Cache only launch metadata, never tensors or streams.
+_last_launch = threading.local()
+
+
+def _paged_args(inputs: _LaunchInputs, scale, strides, constants, partials=None):
+    q, k, v, rel, out, table, lengths, cu = inputs
+    if partials is None:
+        # Unused placeholders for the single-split kernel.
+        partials = (out, out, out)
+    return (q, k, v, rel, out, *partials, table, lengths, cu, *strides, scale, *constants)
+
+
+def _decode_args(inputs: _LaunchInputs, scale, scores, qk_meta, v_meta):
+    q, k, v, rel, out, table, lengths, cu = inputs
+    return (
+        (q, k, rel, table, lengths, cu, scores, scale, *qk_meta),
+        (scores, v, table, lengths, cu, out, *v_meta),
+    )
 
 
 @torch.no_grad()
@@ -56,6 +106,41 @@ def inkling_fa4_rel_attention_triton(
 
     This is an inference-only implementation.
     """
+    # A matching signature has already passed every metadata check below.
+    # Keep the current pointers, scale and stream dynamic on every call.
+    inputs = _LaunchInputs(q, key_cache, value_cache, rel_logits, out, block_table, cache_seqlens, cu_seqlens_q)
+    signature = None
+    if (
+        type(num_splits) is int and num_splits == 1 and out is not None
+        and type(softmax_scale) is float and type(causal) is bool
+        and type(max_seqlen_q) is int and type(rel_extent) is int
+        and type(window_size) is tuple and len(window_size) == 2
+        and type(window_size[0]) is int and type(window_size[1]) is int
+        and type(rel_logits) is torch.Tensor and rel_logits.is_contiguous()
+        and type(q) is torch.Tensor and q.is_cuda and q.device.index == torch.cuda.current_device()
+        and not getattr(_fa4_rel_attn_paged_kernel, "pre_run_hooks", ())
+        and not os.getenv("FLAGTREE_LITE_DIST")
+    ):
+        # Check alignment and collect the cache key in one pass.
+        metadata = []
+        for tensor in inputs:
+            if type(tensor) is not torch.Tensor or tensor.data_ptr() % 16:
+                break
+            metadata.append((tensor.device, tensor.dtype, tensor.shape, tensor.stride()))
+        else:
+            signature = (max_seqlen_q, causal, window_size, rel_extent, tuple(metadata))
+            cached = getattr(_last_launch, "entry", None)
+            if cached is not None and cached.signature == signature:
+                if isinstance(cached, _DecodeLaunch):
+                    scores = torch.empty(cached.scores_shape, device=q.device, dtype=torch.float32)
+                    qk_args, v_args = _decode_args(inputs, softmax_scale, scores, cached.qk_meta, cached.v_meta)
+                    cached.stage_qk(*qk_args)
+                    cached.stage_v(*v_args)
+                else:
+                    cached.launch(*_paged_args(inputs, softmax_scale, cached.strides, cached.constants))
+                return out
+
+    _check_metax_support(inputs)
     _validate_inputs(
         q=q,
         key_cache=key_cache,
@@ -105,6 +190,9 @@ def inkling_fa4_rel_attention_triton(
             device=q.device,
         )
 
+    if inputs.rel_logits is not rel_logits or inputs.out is None:
+        inputs = inputs._replace(rel_logits=rel_logits, out=out)
+
     # FA4 explicitly zeroes empty-Q output instead of returning uninitialized
     # storage. No scheduler coordinate exists for an empty batch or query.
     if batch_size == 0 or q.shape[0] == 0:
@@ -117,6 +205,32 @@ def inkling_fa4_rel_attention_triton(
     # work.  Reading cache_seqlens.max().item() here would serialize every
     # serving invocation with the CPU.
     max_seqlen_k_bound = block_table.shape[1] * block_size
+    # Spread long, low-batch decode across KV tiles, then normalize each row once.
+    # Start at 16 serial KV tiles. Cap the FP32 buffer at 1 MiB and the reduction at 8192 keys.
+    if (
+        num_splits == 1 and max_seqlen_q == 1 and resolved_causal and not is_local
+        and 512 <= max_seqlen_k_bound <= 8192 and batch_size * num_heads <= 32
+        and head_dim_q <= 128 and head_dim_q & (head_dim_q - 1) == 0
+        and all(t.is_contiguous() for t in (q, key_cache, value_cache, block_table, rel_logits))
+    ):
+        cap = max_seqlen_k_bound
+        shape = (q.shape[0] * num_heads, cap)
+        scores = torch.empty(shape, device=q.device, dtype=torch.float32)
+        rows = batch_size * num_heads
+        tile_k, tile_d = 32, 8
+        grid_qk = (triton.cdiv(cap, tile_k), rows, 1)
+        grid_v = (head_dim_v // tile_d, rows, 1)
+        qk_meta = (num_heads, num_kv_heads, head_dim_q, block_size, cap, rel_extent, tile_k)
+        v_meta = (
+            *out.stride(), num_heads, num_kv_heads, head_dim_v, block_size, cap,
+            triton.next_power_of_2(cap), tile_d,
+        )
+        qk_args, v_args = _decode_args(inputs, softmax_scale, scores, qk_meta, v_meta)
+        qk = _decode_scores_kernel[grid_qk](*qk_args, num_warps=2, num_stages=1)
+        pv = _decode_value_kernel[grid_v](*v_args, num_warps=8, num_stages=1)
+        if signature is not None and hasattr(qk, "__getitem__") and hasattr(pv, "__getitem__"):
+            _last_launch.entry = _DecodeLaunch(signature, qk[grid_qk], pv[grid_v], shape, qk_meta, v_meta)
+        return out
     dot_tile = launch_configs.BLOCK_Q
     pack_gqa = q_heads_per_kv_head > 1
     scheduler_heads = num_kv_heads if pack_gqa else num_heads
@@ -145,75 +259,34 @@ def inkling_fa4_rel_attention_triton(
             device=q.device,
         )
         partial_sum = torch.empty_like(partial_max)
+        partials = (partial_out, partial_max, partial_sum)
+        partial_strides = partial_out.stride()
+        stats_strides = partial_max.stride()
     else:
-        # Unused placeholders keep a single compiled kernel signature.
-        partial_out = out
-        partial_max = out
-        partial_sum = out
+        partials = None
+        partial_strides = (out.stride(0), 0, 0, 0)
+        stats_strides = (out.stride(0), 0, 0)
     grid = (max_q_blocks, batch_size * scheduler_heads, num_splits)
-    _fa4_rel_attn_paged_kernel[grid](
-        q_ptr=q,
-        k_ptr=key_cache,
-        v_ptr=value_cache,
-        rel_ptr=rel_logits,
-        out_ptr=out,
-        partial_out_ptr=partial_out,
-        partial_max_ptr=partial_max,
-        partial_sum_ptr=partial_sum,
-        block_table_ptr=block_table,
-        cache_seqlens_ptr=cache_seqlens,
-        cu_seqlens_q_ptr=cu_seqlens_q,
-        stride_q_t=q.stride(0),
-        stride_q_h=q.stride(1),
-        stride_q_d=q.stride(2),
-        stride_k_block=key_cache.stride(0),
-        stride_k_t=key_cache.stride(1),
-        stride_k_h=key_cache.stride(2),
-        stride_k_d=key_cache.stride(3),
-        stride_v_block=value_cache.stride(0),
-        stride_v_t=value_cache.stride(1),
-        stride_v_h=value_cache.stride(2),
-        stride_v_d=value_cache.stride(3),
-        stride_rel_t=rel_logits.stride(0),
-        stride_rel_h=rel_logits.stride(1),
-        stride_rel_d=rel_logits.stride(2),
-        stride_out_t=out.stride(0),
-        stride_out_h=out.stride(1),
-        stride_out_d=out.stride(2),
-        stride_partial_s=partial_out.stride(0),
-        stride_partial_t=partial_out.stride(1) if split_kv else 0,
-        stride_partial_h=partial_out.stride(2) if split_kv else 0,
-        stride_partial_d=partial_out.stride(3) if split_kv else 0,
-        stride_stats_s=partial_max.stride(0) if split_kv else 0,
-        stride_stats_t=partial_max.stride(1) if split_kv else 0,
-        stride_stats_h=partial_max.stride(2) if split_kv else 0,
-        stride_bt_b=block_table.stride(0),
-        stride_bt_block=block_table.stride(1),
-        softmax_scale=softmax_scale,
-        NUM_HEADS=num_heads,
-        NUM_KV_HEADS=num_kv_heads,
-        SCHEDULER_HEADS=scheduler_heads,
-        Q_HEADS_PER_KV_HEAD=q_heads_per_kv_head,
-        PACK_GQA=pack_gqa,
-        NUM_SPLITS=num_splits,
-        SPLIT_KV=split_kv,
-        HEAD_DIM_Q=head_dim_q,
-        HEAD_DIM_V=head_dim_v,
-        BLOCK_D_Q=max(dot_tile, triton.next_power_of_2(head_dim_q)),
-        BLOCK_D_V=max(dot_tile, triton.next_power_of_2(head_dim_v)),
-        REL_EXTENT=rel_extent,
-        REL_COVERS_VISIBLE_PAST=rel_extent >= max_seqlen_k_bound or (is_local and window_left < rel_extent),
-        BLOCK_SIZE=block_size,
-        BLOCK_Q=dot_tile,
-        BLOCK_K=block_k,
-        CAUSAL=resolved_causal,
-        LOCAL=is_local,
-        WINDOW_LEFT=0 if window_left is None else window_left,
-        WINDOW_RIGHT=0 if window_right is None else window_right,
-        SINGLE_QUERY=max_seqlen_q == 1,
-        SINGLE_TILE_SHORTCUT=single_tile_shortcut,
-        **kernel_options,
+    strides = (
+        *q.stride(), *key_cache.stride(), *value_cache.stride(), *rel_logits.stride(),
+        *out.stride(), *partial_strides, *stats_strides, *block_table.stride(),
     )
+    # Keep positional arguments in the same order as the kernel signature.
+    constants = (
+        scheduler_heads, q_heads_per_kv_head, pack_gqa,
+        num_splits, split_kv, head_dim_q, head_dim_v,
+        max(dot_tile, triton.next_power_of_2(head_dim_q)),
+        max(dot_tile, triton.next_power_of_2(head_dim_v)),
+        rel_extent, rel_extent >= max_seqlen_k_bound or (is_local and window_left < rel_extent),
+        block_size, dot_tile, block_k, resolved_causal, is_local,
+        0 if window_left is None else window_left,
+        0 if window_right is None else window_right,
+        single_tile_shortcut, max_seqlen_q == 1,
+    )
+    args = _paged_args(inputs, softmax_scale, strides, constants, partials)
+    compiled = _fa4_rel_attn_paged_kernel[grid](*args, **kernel_options)
+    if signature is not None and hasattr(compiled, "__getitem__"):
+        _last_launch.entry = _PagedLaunch(signature, compiled[grid], strides, constants)
     if split_kv:
         combine_block_s, combine_block_d, combine_warps = launch_configs.get_combine_config(
             output_rows=q.shape[0] * num_heads,
@@ -247,99 +320,77 @@ def inkling_fa4_rel_attention_triton(
     return out
 
 
-def _validate_inputs(
-    *,
-    q: torch.Tensor,
-    key_cache: torch.Tensor,
-    value_cache: torch.Tensor,
-    block_table: torch.Tensor,
-    cache_seqlens: torch.Tensor,
-    cu_seqlens_q: torch.Tensor,
-    max_seqlen_q: int,
-    window_size: tuple[int, int],
-    rel_extent: int,
-    rel_logits: torch.Tensor,
-    num_splits: int,
-    out: torch.Tensor | None,
-) -> None:
-    tensors = (
-        q,
-        key_cache,
-        value_cache,
-        block_table,
-        cache_seqlens,
-        cu_seqlens_q,
-        rel_logits,
-    )
-    if not all(t.is_cuda for t in tensors):
-        raise ValueError("all attention inputs must be CUDA tensors")
-    if len({t.device for t in tensors}) != 1:
-        raise ValueError("all attention inputs must be on the same CUDA device")
-    if q.ndim != 3:
-        raise ValueError("q must have shape [total_q, num_heads, head_dim]")
-    if key_cache.ndim != 4 or value_cache.ndim != 4:
-        raise ValueError("key_cache and value_cache must have shape [num_blocks, block_size, num_kv_heads, head_dim]")
-    if q.shape[1] <= 0 or key_cache.shape[2] <= 0:
-        raise ValueError("Q and KV head counts must be positive")
-    if key_cache.shape[1] <= 0:
-        raise ValueError("KV cache block_size must be positive")
-    if key_cache.shape[:3] != value_cache.shape[:3]:
-        raise ValueError("key_cache and value_cache block, token, and head shapes must match")
-    if block_table.ndim != 2:
-        raise ValueError("block_table must have shape [batch, max_num_blocks]")
-    if cache_seqlens.ndim != 1:
-        raise ValueError("cache_seqlens must have shape [batch]")
-    if cu_seqlens_q.ndim != 1:
-        raise ValueError("cu_seqlens_q must have shape [batch + 1]")
-    batch_size = cache_seqlens.shape[0]
-    if block_table.shape[0] != batch_size:
-        raise ValueError("block_table and cache_seqlens batch sizes differ")
-    if cu_seqlens_q.shape[0] != batch_size + 1:
-        raise ValueError("cu_seqlens_q must contain batch_size + 1 entries")
-    if rel_logits.shape != (q.shape[0], q.shape[1], rel_extent):
-        raise ValueError("rel_logits must have shape [total_q, num_heads, rel_extent]")
-    if key_cache.shape[3] != q.shape[2]:
-        raise ValueError("Q and K head dimensions must match")
-    alignment = 16 // q.element_size()
-    if not (
-        8 <= q.shape[2] <= 512
-        and 8 <= value_cache.shape[3] <= 512
-        and q.shape[2] % alignment == 0
-        and value_cache.shape[3] % alignment == 0
-    ):
-        raise ValueError(f"Q/K and V head dimensions must be in [8, 512] and aligned to {alignment} elements")
-    if q.shape[1] % key_cache.shape[2] != 0:
-        raise ValueError("num_heads must be divisible by num_kv_heads")
+def _check_metax_support(inputs: _LaunchInputs) -> None:
+    q, key_cache, value_cache, rel_logits, _, block_table, cache_seqlens, cu_seqlens_q = inputs
+    # Keep malformed shapes and inconsistent arguments in the shared validator.
     if q.dtype not in (torch.bfloat16, torch.float16):
-        raise TypeError("q must use torch.bfloat16 or torch.float16")
-    if key_cache.dtype != q.dtype or value_cache.dtype != q.dtype:
-        raise TypeError("the current Triton path requires Q, K, and V to match")
-    if rel_logits.dtype != q.dtype:
-        raise TypeError("rel_logits and q must have the same dtype")
-    if block_table.dtype != torch.int32:
-        raise TypeError("block_table must use torch.int32")
-    if cache_seqlens.dtype != torch.int32 or cu_seqlens_q.dtype != torch.int32:
-        raise TypeError("sequence metadata must use torch.int32")
-    if cache_seqlens.stride(0) != 1 or cu_seqlens_q.stride(0) != 1:
-        raise ValueError("sequence metadata must be contiguous")
-    if max_seqlen_q < 0:
-        raise ValueError("max_seqlen_q must be non-negative")
-    if rel_extent <= 0:
-        raise ValueError("rel_extent must be positive")
-    if (
-        not isinstance(window_size, tuple)
-        or len(window_size) != 2
-        or not all(isinstance(v, int) and v >= -1 for v in window_size)
-    ):
-        raise ValueError("window_size must be a pair of integers >= -1")
-    if num_splits <= 0:
-        raise ValueError("num_splits must be positive")
-    if out is not None:
-        if not out.is_cuda or out.device != q.device:
-            raise ValueError("out must be on the same CUDA device as q")
-        expected_out_shape = (q.shape[0], q.shape[1], value_cache.shape[3])
-        if out.shape != expected_out_shape or out.dtype != q.dtype:
-            raise ValueError("out must have shape [total_q, num_heads, value_head_dim] and the same dtype as q")
+        raise NotImplementedError("MetaX attention supports only BF16 and FP16")
+    if any(t.dtype != q.dtype for t in (key_cache, value_cache, rel_logits)):
+        raise NotImplementedError("MetaX attention requires a single Q/K/V and bias dtype")
+    if any(t.dtype != torch.int32 for t in (block_table, cache_seqlens, cu_seqlens_q)):
+        raise NotImplementedError("MetaX page tables and sequence metadata require int32")
+    if any(t.ndim == 1 and t.stride(0) != 1 for t in (cache_seqlens, cu_seqlens_q)):
+        raise NotImplementedError("MetaX sequence metadata requires unit stride")
+    if q.ndim == 3 and value_cache.ndim == 4:
+        if any(d < 8 or d > 512 or d % 8 for d in (q.shape[2], value_cache.shape[3])):
+            raise NotImplementedError("MetaX head dimensions must be multiples of 8 in [8, 512]")
+
+
+@triton.jit
+def _decode_scores_kernel(
+    Q, K, Rel, Table, Lens, Cu, Scores, scale,
+    H: tl.constexpr, HK: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
+    CAP: tl.constexpr, EXTENT: tl.constexpr, TILE: tl.constexpr,
+):
+    seq_head = tl.program_id(1)
+    seq = seq_head // H
+    head = seq_head % H
+    start = tl.load(Cu + seq)
+    if start == tl.load(Cu + seq + 1):
+        return
+    length = tl.load(Lens + seq)
+    t = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    d = tl.arange(0, D)
+    valid = t < length
+    page = tl.load(Table + seq * (CAP // PAGE) + t // PAGE, valid, 0)
+    token = page.to(tl.int64) * PAGE + t % PAGE
+    kv_head = head // (H // HK)
+    row = start * H + head
+    q = tl.load(Q + row * D + d)
+    k = tl.load(K + (token[:, None] * HK + kv_head) * D + d[None, :], valid[:, None], 0.0)
+    dot = tl.sum(k.to(tl.float32) * q[None, :].to(tl.float32), axis=1)
+    dist = length - 1 - t
+    bias = tl.load(Rel + row.to(tl.int64) * EXTENT + dist, valid & (dist < EXTENT), 0.0)
+    tl.store(Scores + row * CAP + t, dot * scale + bias.to(tl.float32), valid)
+
+
+@triton.jit
+def _decode_value_kernel(
+    Scores, V, Table, Lens, Cu, Out, stride_t, stride_h, stride_d,
+    H: tl.constexpr, HK: tl.constexpr, DV: tl.constexpr, PAGE: tl.constexpr,
+    CAP: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    seq_head = tl.program_id(1)
+    seq = seq_head // H
+    head = seq_head % H
+    start = tl.load(Cu + seq)
+    if start == tl.load(Cu + seq + 1):
+        return
+    row = start * H + head
+    length = tl.load(Lens + seq)
+    t = tl.arange(0, BLOCK_K)
+    d = tl.program_id(0) * BLOCK_D + tl.arange(0, BLOCK_D)
+    valid = t < length
+    x = tl.load(Scores + row * CAP + t, valid, -float("inf"))
+    peak = tl.max(x, axis=0)
+    weights = tl.exp(x - tl.where(peak != -float("inf"), peak, 0.0))
+    total = tl.sum(weights, axis=0)
+    page = tl.load(Table + seq * (CAP // PAGE) + t // PAGE, valid, 0)
+    token = page.to(tl.int64) * PAGE + t % PAGE
+    kv_head = head // (H // HK)
+    values = tl.load(V + (token[:, None] * HK + kv_head) * DV + d[None, :], valid[:, None], 0.0)
+    num = tl.sum(weights[:, None] * values.to(tl.float32), axis=0)
+    tl.store(Out + start * stride_t + head * stride_h + d * stride_d, num / tl.where(total > 0.0, total, 1.0))
 
 
 @triton.jit
@@ -382,8 +433,6 @@ def _fa4_rel_attn_paged_kernel(
     stride_bt_b,
     stride_bt_block,
     softmax_scale,
-    NUM_HEADS: tl.constexpr,
-    NUM_KV_HEADS: tl.constexpr,
     SCHEDULER_HEADS: tl.constexpr,
     Q_HEADS_PER_KV_HEAD: tl.constexpr,
     PACK_GQA: tl.constexpr,
@@ -546,9 +595,7 @@ def _fa4_rel_attn_paged_kernel(
             # identical entries.
             if BLOCK_K == BLOCK_SIZE:
                 physical_page = tl.load(
-                    block_table_ptr + seq_id * stride_bt_b + block_k * stride_bt_block,
-                    mask=block_k < num_k_blocks,
-                    other=0,
+                    block_table_ptr + seq_id * stride_bt_b + block_k * stride_bt_block
                 )
                 physical_block = physical_page + tl.zeros([BLOCK_K], tl.int32)
             elif BLOCK_K % BLOCK_SIZE == 0:
