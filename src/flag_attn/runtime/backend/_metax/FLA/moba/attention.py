@@ -19,8 +19,7 @@ import triton
 import triton.language as tl
 from triton import cdiv
 
-from .routing import _copy_triton
-
+from flag_attn.runtime import get_tuned_config
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 
@@ -590,6 +589,7 @@ def _routed_gqa_attn_fwd_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    STRIDE_CU: tl.constexpr,
 ):
     descriptor = tl.program_id(0)
     expert = tl.load(descriptor_experts_ptr + descriptor)
@@ -602,7 +602,7 @@ def _routed_gqa_attn_fwd_kernel(
     chunk_slot = expert // NUM_Q_HEADS
     batch = chunk_slot // MAX_CHUNKS_PER_SEQUENCE
     local_chunk = chunk_slot - batch * MAX_CHUNKS_PER_SEQUENCE
-    sequence_start = tl.load(cu_seqlens_ptr + batch)
+    sequence_start = tl.load(cu_seqlens_ptr + batch * STRIDE_CU)
     key_start = sequence_start + local_chunk * CHUNK_SIZE
 
     offs_m = tl.arange(0, BLOCK_M)
@@ -705,6 +705,7 @@ def _routed_sparse_attention_triton(
         route_out.stride(0),
         route_out.stride(1),
         q.shape[-1] ** -0.5,
+        STRIDE_CU=cu_seqlens.stride(0),
         NUM_Q_HEADS=num_q_heads,
         GROUP_SIZE=group_size,
         MAX_CHUNKS_PER_SEQUENCE=max_chunks_per_sequence,
@@ -720,14 +721,7 @@ def _routed_sparse_attention_triton(
 
 
 @triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_D": 32}, num_warps=1),
-        triton.Config({"BLOCK_D": 64}, num_warps=1),
-        triton.Config({"BLOCK_D": 128}, num_warps=1),
-        triton.Config({"BLOCK_D": 64}, num_warps=2),
-        triton.Config({"BLOCK_D": 128}, num_warps=2),
-        triton.Config({"BLOCK_D": 128}, num_warps=4),
-    ],
+    configs=get_tuned_config("_fused_merge_softmax_kernel"),
     key=["head_dim", "TOPK", "ROW_BUCKET", "GRID_2D"],
 )
 @triton.jit
@@ -741,7 +735,8 @@ def _fused_merge_softmax_kernel(
     final_lse_ptr,
     num_rows,
     head_dim,
-    stride_self_row,
+    stride_self_token,
+    stride_self_head,
     stride_self_d,
     stride_self_lse_head,
     stride_self_lse_token,
@@ -749,7 +744,8 @@ def _fused_merge_softmax_kernel(
     stride_moba_d,
     stride_route_rank,
     stride_route_row,
-    stride_out_row,
+    stride_out_token,
+    stride_out_head,
     stride_out_d,
     stride_final_lse_head,
     stride_final_lse_token,
@@ -810,12 +806,14 @@ def _fused_merge_softmax_kernel(
     self_factor = self_se * inv_total
     moba_factor = moba_se * inv_total
 
+    self_row = self_out_ptr + token * stride_self_token + head * stride_self_head
+    out_row = out_ptr + token * stride_out_token + head * stride_out_head
     offs_d = tl.arange(0, BLOCK_D)
 
     for d_start in range(0, head_dim, BLOCK_D):
         mask_d = (d_start + offs_d) < head_dim
 
-        self_ptrs = self_out_ptr + row_id * stride_self_row + (d_start + offs_d) * stride_self_d
+        self_ptrs = self_row + (d_start + offs_d) * stride_self_d
         self_vals = tl.load(self_ptrs, mask=mask_d, other=0.0).to(tl.float32)
         acc = self_vals * self_factor
 
@@ -830,7 +828,7 @@ def _fused_merge_softmax_kernel(
         scaled = moba_vals * moba_factor[:, None]
         acc = acc + tl.sum(scaled, axis=0)
 
-        out_ptrs = out_ptr + row_id * stride_out_row + (d_start + offs_d) * stride_out_d
+        out_ptrs = out_row + (d_start + offs_d) * stride_out_d
         tl.store(out_ptrs, acc, mask=mask_d)
 
 
@@ -843,12 +841,13 @@ def _fused_merge_softmax_triton(
     final_out: torch.Tensor,
     final_lse: torch.Tensor,
 ):
-    num_rows, head_dim = self_out.shape
+    num_tokens, num_heads, head_dim = self_out.shape
+    num_rows = num_tokens * num_heads
     topk = route_positions.shape[0]
 
     if topk == 0 or moba_out.numel() == 0:
-        _copy_triton(self_out, final_out)
-        _copy_triton(self_lse, final_lse)
+        final_out.copy_(self_out)
+        final_lse.copy_(self_lse)
         return
 
     block_topk = triton.next_power_of_2(topk)
@@ -870,7 +869,6 @@ def _fused_merge_softmax_triton(
         grid = (cdiv(num_rows, grid_y), grid_y)
         grid_2d = True
 
-
     _fused_merge_softmax_kernel[grid](
         self_out,
         self_lse,
@@ -883,6 +881,7 @@ def _fused_merge_softmax_triton(
         head_dim,
         self_out.stride(0),
         self_out.stride(1),
+        self_out.stride(2),
         self_lse.stride(0),
         self_lse.stride(1),
         moba_out.stride(0),
@@ -891,9 +890,10 @@ def _fused_merge_softmax_triton(
         route_positions.stride(1),
         final_out.stride(0),
         final_out.stride(1),
+        final_out.stride(2),
         final_lse.stride(0),
         final_lse.stride(1),
-        num_heads=self_lse.shape[0],
+        num_heads=num_heads,
         TOPK=block_topk,
         NUM_ROUTES=topk,
         ROW_BUCKET=row_bucket,

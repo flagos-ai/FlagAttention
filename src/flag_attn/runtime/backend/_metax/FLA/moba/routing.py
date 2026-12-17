@@ -21,6 +21,8 @@ import triton
 import triton.language as tl
 from triton import cdiv
 
+from flag_attn.runtime import get_tuned_config, torch_device_fn
+
 _PREFIX_SCAN_BLOCK = 1024
 
 
@@ -64,25 +66,12 @@ def _cast_triton(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return output
 
 
-def _copy_triton(input_tensor: torch.Tensor, output_tensor: torch.Tensor) -> None:
-    if input_tensor.numel() == 0:
-        return
-    block = 256
-    _cast_kernel[(cdiv(input_tensor.numel(), block),)](
-        input_tensor,
-        output_tensor,
-        input_tensor.numel(),
-        BLOCK=block,
-    )
-
-
 @triton.jit
 def _expand_kv_heads_kernel(
     k_ptr,
     v_ptr,
     expanded_k_ptr,
     expanded_v_ptr,
-    total_tokens,
     stride_k_t,
     stride_k_h,
     stride_k_d,
@@ -95,15 +84,12 @@ def _expand_kv_heads_kernel(
     stride_ev_t,
     stride_ev_h,
     stride_ev_d,
-    NUM_Q_HEADS: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     token = tl.program_id(0)
     q_head = tl.program_id(1)
-    if token >= total_tokens or q_head >= NUM_Q_HEADS:
-        return
     kv_head = q_head // GROUP_SIZE
     offsets_d = tl.arange(0, BLOCK_D)
     mask_d = offsets_d < HEAD_DIM
@@ -135,7 +121,6 @@ def _reduce_expanded_kv_grads_kernel(
     d_expanded_v_ptr,
     dk_ptr,
     dv_ptr,
-    total_tokens,
     stride_dek_t,
     stride_dek_h,
     stride_dek_d,
@@ -148,15 +133,12 @@ def _reduce_expanded_kv_grads_kernel(
     stride_dv_t,
     stride_dv_h,
     stride_dv_d,
-    NUM_KV_HEADS: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     token = tl.program_id(0)
     kv_head = tl.program_id(1)
-    if token >= total_tokens or kv_head >= NUM_KV_HEADS:
-        return
     offsets_d = tl.arange(0, BLOCK_D)
     mask_d = offsets_d < HEAD_DIM
     dk_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
@@ -198,7 +180,6 @@ class _ExpandKVHeads(torch.autograd.Function):
             v,
             expanded_k,
             expanded_v,
-            total_tokens,
             k.stride(0),
             k.stride(1),
             k.stride(2),
@@ -211,7 +192,6 @@ class _ExpandKVHeads(torch.autograd.Function):
             expanded_v.stride(0),
             expanded_v.stride(1),
             expanded_v.stride(2),
-            NUM_Q_HEADS=num_q_heads,
             GROUP_SIZE=group_size,
             HEAD_DIM=head_dim,
             BLOCK_D=block_d,
@@ -235,7 +215,6 @@ class _ExpandKVHeads(torch.autograd.Function):
             d_expanded_v,
             dk,
             dv,
-            total_tokens,
             d_expanded_k.stride(0),
             d_expanded_k.stride(1),
             d_expanded_k.stride(2),
@@ -248,7 +227,6 @@ class _ExpandKVHeads(torch.autograd.Function):
             dv.stride(0),
             dv.stride(1),
             dv.stride(2),
-            NUM_KV_HEADS=num_kv_heads,
             GROUP_SIZE=ctx.num_q_heads // num_kv_heads,
             HEAD_DIM=head_dim,
             BLOCK_D=block_d,
@@ -263,38 +241,7 @@ def _expand_kv_heads_triton(k, v, num_q_heads):
 
 
 @triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_ROWS": 4, "BYPASS_L1": False},
-            num_warps=4,
-            num_stages=1,
-        ),
-        triton.Config(
-            {"BLOCK_ROWS": 4, "BYPASS_L1": True},
-            num_warps=4,
-            num_stages=1,
-        ),
-        triton.Config(
-            {"BLOCK_ROWS": 8, "BYPASS_L1": False},
-            num_warps=8,
-            num_stages=1,
-        ),
-        triton.Config(
-            {"BLOCK_ROWS": 8, "BYPASS_L1": True},
-            num_warps=8,
-            num_stages=1,
-        ),
-        triton.Config(
-            {"BLOCK_ROWS": 16, "BYPASS_L1": False},
-            num_warps=8,
-            num_stages=1,
-        ),
-        triton.Config(
-            {"BLOCK_ROWS": 16, "BYPASS_L1": True},
-            num_warps=8,
-            num_stages=1,
-        ),
-    ],
+    configs=get_tuned_config("_gather_moba_q_kernel"),
     key=["head_dim"],
 )
 @triton.jit
@@ -384,7 +331,6 @@ def _gather_moba_q_backward_kernel(
     grad_output_ptr,
     indices_ptr,
     grad_q_ptr,
-    num_rows,
     stride_indices: tl.constexpr,
     head_dim,
     num_heads: tl.constexpr,
@@ -396,8 +342,6 @@ def _gather_moba_q_backward_kernel(
     BLOCK_D: tl.constexpr,
 ):
     row = tl.program_id(0)
-    if row >= num_rows:
-        return
     source_row = tl.load(indices_ptr + row * stride_indices).to(tl.int64)
     source_token = source_row // num_heads
     source_head = source_row - source_token * num_heads
@@ -437,7 +381,6 @@ class _GatherMobaQ(torch.autograd.Function):
             grad_output,
             indices,
             grad_q,
-            indices.numel(),
             indices.stride(0),
             ctx.head_dim,
             num_heads=ctx.q_shape[1],
@@ -470,12 +413,11 @@ def _gather_moba_q(q: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
 
 
 def _chunk_metadata_from_host(
-    cu_seqlens_host: torch.Tensor,
+    boundaries: list[int],
     device: torch.device,
     chunk_size: int,
 ):
     """Build small immutable chunk tables on the host and upload them once."""
-    boundaries = cu_seqlens_host.tolist()
     chunk_boundaries = [0]
     target_chunks = []
     chunk_to_batch = []
@@ -500,33 +442,38 @@ def _chunk_metadata_from_host(
     )
 
 
-@lru_cache(maxsize=16)
-def _validated_chunk_metadata(
-    cu_seqlens: torch.Tensor,
-    tensor_version: int,
-    total_tokens: int,
-    chunk_size: int,
-):
-    """Validate immutable packed metadata once and cache its chunk mapping."""
-    del tensor_version
-    cu_seqlens_host = cu_seqlens.detach().cpu()
-    if cu_seqlens_host[0].item() != 0:
+def _validate_and_build_chunks(cu_seqlens, total_tokens, chunk_size):
+    boundaries = cu_seqlens.detach().cpu().tolist()
+    if boundaries[0] != 0:
         raise ValueError("cu_seqlens must start at 0")
-    if cu_seqlens_host[-1].item() != total_tokens:
+    if boundaries[-1] != total_tokens:
         raise ValueError(
-            f"cu_seqlens must end at the packed token count, got {cu_seqlens_host[-1].item()} and {total_tokens}"
+            f"cu_seqlens must end at the packed token count, got {boundaries[-1]} and {total_tokens}"
         )
-    sequence_lengths = cu_seqlens_host[1:] - cu_seqlens_host[:-1]
-    if torch.any(sequence_lengths <= 0).item():
-        raise ValueError("cu_seqlens must describe non-empty increasing sequences")
+    actual_max_seqlen = 0
+    for start, end in zip(boundaries, boundaries[1:]):
+        if end <= start:
+            raise ValueError("cu_seqlens must describe non-empty increasing sequences")
+        actual_max_seqlen = max(actual_max_seqlen, end - start)
+    return actual_max_seqlen, _chunk_metadata_from_host(boundaries, cu_seqlens.device, chunk_size)
 
-    actual_max_seqlen = int(sequence_lengths.max().item())
-    chunk_metadata = _chunk_metadata_from_host(
-        cu_seqlens_host,
-        cu_seqlens.device,
+
+@lru_cache(maxsize=16)
+def _cached_chunk_metadata(cu_seqlens, tensor_version, total_tokens, chunk_size, stream):
+    """Keep uploaded tables local to the producing stream and tensor version."""
+    return _validate_and_build_chunks(cu_seqlens, total_tokens, chunk_size)
+
+
+def _validated_chunk_metadata(cu_seqlens: torch.Tensor, total_tokens: int, chunk_size: int):
+    if cu_seqlens.is_inference():
+        return _validate_and_build_chunks(cu_seqlens, total_tokens, chunk_size)
+    return _cached_chunk_metadata(
+        cu_seqlens,
+        cu_seqlens._version,
+        total_tokens,
         chunk_size,
+        torch_device_fn.current_stream(cu_seqlens.device),
     )
-    return actual_max_seqlen, chunk_metadata
 
 
 @triton.jit
@@ -539,14 +486,15 @@ def _dense_chunk_metadata_kernel(
     MAX_CHUNKS_PER_SEQUENCE: tl.constexpr,
     CHUNK_SIZE: tl.constexpr,
     BLOCK: tl.constexpr,
+    STRIDE_CU: tl.constexpr,
 ):
     """Build fixed-size packed chunk metadata without a device-to-host read."""
     slots = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = slots < num_chunk_slots
     batches = slots // MAX_CHUNKS_PER_SEQUENCE
     local_chunks = slots - batches * MAX_CHUNKS_PER_SEQUENCE
-    sequence_start = tl.load(cu_seqlens_ptr + batches, mask=mask, other=0)
-    sequence_end = tl.load(cu_seqlens_ptr + batches + 1, mask=mask, other=0)
+    sequence_start = tl.load(cu_seqlens_ptr + batches * STRIDE_CU, mask=mask, other=0)
+    sequence_end = tl.load(cu_seqlens_ptr + (batches + 1) * STRIDE_CU, mask=mask, other=0)
     chunk_start = tl.minimum(
         sequence_start + local_chunks * CHUNK_SIZE,
         sequence_end,
@@ -566,8 +514,10 @@ def _dense_chunk_metadata_kernel(
 
 
 @triton.jit
-def _store_last_chunk_boundary_kernel(cu_seqlens_ptr, cu_chunk_ptr, batch_size, num_chunk_slots):
-    total_tokens = tl.load(cu_seqlens_ptr + batch_size)
+def _store_last_chunk_boundary_kernel(
+    cu_seqlens_ptr, cu_chunk_ptr, batch_size, num_chunk_slots, STRIDE_CU: tl.constexpr
+):
+    total_tokens = tl.load(cu_seqlens_ptr + batch_size * STRIDE_CU)
     tl.store(cu_chunk_ptr + num_chunk_slots, total_tokens)
 
 
@@ -590,6 +540,7 @@ def _build_dense_chunk_metadata_triton(
         chunk_end,
         valid_historical,
         num_chunk_slots,
+        STRIDE_CU=cu_seqlens.stride(0),
         MAX_CHUNKS_PER_SEQUENCE=max_chunks_per_sequence,
         CHUNK_SIZE=chunk_size,
         BLOCK=block,
@@ -599,11 +550,11 @@ def _build_dense_chunk_metadata_triton(
         cu_chunk,
         batch_size,
         num_chunk_slots,
+        STRIDE_CU=cu_seqlens.stride(0),
     )
     return (
         cu_chunk,
         chunk_end,
-        None,
         valid_historical,
         max_chunks_per_sequence,
     )
@@ -621,8 +572,6 @@ def _chunk_mean_kernel(
     out_stride_chunk,
     out_stride_head,
     out_stride_d,
-    num_chunks,
-    num_heads,
     CHUNK_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_TOK: tl.constexpr,
@@ -630,8 +579,6 @@ def _chunk_mean_kernel(
 ):
     chunk_id = tl.program_id(0)
     head_id = tl.program_id(1)
-    if chunk_id >= num_chunks or head_id >= num_heads:
-        return
     source_chunk = tl.load(filtered_chunk_indices_ptr + chunk_id)
     source_start = tl.load(cu_chunk_ptr + source_chunk)
 
@@ -672,8 +619,6 @@ def _dense_chunk_mean_kernel(
     out_stride_chunk,
     out_stride_head,
     out_stride_d,
-    num_chunk_slots,
-    num_kv_heads,
     CHUNK_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_TOK: tl.constexpr,
@@ -681,8 +626,6 @@ def _dense_chunk_mean_kernel(
 ):
     slot = tl.program_id(0)
     kv_head = tl.program_id(1)
-    if slot >= num_chunk_slots or kv_head >= num_kv_heads:
-        return
     is_historical = tl.load(valid_historical_ptr + slot) != 0
     source_start = tl.load(cu_chunk_ptr + slot)
     offs_d = tl.arange(0, BLOCK_D)
@@ -736,8 +679,6 @@ def _compute_dense_chunk_means_triton(
         chunk_means.stride(0),
         chunk_means.stride(1),
         chunk_means.stride(2),
-        num_chunk_slots,
-        num_kv_heads,
         CHUNK_SIZE=chunk_size,
         HEAD_DIM=head_dim,
         BLOCK_TOK=block_tok,
@@ -765,7 +706,6 @@ def _chunk_topk_streaming_kernel(
     batch_end_ptr,
     selected_chunks_ptr,
     num_chunks: tl.constexpr,
-    num_heads,
     seqlen,
     stride_q_seq,
     stride_q_head,
@@ -787,8 +727,6 @@ def _chunk_topk_streaming_kernel(
     pid_tok = tl.program_id(0)
     pid_head = tl.program_id(1)
 
-    if pid_head >= num_heads:
-        return
     kv_head = pid_head // GROUP_SIZE
 
     offs_token = pid_tok * BLOCK_TOK + tl.arange(0, BLOCK_TOK)
@@ -926,8 +864,6 @@ def _compute_chunk_means_triton(
         chunk_means.stride(0),
         chunk_means.stride(1),
         chunk_means.stride(2),
-        num_chunks,
-        num_heads,
         CHUNK_SIZE=chunk_size,
         HEAD_DIM=head_dim,
         BLOCK_TOK=block_tok,
@@ -937,6 +873,28 @@ def _compute_chunk_means_triton(
     )
 
     return chunk_means
+
+
+def _prepare_streaming_topk(q, topk, head_dim):
+    block_topk = triton.next_power_of_2(topk)
+    if block_topk > 64:
+        raise ValueError(f"streaming Triton Top-K currently supports topk <= 64, got topk={topk}")
+    selected_chunks = torch.empty(
+        (topk, q.shape[1], q.shape[0]),
+        device=q.device,
+        dtype=torch.int32,
+    )
+    _fill_triton(selected_chunks, -1)
+    block_chunk = max(32, block_topk)
+    return selected_chunks, {
+        "TOPK": topk,
+        "BLOCK_TOPK": block_topk,
+        "BLOCK_TOK": 2048 // block_chunk,
+        "BLOCK_CHUNK": block_chunk,
+        "BLOCK_D": max(16, triton.next_power_of_2(head_dim)),
+        "num_warps": 4,
+        "num_stages": 2 if block_chunk >= 64 else 1,
+    }
 
 
 def _compute_selected_chunks_streaming_triton(
@@ -962,22 +920,8 @@ def _compute_selected_chunks_streaming_triton(
     if topk > num_chunks:
         raise ValueError(f"topk ({topk}) cannot exceed num_chunks ({num_chunks})")
 
-    block_topk = triton.next_power_of_2(topk)
-    if block_topk > 64:
-        raise ValueError(f"streaming Triton Top-K currently supports topk <= 64, got topk={topk}")
-
-    selected_chunks = torch.empty(
-        (topk, num_heads, seqlen),
-        device=q.device,
-        dtype=torch.int32,
-    )
-    _fill_triton(selected_chunks, -1)
-
-    block_d = max(16, triton.next_power_of_2(head_dim))
-    block_chunk = max(32, block_topk)
-    block_tok = 2048 // block_chunk
-    num_stages = 2 if block_chunk >= 64 else 1
-    grid = (cdiv(seqlen, block_tok), num_heads)
+    selected_chunks, config = _prepare_streaming_topk(q, topk, head_dim)
+    grid = (cdiv(seqlen, config["BLOCK_TOK"]), num_heads)
 
     _chunk_topk_streaming_kernel[grid](
         q,
@@ -986,7 +930,6 @@ def _compute_selected_chunks_streaming_triton(
         batch_end,
         selected_chunks,
         num_chunks,
-        num_heads,
         seqlen,
         q.stride(0),
         q.stride(1),
@@ -999,13 +942,7 @@ def _compute_selected_chunks_streaming_triton(
         selected_chunks.stride(2),
         HEAD_DIM=head_dim,
         GROUP_SIZE=group_size,
-        TOPK=topk,
-        BLOCK_TOPK=block_topk,
-        BLOCK_TOK=block_tok,
-        BLOCK_CHUNK=block_chunk,
-        BLOCK_D=block_d,
-        num_warps=4,
-        num_stages=num_stages,
+        **config,
     )
 
     return selected_chunks
@@ -1018,7 +955,6 @@ def _chunk_topk_batched_streaming_kernel(
     chunk_end_ptr,
     cu_seqlens_ptr,
     selected_chunks_ptr,
-    num_heads,
     stride_q_seq,
     stride_q_head,
     stride_q_d,
@@ -1036,17 +972,16 @@ def _chunk_topk_batched_streaming_kernel(
     BLOCK_TOK: tl.constexpr,
     BLOCK_CHUNK: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    STRIDE_CU: tl.constexpr,
 ):
     """Select historical chunks without scanning chunks from other batches."""
     pid_tok = tl.program_id(0)
     pid_head = tl.program_id(1)
     batch = tl.program_id(2)
 
-    if pid_head >= num_heads:
-        return
     kv_head = pid_head // GROUP_SIZE
-    sequence_start = tl.load(cu_seqlens_ptr + batch)
-    sequence_end = tl.load(cu_seqlens_ptr + batch + 1)
+    sequence_start = tl.load(cu_seqlens_ptr + batch * STRIDE_CU)
+    sequence_end = tl.load(cu_seqlens_ptr + (batch + 1) * STRIDE_CU)
 
     local_tokens = pid_tok * BLOCK_TOK + tl.arange(0, BLOCK_TOK)
     offs_token = sequence_start + local_tokens
@@ -1176,28 +1111,14 @@ def _compute_selected_chunks_batched_streaming_triton(
             f"historical topk ({topk}) must be smaller than the per-sequence chunk capacity ({max_chunks_per_sequence})"
         )
 
-    block_topk = triton.next_power_of_2(topk)
-    if block_topk > 64:
-        raise ValueError(f"streaming Triton Top-K currently supports topk <= 64, got topk={topk}")
-    selected_chunks = torch.empty(
-        (topk, num_heads, q.shape[0]),
-        device=q.device,
-        dtype=torch.int32,
-    )
-    _fill_triton(selected_chunks, -1)
-
-    block_chunk = max(32, block_topk)
-    block_tok = 2048 // block_chunk
-    block_d = max(16, triton.next_power_of_2(head_dim))
-    num_stages = 2 if block_chunk >= 64 else 1
-    grid = (cdiv(max_seqlen, block_tok), num_heads, batch_size)
+    selected_chunks, config = _prepare_streaming_topk(q, topk, head_dim)
+    grid = (cdiv(max_seqlen, config["BLOCK_TOK"]), num_heads, batch_size)
     _chunk_topk_batched_streaming_kernel[grid](
         q,
         chunk_means,
         chunk_end,
         cu_seqlens,
         selected_chunks,
-        num_heads,
         q.stride(0),
         q.stride(1),
         q.stride(2),
@@ -1207,16 +1128,11 @@ def _compute_selected_chunks_batched_streaming_triton(
         selected_chunks.stride(0),
         selected_chunks.stride(1),
         selected_chunks.stride(2),
+        STRIDE_CU=cu_seqlens.stride(0),
         HEAD_DIM=head_dim,
         GROUP_SIZE=num_heads // num_kv_heads,
         MAX_CHUNKS_PER_SEQUENCE=max_chunks_per_sequence,
-        TOPK=topk,
-        BLOCK_TOPK=block_topk,
-        BLOCK_TOK=block_tok,
-        BLOCK_CHUNK=block_chunk,
-        BLOCK_D=block_d,
-        num_warps=4,
-        num_stages=num_stages,
+        **config,
     )
     return selected_chunks
 
@@ -1231,13 +1147,14 @@ def _target_chunk_bounds_kernel(
     batch_end_ptr,
     num_chunks,
     BLOCK: tl.constexpr,
+    STRIDE_CU: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < num_chunks
     source_chunks = tl.load(filtered_chunk_indices_ptr + offsets, mask=mask, other=0)
     batch_indices = tl.load(chunk_to_batch_ptr + source_chunks, mask=mask, other=0)
     chunk_ends = tl.load(cu_chunk_ptr + source_chunks + 1, mask=mask, other=0)
-    batch_ends = tl.load(cu_seqlens_ptr + batch_indices + 1, mask=mask, other=0)
+    batch_ends = tl.load(cu_seqlens_ptr + (batch_indices + 1) * STRIDE_CU, mask=mask, other=0)
     tl.store(chunk_end_ptr + offsets, chunk_ends, mask=mask)
     tl.store(batch_end_ptr + offsets, batch_ends, mask=mask)
 
@@ -1262,6 +1179,7 @@ def _target_chunk_bounds_triton(
         chunk_end,
         batch_end,
         num_chunks,
+        STRIDE_CU=cu_seqlens.stride(0),
         BLOCK=block,
     )
     return chunk_end, batch_end
@@ -1687,7 +1605,6 @@ def _gather_moba_kv_kernel(
     cu_chunk_ptr,
     filtered_chunk_indices_ptr,
     moba_kv_ptr,
-    num_rows,
     stride_k_t,
     stride_k_h,
     stride_k_d,
@@ -1703,8 +1620,6 @@ def _gather_moba_kv_kernel(
     BLOCK_D: tl.constexpr,
 ):
     row = tl.program_id(0)
-    if row >= num_rows:
-        return
     expert = row // CHUNK_SIZE
     chunk_token = row - expert * CHUNK_SIZE
     target_chunk = expert // NUM_HEADS
@@ -1742,7 +1657,6 @@ def _scatter_moba_kv_grads_kernel(
     filtered_chunk_indices_ptr,
     dk_ptr,
     dv_ptr,
-    num_rows,
     stride_dmkv_t,
     stride_dmkv_kv,
     stride_dmkv_d,
@@ -1758,8 +1672,6 @@ def _scatter_moba_kv_grads_kernel(
     BLOCK_D: tl.constexpr,
 ):
     row = tl.program_id(0)
-    if row >= num_rows:
-        return
     expert = row // CHUNK_SIZE
     chunk_token = row - expert * CHUNK_SIZE
     target_chunk = expert // NUM_HEADS
@@ -1804,7 +1716,6 @@ class _GatherMobaKV(torch.autograd.Function):
             cu_chunk,
             filtered_chunk_indices,
             moba_kv,
-            num_rows,
             k.stride(0),
             k.stride(1),
             k.stride(2),
@@ -1840,7 +1751,6 @@ class _GatherMobaKV(torch.autograd.Function):
             filtered_chunk_indices,
             dk,
             dv,
-            num_rows,
             dmoba_kv.stride(0),
             dmoba_kv.stride(1),
             dmoba_kv.stride(3),
@@ -1890,7 +1800,6 @@ def _gather_moba_backward_inputs_kernel(
     gathered_dout_ptr,
     gathered_out_ptr,
     gathered_lse_ptr,
-    num_indices,
     head_dim,
     stride_dout_token,
     stride_dout_head,
@@ -1908,9 +1817,6 @@ def _gather_moba_backward_inputs_kernel(
     BLOCK_D: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    if pid >= num_indices:
-        return
-
     sh_idx = tl.load(indices_ptr + pid)
     token = sh_idx // num_heads
     head = sh_idx - token * num_heads
@@ -1960,7 +1866,6 @@ def _gather_moba_backward_inputs_triton(
         gathered_d_output,
         gathered_output,
         gathered_lse,
-        num_indices,
         head_dim,
         d_output.stride(0),
         d_output.stride(1),

@@ -48,6 +48,14 @@ from .routing import (
 _SPARSE_ROUTE_OUT_BUDGET_BYTES = 512 * 1024 * 1024
 
 
+class _UnsupportedDtypeError(NotImplementedError, TypeError):
+    """Preserve TypeError handling for unsupported dtypes."""
+
+
+class _UnsupportedShapeError(NotImplementedError, ValueError):
+    """Preserve ValueError handling for unsupported sizes."""
+
+
 class _MixedAttention(torch.autograd.Function):
 
     @staticmethod
@@ -98,19 +106,17 @@ class _MixedAttention(torch.autograd.Function):
 
         output = torch.empty((q.shape[0], q.shape[1], q.shape[2]), device=q.device, dtype=q.dtype)
 
-        output_2d = output.view(-1, q.shape[2])
-        self_attn_out_2d = self_attn_out_sh.view(-1, q.shape[2])
         moba_out_flat = moba_attn_out.view(-1, moba_attn_out.shape[-1])
         moba_lse_flat = moba_attn_lse_hs.view(-1)
         mixed_attn_lse_hs = torch.empty_like(self_attn_lse_hs)
 
         _fused_merge_softmax_triton(
-            self_attn_out_2d,
+            self_attn_out_sh,
             self_attn_lse_hs,
             moba_out_flat,
             moba_lse_flat,
             route_positions,
-            output_2d,
+            output,
             mixed_attn_lse_hs,
         )
 
@@ -242,7 +248,6 @@ def _moba_attn_varlen_inference(
     (
         cu_chunk,
         chunk_end,
-        _,
         valid_historical,
         max_chunks_per_sequence,
     ) = _build_dense_chunk_metadata_triton(
@@ -326,12 +331,12 @@ def _moba_attn_varlen_inference(
             moba_chunk_size,
         )
         _fused_merge_softmax_triton(
-            current_out.view(-1, head_dim),
+            current_out,
             current_lse,
             route_out,
             route_lse,
             route_positions,
-            next_out.view(-1, head_dim),
+            next_out,
             next_lse,
         )
         current_out, next_out = next_out, current_out
@@ -383,7 +388,7 @@ def parallel_moba(
     if q.dtype != k.dtype or q.dtype != v.dtype:
         raise TypeError("q, k, and v must have the same dtype")
     if q.dtype not in (torch.float16, torch.bfloat16):
-        raise TypeError(f"only float16 and bfloat16 are supported, got {q.dtype}")
+        raise _UnsupportedDtypeError(f"only float16 and bfloat16 are supported, got {q.dtype}")
     if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2:
         raise ValueError("cu_seqlens must be a one-dimensional tensor of length >= 2")
     if cu_seqlens.device != q.device or cu_seqlens.dtype != torch.int32:
@@ -395,7 +400,7 @@ def parallel_moba(
     if not isinstance(moba_topk, int) or moba_topk < 1:
         raise ValueError(f"moba_topk must be a positive int, got {moba_topk}")
     if moba_topk > 64:
-        raise ValueError(f"moba_topk must be <= 64 to match FlashMoBA, got {moba_topk}")
+        raise _UnsupportedShapeError(f"moba_topk must be <= 64 to match FlashMoBA, got {moba_topk}")
 
     num_q_heads = q.shape[1]
     num_kv_heads = k.shape[1]
@@ -405,7 +410,7 @@ def parallel_moba(
         raise ValueError(f"q heads ({num_q_heads}) must be divisible by kv heads ({num_kv_heads})")
     head_dim = q.shape[2]
     if head_dim > 256:
-        raise ValueError(f"head_dim must be <= 256 to match FlashMoBA, got {head_dim}")
+        raise _UnsupportedShapeError(f"head_dim must be <= 256 to match FlashMoBA, got {head_dim}")
 
     if not torch.is_grad_enabled():
         return _moba_attn_varlen_inference(
@@ -425,7 +430,6 @@ def parallel_moba(
 
     actual_max_seqlen, chunk_metadata = _validated_chunk_metadata(
         cu_seqlens,
-        cu_seqlens._version,
         q.shape[0],
         moba_chunk_size,
     )
