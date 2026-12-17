@@ -17,6 +17,7 @@
 
 import inspect
 import os
+from functools import lru_cache, wraps
 
 import torch
 import triton
@@ -244,29 +245,65 @@ def argsort(
     return x, ids
 
 
-_chunk_offsets_cache: list[tuple[torch.Tensor, int, int, torch.Tensor]] = []
+def _stream_key(t: torch.Tensor) -> int:
+    return torch.cuda.current_stream(t.device).cuda_stream if t.is_cuda else 0
 
 
-def compute_chunk_offsets(cu_seqlens: torch.Tensor, chunk_size: int) -> torch.Tensor:
-    """Reuse offsets for prepare_chunk_indices until packed lengths change in place."""
-    # Inference tensors have no version counter, so always recompute their offsets.
-    version = None if cu_seqlens.is_inference() else cu_seqlens._version
-    if version is not None:
-        for index, (ref, last_version, last_size, offsets) in enumerate(_chunk_offsets_cache):
-            if cu_seqlens is ref and version == last_version and chunk_size == last_size:
-                _chunk_offsets_cache.append(_chunk_offsets_cache.pop(index))
-                return offsets
+@lru_cache(maxsize=16)
+def _cached_metadata(fn, tensor_id, version, stream_id, *args):
+    # Keep the tensor alive and compare its id first so cache lookups never invoke tensor equality.
+    return fn(*args)
 
-    counts = torch.div(cu_seqlens[1:] - cu_seqlens[:-1] + chunk_size - 1, chunk_size, rounding_mode="floor")
-    out = torch.empty(cu_seqlens.numel(), dtype=cu_seqlens.dtype, device=cu_seqlens.device)
-    out[0] = 0
-    if counts.numel() > 0:
-        torch.cumsum(counts, dim=0, out=out[1:])
-    if version is not None:
-        if len(_chunk_offsets_cache) >= 8:
-            _chunk_offsets_cache.pop(0)
-        _chunk_offsets_cache.append((cu_seqlens, version, chunk_size, out))
-    return out
+
+def _cache_metadata(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        if kwargs:
+            args = inspect.signature(fn).bind(*args, **kwargs).args
+        t = args[0]
+        # Inference tensors have no version counter to detect in-place changes.
+        if t.is_inference():
+            return fn(*args)
+        return _cached_metadata(fn, id(t), t._version, _stream_key(t), *args)
+
+    return wrapped
+
+
+@_cache_metadata
+def nvidia_prepare_lens(cu_seqlens: torch.Tensor) -> torch.Tensor:
+    return cu_seqlens[1:] - cu_seqlens[:-1]
+
+
+@_cache_metadata
+def prepare_chunk_offsets_and_total(cu_k: torch.Tensor, block_size: int) -> tuple[torch.Tensor, int | None]:
+    counts = torch.div(nvidia_prepare_lens(cu_k) + block_size - 1, block_size, rounding_mode="floor")
+    offsets = cu_k.new_zeros(counts.numel() + 1)
+    torch.cumsum(counts, dim=0, out=offsets[1:])
+    if offsets.numel() <= 1:
+        expected_tc = 0
+    elif cu_k.is_cuda and torch.cuda.is_current_stream_capturing():
+        expected_tc = None
+    else:
+        expected_tc = int(offsets[-1].item())
+    return offsets, expected_tc
+
+
+def _packed_indices(counts: torch.Tensor) -> torch.Tensor:
+    seq_ids = torch.repeat_interleave(counts.long())
+    starts = counts.cumsum(0) - counts
+    positions = torch.arange(seq_ids.numel(), device=counts.device) - starts.index_select(0, seq_ids)
+    return torch.stack((seq_ids, positions), dim=1)
+
+
+@_cache_metadata
+def nvidia_prepare_chunk_indices(cu_seqlens: torch.Tensor, chunk_size: int) -> torch.Tensor:
+    counts = torch.div(nvidia_prepare_lens(cu_seqlens) + chunk_size - 1, chunk_size, rounding_mode="floor")
+    return _packed_indices(counts).to(cu_seqlens)
+
+
+@_cache_metadata
+def nvidia_prepare_token_indices(cu_seqlens: torch.Tensor) -> torch.Tensor:
+    return _packed_indices(nvidia_prepare_lens(cu_seqlens))
 
 
 def validate_compressed_layout(q, k, tk, block_size, cu_q, cu_k, v=None):
@@ -289,13 +326,7 @@ def validate_compressed_layout(q, k, tk, block_size, cu_q, cu_k, v=None):
     ):
         raise ValueError("Packed compression requires batch size one and matching query and key offsets")
 
-    offsets = compute_chunk_offsets(cu_k, block_size)
-    if cu_k.device.type == "cpu" or offsets.numel() == 1:
-        expected_tc = int(offsets[-1].item()) if offsets.numel() > 1 else 0
-        if k.shape[1] != expected_tc:
-            raise ValueError(f"Expected {expected_tc} packed compressed blocks, got {k.shape[1]}")
-    else:
-        torch._assert_async(
-            offsets[-1] == k.shape[1], "Packed compressed KV length does not match cu_seqlens_k chunk offsets"
-        )
+    offsets, expected_tc = prepare_chunk_offsets_and_total(cu_k, block_size)
+    if expected_tc is not None and k.shape[1] != expected_tc:
+        raise ValueError(f"Expected {expected_tc} packed compressed blocks, got {k.shape[1]}")
     return offsets

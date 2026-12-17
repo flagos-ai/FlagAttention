@@ -28,11 +28,12 @@ from .utils import (
     ensure_triton_allocator,
     nsa_exp2,
     nsa_num_warps,
+    nvidia_prepare_chunk_indices,
+    nvidia_prepare_token_indices,
     scalar_max_1d,
     select_nsa_exp2_mode,
     validate_compressed_layout,
 )
-from flag_attn.nsa.index import prepare_chunk_indices, prepare_token_indices
 from ._compat import exp2, log2, make_tensor_descriptor, unflatten_program_id
 from ._compat import (
     IS_NVIDIA_BLACKWELL,
@@ -1524,9 +1525,9 @@ def parallel_nsa_compression_fwd(
 
     if cu_seqlens_q is not None:
         chunk_indices_q = (
-            prepare_chunk_indices(cu_seqlens_q, BQ)
+            nvidia_prepare_chunk_indices(cu_seqlens_q, BQ)
             if BQ > 1
-            else (token_indices_q if token_indices_q is not None else prepare_token_indices(cu_seqlens_q))
+            else (token_indices_q if token_indices_q is not None else nvidia_prepare_token_indices(cu_seqlens_q))
         )
         NTQ = len(chunk_indices_q)
     else:
@@ -1653,7 +1654,7 @@ def parallel_nsa_compression_bwd(
     LAYOUT = int(cu_seqlens is not None)
     if cu_seqlens is not None:
         if chunk_indices is None:
-            chunk_indices = prepare_chunk_indices(chunk_offsets, BC)
+            chunk_indices = nvidia_prepare_chunk_indices(chunk_offsets, BC)
         NC = len(chunk_indices)
     else:
         chunk_indices = None
@@ -1674,9 +1675,9 @@ def parallel_nsa_compression_bwd(
             ensure_triton_allocator()
         if cu_seqlens is not None:
             chunk_indices_q = (
-                prepare_chunk_indices(cu_seqlens, BQ_dq)
+                nvidia_prepare_chunk_indices(cu_seqlens, BQ_dq)
                 if BQ_dq > 1
-                else (token_indices if token_indices is not None else prepare_token_indices(cu_seqlens))
+                else (token_indices if token_indices is not None else nvidia_prepare_token_indices(cu_seqlens))
             )
             NTQ = len(chunk_indices_q)
         else:
@@ -1809,7 +1810,7 @@ class ParallelNSACompressionFunction(torch.autograd.Function):
                 cu_seqlens_q, cu_seqlens_k = cu_seqlens
             else:
                 cu_seqlens_q = cu_seqlens_k = cu_seqlens
-            token_indices_q = prepare_token_indices(cu_seqlens_q)
+            token_indices_q = nvidia_prepare_token_indices(cu_seqlens_q)
         else:
             cu_seqlens_q = cu_seqlens_k = token_indices_q = None
 

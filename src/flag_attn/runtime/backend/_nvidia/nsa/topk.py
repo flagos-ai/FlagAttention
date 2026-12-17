@@ -15,7 +15,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_attn.nsa.index import prepare_chunk_indices, prepare_token_indices
 from ._compat import (
     IS_NVIDIA_BLACKWELL,
     autotune_cache_kwargs,
@@ -36,6 +35,8 @@ from .utils import (
     ensure_triton_allocator,
     nsa_exp2,
     nsa_num_warps,
+    nvidia_prepare_chunk_indices,
+    nvidia_prepare_token_indices,
     select_nsa_exp2_mode,
     validate_compressed_layout,
 )
@@ -886,9 +887,9 @@ def parallel_nsa_topk(
     BQ = _select_topk_bq(G=G, TQ=TQ, BS=BS, is_decode=is_decode, use_native_topk=use_native_topk)
     if cu_seqlens_q is not None:
         chunk_indices_q = (
-            prepare_chunk_indices(cu_seqlens_q, BQ)
+            nvidia_prepare_chunk_indices(cu_seqlens_q, BQ)
             if BQ > 1
-            else (token_indices if token_indices is not None else prepare_token_indices(cu_seqlens_q))
+            else (token_indices if token_indices is not None else nvidia_prepare_token_indices(cu_seqlens_q))
         )
         NTQ = len(chunk_indices_q)
     else:

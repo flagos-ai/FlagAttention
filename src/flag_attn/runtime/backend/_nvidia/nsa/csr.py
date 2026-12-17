@@ -13,7 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_attn.nsa.index import prepare_chunk_offsets
+from .utils import prepare_chunk_offsets_and_total
 
 
 @triton.heuristics(
@@ -176,7 +176,7 @@ def prepare_block_csr(
     B, T, H, S = block_indices.shape
     N = 0 if cu_seqlens is None else cu_seqlens.numel() - 1
     NB = B * H * num_blocks if cu_seqlens is None else chunk_indices.shape[0] * H
-    chunk_offsets = prepare_chunk_offsets(cu_seqlens, block_size) if cu_seqlens is not None else None
+    chunk_offsets = prepare_chunk_offsets_and_total(cu_seqlens, block_size)[0] if cu_seqlens is not None else None
 
     workspace = block_indices.new_zeros(2 * NB + 1, dtype=torch.int32)
     csr_offsets = workspace[: NB + 1]

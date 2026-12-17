@@ -13,9 +13,8 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_attn.nsa.index import prepare_chunk_indices
 from ._compat import autocast_custom_bwd, autocast_custom_fwd, autotune_cache_kwargs, contiguous, maxnreg_kwargs
-from .utils import ensure_triton_allocator, nsa_num_warps
+from .utils import ensure_triton_allocator, nsa_num_warps, nvidia_prepare_chunk_indices
 
 
 @triton.jit
@@ -204,7 +203,7 @@ def mean_pooling_fwd(
     B, T, H, D = x.shape
     BT = chunk_size
     if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+        chunk_indices = nvidia_prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     o = x.new_empty(B, NT, H, D)
@@ -241,7 +240,7 @@ def mean_pooling_bwd(
     B, T, H, D = batch_size, seq_len, *do.shape[-2:]
     BT = chunk_size
     if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+        chunk_indices = nvidia_prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     dx = _pooling_output(do, out_dx, (B, T, H, D), accum)
@@ -714,7 +713,7 @@ def _pooling_output(grad, out, shape, accum):
 
 def _kv_pool_geometry(b, t, h, dk, dv, chunk_size, cu_seqlens, chunk_indices):
     if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+        chunk_indices = nvidia_prepare_chunk_indices(cu_seqlens, chunk_size)
     nt = len(chunk_indices) if chunk_indices is not None else triton.cdiv(t, chunk_size)
     bk, bv = min(256, triton.next_power_of_2(dk)), min(256, triton.next_power_of_2(dv))
     grid = (max(triton.cdiv(dk, bk), triton.cdiv(dv, bv)), nt, 2 * b * h)
@@ -801,7 +800,7 @@ class FusedKVMeanPoolingFunction(torch.autograd.Function):
     @staticmethod
     @contiguous
     def forward(ctx, k, v, chunk_size, cu_seqlens):
-        ci = prepare_chunk_indices(cu_seqlens, chunk_size) if cu_seqlens is not None else None
+        ci = nvidia_prepare_chunk_indices(cu_seqlens, chunk_size) if cu_seqlens is not None else None
         ctx.meta = (k.shape[0], k.shape[1], chunk_size)
         ctx.save_for_backward(cu_seqlens, ci)
         ctx.set_materialize_grads(False)

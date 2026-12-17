@@ -37,11 +37,12 @@ from .utils import (
     ensure_triton_allocator,
     nsa_exp2,
     nsa_num_warps,
+    nvidia_prepare_chunk_indices,
+    nvidia_prepare_token_indices,
     scalar_max_1d,
     select_nsa_exp2_mode,
 )
 from .csr import prepare_block_csr
-from flag_attn.nsa.index import prepare_chunk_indices, prepare_token_indices
 from ._compat import exp2, log2, make_tensor_descriptor
 from .topk import parallel_nsa_topk
 from ._compat import (
@@ -1036,7 +1037,7 @@ def parallel_nsa_fwd(
     assert NK == 1, "The key dimension can not be larger than 256"
 
     if cu_seqlens_q is not None and token_indices_q is None:
-        token_indices_q = prepare_token_indices(cu_seqlens_q)
+        token_indices_q = nvidia_prepare_token_indices(cu_seqlens_q)
 
     use_tma = can_use_tma(k, v, max_block_dim=max(BS, 128 if split_k else BK, BV))
     if use_tma:
@@ -1132,7 +1133,7 @@ def parallel_nsa_bwd(
         delta = parallel_attn_bwd_preprocess(o, do)
 
     if cu_seqlens is not None and token_indices is None:
-        token_indices = prepare_token_indices(cu_seqlens)
+        token_indices = nvidia_prepare_token_indices(cu_seqlens)
 
     use_tma = can_use_tma(k, v, max_block_dim=max(BS, BK, BV))
     if use_tma:
@@ -1183,7 +1184,7 @@ def parallel_nsa_bwd(
         return dq, None, None
 
     if cu_seqlens is not None and chunk_indices is None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BS)
+        chunk_indices = nvidia_prepare_chunk_indices(cu_seqlens, BS)
 
     M = triton.cdiv(T, BS) if cu_seqlens is None else triton.cdiv(T, BS)
 
@@ -1310,7 +1311,7 @@ class ParallelNSAFunction(torch.autograd.Function):
                 cu_seqlens_q, cu_seqlens_k = cu_seqlens
             else:
                 cu_seqlens_q = cu_seqlens_k = cu_seqlens
-            token_indices_q = prepare_token_indices(cu_seqlens_q)
+            token_indices_q = nvidia_prepare_token_indices(cu_seqlens_q)
         else:
             cu_seqlens_q = cu_seqlens_k = token_indices_q = None
 
@@ -1387,8 +1388,8 @@ def _combined_forward(ctx, q, k, v, g_cmp, g_slc, block_indices, block_counts, b
         cu_q, cu_k = cu_seqlens
     else:
         cu_q = cu_k = cu_seqlens
-    ti = prepare_token_indices(cu_q) if cu_q is not None else None
-    ci = prepare_chunk_indices(cu_k, block_size) if cu_k is not None else None
+    ti = nvidia_prepare_token_indices(cu_q) if cu_q is not None else None
+    ci = nvidia_prepare_chunk_indices(cu_k, block_size) if cu_k is not None else None
     kc = vc = oc = lc = None
     if g_cmp is not None:
         kc, vc = nvidia_mean_pooling_kv_fwd(k, v, block_size, cu_k, ci)
