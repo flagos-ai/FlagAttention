@@ -37,6 +37,7 @@ from .utils import (
     nsa_exp2,
     nsa_num_warps,
     select_nsa_exp2_mode,
+    validate_compressed_layout,
 )
 
 
@@ -208,8 +209,8 @@ def parallel_nsa_topk_scores_kernel(
             b_q = tl.load(q_row_base + o_d[None, :], mask=m_row[:, None] & (o_d[None, :] < K), other=0.0)
 
     if lse is None:
-        nc_r = tl.where(m_row, (o_q + Q_OFF + 1) // BS, 0)
-        nc_max = (t_last + Q_OFF + 1) // BS
+        nc_r = tl.minimum(tl.where(m_row, (o_q + Q_OFF + 1) // BS, 0), TC_i32)
+        nc_max = tl.minimum((t_last + Q_OFF + 1) // BS, TC_i32)
         b_m = tl.full((BQ * G,), float("-inf"), tl.float32)
         b_acc = tl.full((BQ * G,), 0, tl.float32)
         for i_c in range(0, nc_max, BC):
@@ -256,8 +257,8 @@ def parallel_nsa_topk_scores_kernel(
 
     o_q_tok = t_first + tl.arange(0, BQ)
     m_q_tok = o_q_tok < TQ_i32
-    ic_r = tl.where(m_q_tok, (o_q_tok + Q_OFF) // BS, 0)
-    IC_max = (t_last + Q_OFF) // BS
+    ic_r = tl.minimum(tl.where(m_q_tok, (o_q_tok + Q_OFF) // BS, 0), TC_i32 - 1)
+    IC_max = tl.minimum((t_last + Q_OFF) // BS, TC_i32 - 1)
     scores_row_base = scores + ((i_b * TQ_CHUNK.to(tl.int64) + o_q_tok[:, None].to(tl.int64)) * H + i_h) * TC_i32.to(
         tl.int64
     )
@@ -338,7 +339,7 @@ def parallel_nsa_topk_select_kernel(
     rem = pid % (tq_c64 * H)
     t_local = (rem // H).to(tl.int32)
     i_h = rem % H
-    ic = ((t_local + Q_OFFSET.to(tl.int32)) // BS)[:, None]
+    ic = tl.minimum((t_local + Q_OFFSET.to(tl.int32)) // BS, TC.to(tl.int32) - 1)[:, None]
 
     out_row = (i_b * TQ_TOTAL.to(tl.int64) + Q_START.to(tl.int64) + t_local.to(tl.int64)) * H + i_h
     # Only ic <= 2 makes every available block a forced block.
@@ -455,7 +456,7 @@ def parallel_nsa_kernel_topk(
     else:
         TQ_seq = TQ.to(tl.int32)
         TK_seq = TK.to(tl.int32)
-        TC_seq = tl.cdiv(TK_seq, BS).to(tl.int32)
+        TC_seq = TC_TOTAL.to(tl.int32)
         bos_q = i_b * TQ_seq.to(tl.int64)
         boc = i_b * TC_seq.to(tl.int64)
         k_base_seq = k + (boc * H + i_h) * K
@@ -487,8 +488,10 @@ def parallel_nsa_kernel_topk(
             bos_k, eos_k = tl.load(cu_seqlens_k + i_n).to(tl.int64), tl.load(cu_seqlens_k + i_n + 1).to(tl.int64)
             TQ_seq = (eos_q - bos_q).to(tl.int32)
             TK_seq = (eos_k - bos_k).to(tl.int32)
-            TC_seq = tl.cdiv(TK_seq, BS).to(tl.int32)
             boc = tl.load(chunk_offsets + i_n).to(tl.int64)
+            # Bound every local tile by the remaining packed allocation without a host sync.
+            remaining = tl.maximum(TC_TOTAL.to(tl.int64) - boc, 0)
+            TC_seq = tl.minimum(tl.cdiv(TK_seq, BS), remaining).to(tl.int32)
             boc_tma = boc.to(tl.int32)
             k_base = k + (boc * H + i_h) * K
         else:
@@ -517,8 +520,8 @@ def parallel_nsa_kernel_topk(
             p_lse = lse + (bos_q + o_q.to(tl.int64)) * HQ + o_g.to(tl.int64)
             b_lse_log2 = tl.load(p_lse, mask=m_row, other=0.0).to(tl.float32) * RCP_LN2
         else:
-            nc_r = tl.where(m_row, (o_q + Q_OFFSET + 1) // BS, 0)
-            NC_max = (t_last + Q_OFFSET + 1) // BS
+            nc_r = tl.minimum(tl.where(m_row, (o_q + Q_OFFSET + 1) // BS, 0), TC_seq)
+            NC_max = tl.minimum((t_last + Q_OFFSET + 1) // BS, TC_seq)
             b_m = tl.full([BQ * G], float("-inf"), dtype=tl.float32)
             b_acc = tl.zeros([BQ * G], dtype=tl.float32)
             for i_c in range(0, NC_max, BC):
@@ -571,8 +574,8 @@ def parallel_nsa_kernel_topk(
         b_lse_3d = tl.reshape(b_lse_log2, [BQ, G])
         o_q_tok = t_first + tl.arange(0, BQ)
         m_q_tok = o_q_tok < TQ_seq
-        ic_r = tl.where(m_q_tok, (o_q_tok + Q_OFFSET) // BS, -1)
-        IC_max = (t_last + Q_OFFSET) // BS
+        ic_r = tl.minimum(tl.where(m_q_tok, (o_q_tok + Q_OFFSET) // BS, -1), TC_seq - 1)
+        IC_max = tl.minimum((t_last + Q_OFFSET) // BS, TC_seq - 1)
 
         if USE_NATIVE_TOPK:
             # Fast streaming native tl.topk on packed int32:
@@ -708,7 +711,7 @@ def parallel_nsa_topk(
     if scale is None:
         scale = K**-0.5
 
-    assert k.shape[0] == q.shape[0] and k.shape[-1] == q.shape[-1], "The last dimension of k and q must match"
+    assert k.shape[-1] == q.shape[-1], "The last dimension of k and q must match"
     assert lse is None or lse.shape == (B, TQ, HQ), "The shape of lse must be (B, TQ, HQ)"
     if H == 0 or HQ % H != 0:
         raise ValueError(f"The number of query heads ({HQ}) must be divisible by the number of key/value heads ({H}).")
@@ -722,11 +725,7 @@ def parallel_nsa_topk(
     else:
         cu_seqlens_q = cu_seqlens_k = None
 
-    if cu_seqlens_q is not None:
-        if B != 1:
-            raise ValueError("Packed variable-length Top-K requires batch size one")
-        if len(cu_seqlens_q) != len(cu_seqlens_k):
-            raise ValueError("Query and key sequence counts must match")
+    validate_compressed_layout(q, k, TK, block_size, cu_seqlens_q, cu_seqlens_k)
 
     # Both kernels select a common width. Attention masks per-token counts.
     count_max = (
@@ -770,8 +769,8 @@ def parallel_nsa_topk(
             return torch.cat(selections, dim=1)
         return torch.empty(B, TQ, H, S, dtype=torch.int32, device=q.device)
 
-    # Fast B200 Two-Stage Top-K (Stage 1: pure tcgen05+TMA+WS score GEMM -> FP16 scores;
-    # Stage 2: 1-warp warp-shuffle native tl.topk on packed int32). ~6-9x faster than streaming sort!
+    # Only the two-stage selector can pack FP32 scores without losing precision.
+    fp16_scores = q.dtype != torch.float32 and TC > 256
     use_two_stage = (
         cu_seqlens_q is None
         and use_native_topk
@@ -795,7 +794,7 @@ def parallel_nsa_topk(
         block_indices = torch.empty(B, TQ, H, S, dtype=torch.int32, device=q.device)
         # Full and cached queries must use the same score precision.
         # Keep FP16 scratch for large fp16/bf16 compressed sequences.
-        score_dtype = torch.float32 if (q.dtype == torch.float32 or TC <= 256) else torch.float16
+        score_dtype = torch.float16 if fp16_scores else torch.float32
         scores_flat = torch.empty(B * min(TQ, q_chunk_size) * H * TC, dtype=score_dtype, device=q.device)
         q_offset_base = TK - TQ
         for q_start in range(0, TQ, q_chunk_size):
@@ -863,7 +862,8 @@ def parallel_nsa_topk(
     assert BC >= 2 * S, f"BC ({BC}) must be greater than or equal to 2 * S ({S})"
 
     is_decode = (cu_seqlens_q is not cu_seqlens_k) or (cu_seqlens_q is None and TQ < TK)
-    BQ = _select_topk_bq(G=G, TQ=TQ, BS=BS, is_decode=is_decode, use_native_topk=use_native_topk)
+    stream_native_topk = use_native_topk and fp16_scores
+    BQ = _select_topk_bq(G=G, TQ=TQ, BS=BS, is_decode=is_decode, use_native_topk=stream_native_topk)
     if cu_seqlens_q is not None:
         chunk_indices_q = (
             prepare_chunk_indices(cu_seqlens_q, BQ)
@@ -915,7 +915,7 @@ def parallel_nsa_topk(
         BQ=BQ,
         SPLIT_K=split_k,
         USE_TMA=use_tma,
-        USE_NATIVE_TOPK=use_native_topk,
+        USE_NATIVE_TOPK=stream_native_topk,
         EXP2_MODE=exp2_mode,
     )
     return block_indices

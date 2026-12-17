@@ -1380,6 +1380,7 @@ class ParallelNSAFunction(torch.autograd.Function):
         )
 
 
+@contiguous
 def _combined_forward(ctx, q, k, v, g_cmp, g_slc, block_indices, block_counts, block_size, scale, cu_seqlens):
     ensure_triton_allocator()
     if isinstance(cu_seqlens, tuple):

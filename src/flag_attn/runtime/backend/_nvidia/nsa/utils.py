@@ -242,3 +242,15 @@ def argsort(
     for i in tl.static_range(1, n_dims + 1):
         x, ids = _bitonic_merge(x, ids, i, 2 if i < n_dims else descending, n_dims)
     return x, ids
+
+
+def validate_compressed_layout(q, k, tk, block_size, cu_q, cu_k, v=None):
+    if v is not None and k.shape[:3] != v.shape[:3]:
+        raise ValueError("Compressed keys and values must match in batch, length and heads")
+    if k.shape[0] != q.shape[0]:
+        raise ValueError("Query and compressed key batch sizes must match")
+    if cu_q is None and cu_k is None:
+        if not tk // block_size <= k.shape[1] <= triton.cdiv(tk, block_size):
+            raise ValueError("Compressed length must include all full blocks and at most one partial block")
+    elif cu_q is None or cu_k is None or k.shape[0] != 1 or len(cu_q) != len(cu_k):
+        raise ValueError("Packed compression requires batch size one and matching query and key offsets")

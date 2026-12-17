@@ -27,7 +27,22 @@ import triton.language as tl
 import triton.language.extra.libdevice as tldevice
 from packaging.version import Version
 
-from flag_attn.nsa.utils import input_guard as contiguous  # noqa: F401
+from flag_attn.nsa.utils import input_guard
+
+
+def contiguous(fn):
+    """Extend input_guard to handle paired query and key offsets."""
+    def normalize(value):
+        if isinstance(value, tuple):
+            return tuple(x.contiguous() if isinstance(x, torch.Tensor) else x for x in value)
+        return value
+
+    @input_guard
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return fn(*(normalize(x) for x in args), **{k: normalize(v) for k, v in kwargs.items()})
+
+    return wrapper
 
 
 def _cuda_available():

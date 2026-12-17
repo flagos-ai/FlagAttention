@@ -30,6 +30,7 @@ from .utils import (
     nsa_num_warps,
     scalar_max_1d,
     select_nsa_exp2_mode,
+    validate_compressed_layout,
 )
 from flag_attn.nsa.index import prepare_chunk_indices, prepare_chunk_offsets, prepare_token_indices
 from ._compat import exp2, log2, make_tensor_descriptor, unflatten_program_id
@@ -707,7 +708,7 @@ def parallel_nsa_compression_fwd_kernel(
     else:
         TQ_seq = TQ.to(tl.int32)
         TK_seq = TK.to(tl.int32)
-        TC_seq = tl.cdiv(TK_seq, BS).to(tl.int32)
+        TC_seq = TC_TOTAL.to(tl.int32)
         bos_q = i_b * TQ_seq.to(tl.int64)
         boc = i_b * TC_seq.to(tl.int64)
         k_base_seq = k + (boc * H + i_h) * K
@@ -741,8 +742,10 @@ def parallel_nsa_compression_fwd_kernel(
             bos_k, eos_k = tl.load(cu_seqlens_k + i_n).to(tl.int64), tl.load(cu_seqlens_k + i_n + 1).to(tl.int64)
             TQ_seq = (eos_q - bos_q).to(tl.int32)
             TK_seq = (eos_k - bos_k).to(tl.int32)
-            TC_seq = tl.cdiv(TK_seq, BS).to(tl.int32)
             boc = tl.load(chunk_offsets + i_n).to(tl.int64)
+            # Bound every local tile by the remaining packed allocation without a host sync.
+            remaining = tl.maximum(TC_TOTAL.to(tl.int64) - boc, 0)
+            TC_seq = tl.minimum(tl.cdiv(TK_seq, BS), remaining).to(tl.int32)
             boc_tma = boc.to(tl.int32)
             k_base = k + (boc * H + i_h) * K
             v_base = v + (boc * H + i_h) * V
@@ -776,9 +779,9 @@ def parallel_nsa_compression_fwd_kernel(
         p_lse = lse + (bos_q + o_q.to(tl.int64)) * HQ + o_g.to(tl.int64)
 
         # Number of complete compression blocks visible to each query row in the tile.
-        nc_r = tl.where(m_row, (o_q + Q_OFFSET + 1) // BS, 0)
-        NC_min = (t_first + Q_OFFSET + 1) // BS
-        NC_max = (t_last + Q_OFFSET + 1) // BS
+        nc_r = tl.minimum(tl.where(m_row, (o_q + Q_OFFSET + 1) // BS, 0), TC_seq)
+        NC_min = tl.minimum((t_first + Q_OFFSET + 1) // BS, TC_seq)
+        NC_max = tl.minimum((t_last + Q_OFFSET + 1) // BS, TC_seq)
         nc_full_end = (NC_min // BC) * BC
 
         b_o = tl.zeros([BQ * G, BV], dtype=tl.float32)
@@ -865,8 +868,8 @@ def parallel_nsa_compression_fwd_kernel(
             b_lse_3d = tl.reshape(b_lse_log2, [BQ, G])
             o_q_tok = t_first + tl.arange(0, BQ)
             m_q_tok = o_q_tok < TQ_seq
-            ic_r = tl.where(m_q_tok, (o_q_tok + Q_OFFSET) // BS, -1)
-            IC_max = (t_last + Q_OFFSET) // BS
+            ic_r = tl.minimum(tl.where(m_q_tok, (o_q_tok + Q_OFFSET) // BS, -1), TC_seq - 1)
+            IC_max = tl.minimum((t_last + Q_OFFSET) // BS, TC_seq - 1)
 
             b_i = tl.full([BQ, BC], -1.0, dtype=tl.float32)
             o_i = tl.full([BQ, BC], -1, dtype=tl.int32)
@@ -1012,7 +1015,7 @@ def _compression_bwd_dq_step(
     prune_configs_by={"early_config_prune": _prune_warp_spec_configs},
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "TC_TOTAL"])
 def parallel_nsa_compression_bwd_kernel_dq(
     q,
     k,
@@ -1026,6 +1029,7 @@ def parallel_nsa_compression_bwd_kernel_dq(
     chunk_indices_q,
     chunk_offsets,
     T,
+    TC_TOTAL,
     B: tl.constexpr,
     H: tl.constexpr,
     HQ: tl.constexpr,
@@ -1057,12 +1061,15 @@ def parallel_nsa_compression_bwd_kernel_dq(
     else:
         T = T.to(tl.int32)
         bos = i_b * T.to(tl.int64)
-        boc = i_b * tl.cdiv(T, BS).to(tl.int64)
+        boc = i_b * TC_TOTAL.to(tl.int64)
 
     if not IS_VARLEN:
         i_tb = tl.cdiv(T, BQ) - 1 - i_tb
 
-    TC = tl.cdiv(T, BS).to(tl.int32)
+    TC = TC_TOTAL.to(tl.int32)
+    if IS_VARLEN:
+        remaining = tl.maximum(TC_TOTAL.to(tl.int64) - boc, 0)
+        TC = tl.minimum(tl.cdiv(T, BS), remaining).to(tl.int32)
     scale_log2 = scale * RCP_LN2
 
     o_qg = tl.arange(0, BQ * G)
@@ -1102,8 +1109,8 @@ def parallel_nsa_compression_bwd_kernel_dq(
     b_lse = tl.load(lse + q_row * HQ + o_g, m_row, 0) * RCP_LN2
     b_delta = tl.load(delta + q_row * HQ + o_g, m_row, 0)
     b_delta = tl.where(i_v == 0, b_delta, 0.0)
-    nc_r = tl.where(m_row, (o_q + 1) // BS, 0)
-    nc_max = (tl.minimum(i_tb * BQ + BQ, T)).to(tl.int32) // BS
+    nc_r = tl.minimum(tl.where(m_row, (o_q + 1) // BS, 0), TC)
+    nc_max = tl.minimum(tl.minimum(i_tb * BQ + BQ, T).to(tl.int32) // BS, TC)
     k_base = k + (boc * H + i_h) * K
     v_base = v + (boc * H + i_h) * V
     if USE_TMA:
@@ -1300,11 +1307,11 @@ def parallel_nsa_compression_bwd_kernel_dkv(
         i_n, i_c = tl.load(chunk_indices + i_c * 2).to(tl.int64), tl.load(chunk_indices + i_c * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
-        TC = tl.cdiv(T, BS)
         boc = tl.load(chunk_offsets + i_n).to(tl.int64)
+        TC = tl.minimum(tl.cdiv(T, BS), tl.maximum(TC - boc, 0))
     else:
         bos = (i_b * T).to(tl.int64)
-        boc = i_b * tl.cdiv(T, BS)
+        boc = i_b * TC
 
     scale_log2 = scale * RCP_LN2
     o_c = i_c * BC + tl.arange(0, BC)
@@ -1385,6 +1392,7 @@ def parallel_nsa_compression_bwd_kernel_dkv(
         tl.store(p_dv, b_dv.to(p_dv.dtype.element_ty), mask=m_v)
 
 
+@contiguous
 def parallel_nsa_compression_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1397,6 +1405,7 @@ def parallel_nsa_compression_fwd(
     token_indices_q: torch.LongTensor | None = None,
     block_counts: torch.LongTensor | int | None = None,
 ):
+    validate_compressed_layout(q, k, TK, block_size, cu_seqlens_q, cu_seqlens_k, v)
     B, TQ, HQ, K, V = *q.shape, v.shape[-1]
     H = k.shape[2]
     G = HQ // H
@@ -1446,6 +1455,7 @@ def parallel_nsa_compression_fwd(
     use_pingpong = (
         IS_NVIDIA_SM100
         and cu_seqlens_q is None
+        and k.shape[1] == triton.cdiv(TK, BS)
         and not is_decode
         and not fused_topk
         and use_tma
@@ -1551,6 +1561,9 @@ def parallel_nsa_compression_fwd(
     o = torch.empty(B, TQ, HQ, V, dtype=v.dtype, device=q.device)
     lse = torch.empty(B, TQ, HQ, dtype=torch.float, device=q.device)
 
+    use_qo_tma = can_use_tma(q, o) and os.environ.get("FLAG_ATTN_NSA_CMP_QO_TMA", "0") == "1"
+    if use_qo_tma and not use_tma:
+        ensure_triton_allocator()
     parallel_nsa_compression_fwd_kernel[grid](
         q=q,
         k=k,
@@ -1585,7 +1598,7 @@ def parallel_nsa_compression_fwd(
             and not fused_topk
             and use_tma
         ),
-        USE_QO_TMA=can_use_tma(q, o) and os.environ.get("FLAG_ATTN_NSA_CMP_QO_TMA", "0") == "1",
+        USE_QO_TMA=use_qo_tma,
         H=H,
         HQ=HQ,
         G=G,
@@ -1623,6 +1636,7 @@ def parallel_nsa_compression_bwd(
     need_dq: bool = True,
     need_dkv: bool = True,
 ):
+    validate_compressed_layout(q, k, q.shape[1], block_size, cu_seqlens, cu_seqlens, v)
     B, T, HQ, K, V = *q.shape, v.shape[-1]
     TC = k.shape[1]
     H = k.shape[2]
@@ -1641,7 +1655,7 @@ def parallel_nsa_compression_bwd(
         NC = len(chunk_indices)
     else:
         chunk_indices, chunk_offsets = None, None
-        NC = triton.cdiv(triton.cdiv(T, BS), BC)
+        NC = triton.cdiv(TC, BC)
 
     if delta is None:
         delta = parallel_attn_bwd_preprocess(o, do)
@@ -1653,7 +1667,8 @@ def parallel_nsa_compression_bwd(
             BQ_dq = 8 if split_k else 4
         BQ_dq = int(os.environ.get("FLAG_ATTN_NSA_CMP_DQ_BQ", BQ_dq))
         use_tma = can_use_tma(k, v, max_block_dim=max(BC, 128 if split_k else BK, BV))
-        if use_tma:
+        use_q_tma = can_use_tma(q, do) and os.environ.get("FLAG_ATTN_NSA_CMP_DQ_Q_TMA", "0") == "1"
+        if use_tma or use_q_tma:
             ensure_triton_allocator()
         if cu_seqlens is not None:
             chunk_indices_q = (
@@ -1683,6 +1698,7 @@ def parallel_nsa_compression_bwd(
             chunk_indices_q=chunk_indices_q,
             chunk_offsets=chunk_offsets,
             T=T,
+            TC_TOTAL=TC,
             B=B,
             H=H,
             HQ=HQ,
@@ -1694,7 +1710,7 @@ def parallel_nsa_compression_bwd(
             BK=BK,
             BV=BV,
             BQ=BQ_dq,
-            USE_Q_TMA=can_use_tma(q, do) and os.environ.get("FLAG_ATTN_NSA_CMP_DQ_Q_TMA", "0") == "1",
+            USE_Q_TMA=use_q_tma,
             SPLIT_K=split_k,
             T_BUCKET=T_BUCKET,
             USE_TMA=use_tma,
@@ -1703,6 +1719,8 @@ def parallel_nsa_compression_bwd(
 
     if not need_dkv:
         return dq, None, None
+    if TC == 0:
+        return dq, torch.zeros_like(k), torch.zeros_like(v)
 
     # Short sequences have only a few KV tiles; use more query partitions to fill SMs.
     default_q_chunk = "128" if 4096 <= T <= 8192 else "2048"
@@ -1721,6 +1739,12 @@ def parallel_nsa_compression_bwd(
         dk.zero_()
         dv.zero_()
     grid = (NV * NC, B * H, NSPLIT_Q)
+    use_dkv_tma = (
+        can_use_tma(q, do, max_block_dim=max(128 if split_k else BK, BV))
+        and os.environ.get("FLAG_ATTN_NSA_CMP_BWD_Q_TMA", "1") == "1"
+    )
+    if use_dkv_tma:
+        ensure_triton_allocator()
     parallel_nsa_compression_bwd_kernel_dkv[grid](
         q=q,
         k=k,
@@ -1752,8 +1776,7 @@ def parallel_nsa_compression_bwd(
         Q_CHUNK=Q_CHUNK,
         NSPLIT_Q=NSPLIT_Q,
         ATOMIC=atomic,
-        USE_TMA=can_use_tma(q, do, max_block_dim=max(128 if split_k else BK, BV))
-        and os.environ.get("FLAG_ATTN_NSA_CMP_BWD_Q_TMA", "1") == "1",
+        USE_TMA=use_dkv_tma,
     )
     dk = dk.reshape(n_out * NV, *k.shape)
     dk = dk[0].to(k.dtype) if n_out * NV == 1 else dk.sum(0).to(k.dtype)
