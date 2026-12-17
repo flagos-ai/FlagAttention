@@ -20,13 +20,13 @@ import statistics
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 try:
     from benchmark.recording import benchmark_metric, record_benchmark_result
 except ModuleNotFoundError:  # Execution from the benchmark directory.
     from recording import benchmark_metric, record_benchmark_result
 
-from baseline.parallel_forgetting_attn import CASES as BENCHMARK_CASES, native as official_native
 from flag_attn.testing import backend as test_backend
 from flag_attn.testing.forgetting import (
     ForgettingCase,
@@ -35,7 +35,44 @@ from flag_attn.testing.forgetting import (
     make_inputs,
 )
 
-DEFAULT_CASES = [ForgettingCase(*row) for row in BENCHMARK_CASES]
+DEFAULT_CASES = [
+    ForgettingCase(*row) for row in (
+        ("S001", 1, 63, 63, 1, 1, 64, "float16", 1.0),
+        ("S003", 3, 1024, 1024, 8, 2, 60, "float16", 0.1),
+        ("S011", 4, 4096, 4096, 32, 32, 64, "bfloat16", 1.3),
+        ("S024", 4, 4096, 4096, 32, 32, 128, "bfloat16", 1.3),
+        ("S031", 2, 1, 1, 8, 8, 64, "bfloat16", 1.3),
+        ("S034", 2, 65, 65, 8, 8, 64, "bfloat16", 1.3),
+        ("S064", 4, 1020, 2098, 2, 2, 64, "bfloat16", 1.3),
+    )
+]
+
+
+def official_native():
+    """Load the author implementation and adapt benchmark inputs to its API."""
+    if not test_backend.is_nvidia():
+        return None
+    try:
+        from forgetting_transformer import forgetting_attention
+    except (ImportError, OSError, RuntimeError):
+        return None
+
+    def official_acp(q, k, v, gate, *, scale, threshold):
+        d = q.shape[-1]
+        padded = 1 << (d - 1).bit_length()
+        if d != padded:
+            q, k, v = (F.pad(t, (0, padded - d)) for t in (q, k, v))
+        groups = q.shape[2] // k.shape[2]
+        if groups != 1:
+            k, v = (t.repeat_interleave(groups, dim=2) for t in (k, v))
+        out = forgetting_attention(
+            q, k, v, gate, head_first=False, seq_start=None,
+            sm_scale=scale, adaptive_threshold=threshold,
+        )
+        return out if d == padded else out[..., :d].contiguous()
+
+    return official_acp
+
 
 pytestmark = [
     pytest.mark.parallel_forgetting_attn,
@@ -60,7 +97,7 @@ def benchmark_case(case, warmup=40, rep=400, rounds=3, seed=0):
         raise ValueError("rounds must be positive")
     inputs = make_inputs(case, seed)
     providers = {"flag_attn": lambda: call_optimized(inputs, case)}
-    official = official_native() if test_backend.is_nvidia() else None
+    official = official_native()
     compare_official = official is not None
     if compare_official:
         def official_call():
