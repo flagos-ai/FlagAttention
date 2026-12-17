@@ -795,14 +795,14 @@ def parallel_nsa_compression_fwd_kernel(
                     )
                     b_s = tl.dot(b_q, tl.trans(b_k))
 
+            b_s = b_s * scale_log2
             b_s = tl.where(o_c[None, :] < nc_r[:, None], b_s, float("-inf"))
 
             b_mp_s = b_m_s
-            b_m = tl.maximum(b_m, tl.max(b_s, 1))
-            b_m_s = b_m * scale_log2
-            b_mw_s = tl.where(b_m == float("-inf"), 0.0, b_m_s)
+            b_m_s = tl.maximum(b_m_s, tl.max(b_s, 1))
+            b_mw_s = tl.where(b_m_s == float("-inf"), 0.0, b_m_s)
             b_r = exp2(b_mp_s - b_mw_s)
-            b_p = nsa_exp2(b_s * scale_log2 - b_mw_s[:, None], EXP2_MODE)
+            b_p = nsa_exp2(b_s - b_mw_s[:, None], EXP2_MODE)
             b_acc = b_acc * b_r + tl.sum(b_p, 1)
             b_o = b_o * b_r[:, None]
             if USE_TMA and LATE_V:
@@ -1418,7 +1418,8 @@ def parallel_nsa_compression_fwd(
         and not fused_topk
         and use_tma
     )
-    unified_loop = unified_loop or q.dtype == torch.float32
+    # The full-tile loop tracks unscaled maxima and requires a positive scale.
+    unified_loop = unified_loop or q.dtype == torch.float32 or scale <= 0
     grid_multiplier = os.environ.get("FLAG_ATTN_NSA_CMP_GRID", "16" if unified_loop else "8")
     direct_grid = grid_multiplier == "0"
     # Cap persistent CTA count to saturate SMs while minimizing TMA descriptor scratch & setup cost.

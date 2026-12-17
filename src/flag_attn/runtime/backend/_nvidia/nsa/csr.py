@@ -14,7 +14,6 @@ import triton
 import triton.language as tl
 
 from flag_attn.nsa.index import prepare_chunk_offsets
-from flag_attn.nsa.utils import tensor_cache
 
 
 @triton.heuristics(
@@ -111,7 +110,6 @@ def prepare_block_csr_kernel(
         tl.store(csr_indices + dst, b_q.to(csr_indices.dtype.element_ty), mask=b_m)
 
 
-@tensor_cache
 def prepare_block_csr(
     block_indices: torch.LongTensor,
     block_counts: torch.LongTensor | int,

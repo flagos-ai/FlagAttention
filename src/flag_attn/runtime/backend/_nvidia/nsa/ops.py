@@ -456,7 +456,11 @@ def _gate_combine_forward(ctx, o_slc, g_slc, o_cmp, g_cmp, o_swa, g_swa):
     N = o_slc.shape[0] * o_slc.shape[1] * o_slc.shape[2]
     V = o_slc.shape[-1]
     BV = max(16, triton.next_power_of_2(V))
-    o_out = torch.empty_like(o_slc)
+    dtype = o_slc.dtype
+    for tensor in (g_slc, o_cmp, g_cmp if o_cmp is not None else None, o_swa, g_swa if o_swa is not None else None):
+        if tensor is not None:
+            dtype = torch.promote_types(dtype, tensor.dtype)
+    o_out = torch.empty_like(o_slc, dtype=dtype)
 
     has_g_slc = g_slc is not None
     has_cmp = o_cmp is not None
