@@ -257,8 +257,8 @@ def parallel_nsa_topk_scores_kernel(
 
     o_q_tok = t_first + tl.arange(0, BQ)
     m_q_tok = o_q_tok < TQ_i32
-    ic_r = tl.minimum(tl.where(m_q_tok, (o_q_tok + Q_OFF) // BS, 0), TC_i32 - 1)
-    IC_max = tl.minimum((t_last + Q_OFF) // BS, TC_i32 - 1)
+    ic_r = tl.where(m_q_tok, (o_q_tok + Q_OFF) // BS, -1)
+    IC_max = tl.minimum((t_last + Q_OFF) // BS, TC_i32)
     scores_row_base = scores + ((i_b * TQ_CHUNK.to(tl.int64) + o_q_tok[:, None].to(tl.int64)) * H + i_h) * TC_i32.to(
         tl.int64
     )
@@ -276,7 +276,7 @@ def parallel_nsa_topk_scores_kernel(
                 b_s2 = tl.dot(b_q, tl.trans(b_k))
             b_s3 = tl.reshape(b_s2, [BQ, G, BC])
             b_p = tl.sum(exp2(b_s3 * scale_log2 - b_lse_3d[:, :, None]), 1)
-            m_st = m_q_tok[:, None] & (o_c[None, :] < ic_r[:, None])
+            m_st = m_q_tok[:, None] & (o_c[None, :] < ic_r[:, None]) & (o_c[None, :] < TC_i32)
             tl.store(scores_row_base + o_c[None, :], tl.minimum(b_p, 65504.0).to(scores.dtype.element_ty), mask=m_st)
     else:
         for i_c in range(0, IC_max, BC):
@@ -311,8 +311,21 @@ def parallel_nsa_topk_scores_kernel(
                     b_s2 = tl.dot(b_q, tl.trans(b_k))
             b_s3 = tl.reshape(b_s2, [BQ, G, BC])
             b_p = tl.sum(exp2(b_s3 * scale_log2 - b_lse_3d[:, :, None]), 1)
-            m_st = m_q_tok[:, None] & (o_c[None, :] < ic_r[:, None])
+            m_st = m_q_tok[:, None] & (o_c[None, :] < ic_r[:, None]) & (o_c[None, :] < TC_i32)
             tl.store(scores_row_base + o_c[None, :], tl.minimum(b_p, 65504.0).to(scores.dtype.element_ty), mask=m_st)
+
+
+@triton.jit
+def _pack_topk_scores(value, o_c, ic):
+    # Positive float bits rank by score. Invert the low 16 bits so smaller indices win ties.
+    forced = (o_c == 0) | (o_c == ic - 1) | (o_c == ic)
+    if value.dtype == tl.float32:
+        bits = value.to(tl.uint32, bitcast=True).to(tl.int64)
+        key = tl.where(forced, 0x7FFFFFFF, bits + 1)
+    else:
+        bits = value.to(tl.uint16, bitcast=True).to(tl.int32)
+        key = tl.where(forced, 0x7FFF, bits + 1)
+    return tl.where(o_c <= ic, (key << 16) | (0xFFFF - o_c), 0)
 
 
 @triton.jit(do_not_specialize=["N_ROWS", "TQ_CHUNK", "TQ_TOTAL", "Q_START", "TC", "Q_OFFSET"])
@@ -339,7 +352,7 @@ def parallel_nsa_topk_select_kernel(
     rem = pid % (tq_c64 * H)
     t_local = (rem // H).to(tl.int32)
     i_h = rem % H
-    ic = tl.minimum((t_local + Q_OFFSET.to(tl.int32)) // BS, TC.to(tl.int32) - 1)[:, None]
+    ic = ((t_local + Q_OFFSET.to(tl.int32)) // BS)[:, None]
 
     out_row = (i_b * TQ_TOTAL.to(tl.int64) + Q_START.to(tl.int64) + t_local.to(tl.int64)) * H + i_h
     # Only ic <= 2 makes every available block a forced block.
@@ -352,17 +365,9 @@ def parallel_nsa_topk_select_kernel(
         )
     else:
         o_c = tl.arange(0, TC_PAD)[None, :]
-        m_load = o_c < ic
+        m_load = (o_c < ic) & (o_c < TC.to(tl.int32))
         value = tl.load(scores + pid[:, None] * TC.to(tl.int64) + o_c, mask=m_load & valid[:, None], other=0.0)
-        forced = (o_c == 0) | (o_c == ic - 1) | (o_c == ic)
-        in_range = o_c <= ic
-        if scores.dtype.element_ty == tl.float32:
-            bits = value.to(tl.uint32, bitcast=True).to(tl.int64)
-            key = tl.where(forced, 0x7FFFFFFF, bits + 1)
-        else:
-            bits = value.to(tl.uint16, bitcast=True).to(tl.int32)
-            key = tl.where(forced, 0x7FFF, bits + 1)
-        packed = tl.where(in_range, (key << 16) | (0xFFFF - o_c), 0)
+        packed = _pack_topk_scores(value, o_c, ic)
         top_packed = tl.topk(packed, S, dim=1)
         top_idx = tl.where(top_packed > 0, 0xFFFF - (top_packed & 0xFFFF), -1)
         tl.store(
@@ -390,7 +395,7 @@ def _prune_topk_configs(configs, nargs, **kwargs):
 )
 @triton.autotune(
     configs=_build_topk_configs(),
-    key=["BC", "BS", "BK", "G", "BQ", "S", "SPLIT_K", "USE_TMA", "USE_NATIVE_TOPK", "EXP2_MODE"],
+    key=["BC", "BS", "BK", "G", "BQ", "S", "SPLIT_K", "USE_TMA", "USE_NATIVE_TOPK", "FP32_SCORE", "EXP2_MODE"],
     prune_configs_by={"early_config_prune": _prune_topk_configs},
     **autotune_cache_kwargs,
 )
@@ -421,6 +426,7 @@ def parallel_nsa_kernel_topk(
     SPLIT_K: tl.constexpr,
     USE_TMA: tl.constexpr,
     USE_NATIVE_TOPK: tl.constexpr,
+    FP32_SCORE: tl.constexpr,
     EXP2_MODE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
@@ -574,26 +580,25 @@ def parallel_nsa_kernel_topk(
         b_lse_3d = tl.reshape(b_lse_log2, [BQ, G])
         o_q_tok = t_first + tl.arange(0, BQ)
         m_q_tok = o_q_tok < TQ_seq
-        ic_r = tl.minimum(tl.where(m_q_tok, (o_q_tok + Q_OFFSET) // BS, -1), TC_seq - 1)
-        IC_max = tl.minimum((t_last + Q_OFFSET) // BS, TC_seq - 1)
+        ic_r = tl.where(m_q_tok, (o_q_tok + Q_OFFSET) // BS, -1)
+        IC_max = (t_last + Q_OFFSET) // BS
 
         if USE_NATIVE_TOPK:
-            # Fast streaming native tl.topk on packed int32:
-            # pack (fp16_score_u16 + 1) in high 16 bits and (0xFFFF - block_idx) in low 16 bits
-            # (forced blocks 0, ic-1, ic get 0x7FFF; out-of-range gets 0). Eliminates the 27-stage
-            # emulated bitonic merge for >10x speedup on Blackwell SM100.
-            acc_top = tl.zeros([BQ, S], dtype=tl.int32)
+            acc_top = tl.zeros([BQ, S], dtype=tl.int64 if FP32_SCORE else tl.int32)
             for i_c in range(0, IC_max + 1, BC):
                 o_c = i_c + tl.arange(0, BC)
                 if USE_TMA:
-                    if SPLIT_K:
-                        b_k1 = k_desc1.load([boc_tma + i_c, 0])
-                        b_k2 = k_desc2.load([boc_tma + i_c, 128])
-                        b_s2 = tl.dot(b_q1, tl.trans(b_k1), tl.full((BQ * G, BC), 0, tl.float32))
-                        b_s2 = tl.dot(b_q2, tl.trans(b_k2), b_s2) * scale_log2
+                    if i_c < TC_seq:
+                        if SPLIT_K:
+                            b_k1 = k_desc1.load([boc_tma + i_c, 0])
+                            b_k2 = k_desc2.load([boc_tma + i_c, 128])
+                            b_s2 = tl.dot(b_q1, tl.trans(b_k1), tl.full((BQ * G, BC), 0, tl.float32))
+                            b_s2 = tl.dot(b_q2, tl.trans(b_k2), b_s2) * scale_log2
+                        else:
+                            b_k = k_desc.load([boc_tma + i_c, 0])
+                            b_s2 = tl.dot(b_q, tl.trans(b_k)) * scale_log2
                     else:
-                        b_k = k_desc.load([boc_tma + i_c, 0])
-                        b_s2 = tl.dot(b_q, tl.trans(b_k)) * scale_log2
+                        b_s2 = tl.full([BQ * G, BC], float("-inf"), tl.float32)
                 else:
                     m_c_load = o_c < TC_seq
                     o_c64 = o_c.to(tl.int64)
@@ -617,13 +622,13 @@ def parallel_nsa_kernel_topk(
                         b_s2 = tl.dot(b_q, tl.trans(b_k)) * scale_log2
 
                 b_s3 = tl.reshape(b_s2, [BQ, G, BC])
-                b_s3 = tl.where(o_c[None, None, :] < ic_r[:, None, None], b_s3, float("-inf"))
+                valid_score = (o_c[None, :] < ic_r[:, None]) & (o_c[None, :] < TC_seq)
+                b_s3 = tl.where(valid_score[:, None, :], b_s3, float("-inf"))
                 p_sum = tl.sum(nsa_exp2(b_s3 - b_lse_3d[:, :, None], EXP2_MODE), 1)
-                forced = (o_c[None, :] == 0) | (o_c[None, :] == ic_r[:, None] - 1) | (o_c[None, :] == ic_r[:, None])
-                in_range = o_c[None, :] <= ic_r[:, None]
-                p_u16 = tl.minimum(p_sum, 65504.0).to(tl.float16).to(tl.uint16, bitcast=True).to(tl.int32)
-                key = tl.where(forced, 0x7FFF, p_u16 + 1)
-                packed = tl.where(in_range, (key << 16) | (0xFFFF - o_c[None, :]), 0)
+                score = tl.maximum(p_sum, 0.0)
+                if not FP32_SCORE:
+                    score = tl.minimum(score, 65504.0).to(tl.float16)
+                packed = _pack_topk_scores(score, o_c[None, :], ic_r[:, None])
                 cur_top = tl.topk(packed, S, dim=1)
                 if i_c == 0:
                     acc_top = cur_top
@@ -638,14 +643,17 @@ def parallel_nsa_kernel_topk(
             for i_c in range(0, IC_max + 1, BC):
                 o_c = i_c + tl.arange(0, BC)
                 if USE_TMA:
-                    if SPLIT_K:
-                        b_k1 = k_desc1.load([boc_tma + i_c, 0])
-                        b_k2 = k_desc2.load([boc_tma + i_c, 128])
-                        b_s2 = tl.dot(b_q1, tl.trans(b_k1), tl.full((BQ * G, BC), 0, tl.float32))
-                        b_s2 = tl.dot(b_q2, tl.trans(b_k2), b_s2) * scale_log2
+                    if i_c < TC_seq:
+                        if SPLIT_K:
+                            b_k1 = k_desc1.load([boc_tma + i_c, 0])
+                            b_k2 = k_desc2.load([boc_tma + i_c, 128])
+                            b_s2 = tl.dot(b_q1, tl.trans(b_k1), tl.full((BQ * G, BC), 0, tl.float32))
+                            b_s2 = tl.dot(b_q2, tl.trans(b_k2), b_s2) * scale_log2
+                        else:
+                            b_k = k_desc.load([boc_tma + i_c, 0])
+                            b_s2 = tl.dot(b_q, tl.trans(b_k)) * scale_log2
                     else:
-                        b_k = k_desc.load([boc_tma + i_c, 0])
-                        b_s2 = tl.dot(b_q, tl.trans(b_k)) * scale_log2
+                        b_s2 = tl.full([BQ * G, BC], float("-inf"), tl.float32)
                 else:
                     m_c_load = o_c < TC_seq
                     o_c64 = o_c.to(tl.int64)
@@ -669,7 +677,8 @@ def parallel_nsa_kernel_topk(
                         b_s2 = tl.dot(b_q, tl.trans(b_k)) * scale_log2
 
                 b_s3 = tl.reshape(b_s2, [BQ, G, BC])
-                b_s3 = tl.where(o_c[None, None, :] < ic_r[:, None, None], b_s3, float("-inf"))
+                valid_score = (o_c[None, :] < ic_r[:, None]) & (o_c[None, :] < TC_seq)
+                b_s3 = tl.where(valid_score[:, None, :], b_s3, float("-inf"))
                 forced = (o_c[None, :] == 0) | (o_c[None, :] == ic_r[:, None] - 1) | (o_c[None, :] == ic_r[:, None])
                 b_p3 = tl.where(forced[:, None, :], 1.0, nsa_exp2(b_s3 - b_lse_3d[:, :, None], EXP2_MODE))
 
@@ -769,8 +778,7 @@ def parallel_nsa_topk(
             return torch.cat(selections, dim=1)
         return torch.empty(B, TQ, H, S, dtype=torch.int32, device=q.device)
 
-    # Only the two-stage selector can pack FP32 scores without losing precision.
-    fp16_scores = q.dtype != torch.float32 and TC > 256
+    fp32_scores = q.dtype == torch.float32 or TC <= 256
     use_two_stage = (
         cu_seqlens_q is None
         and use_native_topk
@@ -794,14 +802,16 @@ def parallel_nsa_topk(
         block_indices = torch.empty(B, TQ, H, S, dtype=torch.int32, device=q.device)
         # Full and cached queries must use the same score precision.
         # Keep FP16 scratch for large fp16/bf16 compressed sequences.
-        score_dtype = torch.float16 if fp16_scores else torch.float32
+        score_dtype = torch.float32 if fp32_scores else torch.float16
         scores_flat = torch.empty(B * min(TQ, q_chunk_size) * H * TC, dtype=score_dtype, device=q.device)
         q_offset_base = TK - TQ
         for q_start in range(0, TQ, q_chunk_size):
             q_end = min(TQ, q_start + q_chunk_size)
             tq_c = q_end - q_start
-            tc_chunk = min(TC, max(16, triton.cdiv((q_end - 1 + q_offset_base) // BS + 1, 16) * 16))
-            tc_pad = max(S, triton.next_power_of_2(tc_chunk))
+            # Selection includes the current block even when it has no compressed key.
+            logical_blocks = (q_end - 1 + q_offset_base) // BS + 1
+            tc_chunk = min(TC, max(16, triton.cdiv(logical_blocks, 16) * 16))
+            tc_pad = max(S, triton.next_power_of_2(max(tc_chunk, logical_blocks)))
             sc_c = scores_flat[: B * tq_c * H * tc_chunk].view(B, tq_c, H, tc_chunk)
             ntq_c = triton.cdiv(tq_c, BQ_s1)
             grid_t = ntq_c
@@ -862,8 +872,7 @@ def parallel_nsa_topk(
     assert BC >= 2 * S, f"BC ({BC}) must be greater than or equal to 2 * S ({S})"
 
     is_decode = (cu_seqlens_q is not cu_seqlens_k) or (cu_seqlens_q is None and TQ < TK)
-    stream_native_topk = use_native_topk and fp16_scores
-    BQ = _select_topk_bq(G=G, TQ=TQ, BS=BS, is_decode=is_decode, use_native_topk=stream_native_topk)
+    BQ = _select_topk_bq(G=G, TQ=TQ, BS=BS, is_decode=is_decode, use_native_topk=use_native_topk)
     if cu_seqlens_q is not None:
         chunk_indices_q = (
             prepare_chunk_indices(cu_seqlens_q, BQ)
@@ -915,7 +924,8 @@ def parallel_nsa_topk(
         BQ=BQ,
         SPLIT_K=split_k,
         USE_TMA=use_tma,
-        USE_NATIVE_TOPK=stream_native_topk,
+        USE_NATIVE_TOPK=use_native_topk,
+        FP32_SCORE=fp32_scores,
         EXP2_MODE=exp2_mode,
     )
     return block_indices

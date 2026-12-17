@@ -868,8 +868,8 @@ def parallel_nsa_compression_fwd_kernel(
             b_lse_3d = tl.reshape(b_lse_log2, [BQ, G])
             o_q_tok = t_first + tl.arange(0, BQ)
             m_q_tok = o_q_tok < TQ_seq
-            ic_r = tl.minimum(tl.where(m_q_tok, (o_q_tok + Q_OFFSET) // BS, -1), TC_seq - 1)
-            IC_max = tl.minimum((t_last + Q_OFFSET) // BS, TC_seq - 1)
+            ic_r = tl.where(m_q_tok, (o_q_tok + Q_OFFSET) // BS, -1)
+            IC_max = (t_last + Q_OFFSET) // BS
 
             b_i = tl.full([BQ, BC], -1.0, dtype=tl.float32)
             o_i = tl.full([BQ, BC], -1, dtype=tl.int32)
@@ -878,14 +878,17 @@ def parallel_nsa_compression_fwd_kernel(
             for i_c in range(0, IC_max + 1, BC):
                 o_c = i_c + tl.arange(0, BC)
                 if USE_TMA:
-                    if SPLIT_K:
-                        b_k1 = k_desc.load([boc_tma + i_c, 0])
-                        b_k2 = k_desc2.load([boc_tma + i_c, 128])
-                        b_s2 = tl.dot(b_q, tl.trans(b_k1))
-                        b_s2 = tl.dot(b_q2, tl.trans(b_k2), b_s2) * scale_log2
+                    if i_c < TC_seq:
+                        if SPLIT_K:
+                            b_k1 = k_desc.load([boc_tma + i_c, 0])
+                            b_k2 = k_desc2.load([boc_tma + i_c, 128])
+                            b_s2 = tl.dot(b_q, tl.trans(b_k1))
+                            b_s2 = tl.dot(b_q2, tl.trans(b_k2), b_s2) * scale_log2
+                        else:
+                            b_k = k_desc.load([boc_tma + i_c, 0])
+                            b_s2 = tl.dot(b_q, tl.trans(b_k)) * scale_log2
                     else:
-                        b_k = k_desc.load([boc_tma + i_c, 0])
-                        b_s2 = tl.dot(b_q, tl.trans(b_k)) * scale_log2
+                        b_s2 = tl.full([BQ * G, BC], float("-inf"), tl.float32)
                 else:
                     m_c_load = o_c < TC_seq
                     o_c64 = o_c.to(tl.int64)
@@ -909,7 +912,8 @@ def parallel_nsa_compression_fwd_kernel(
                         b_s2 = tl.dot(b_q, tl.trans(b_k)) * scale_log2
 
                 b_s3 = tl.reshape(b_s2, [BQ, G, BC])
-                b_s3 = tl.where(o_c[None, None, :] < ic_r[:, None, None], b_s3, float("-inf"))
+                valid_score = (o_c[None, :] < ic_r[:, None]) & (o_c[None, :] < TC_seq)
+                b_s3 = tl.where(valid_score[:, None, :], b_s3, float("-inf"))
                 forced = (o_c[None, :] == 0) | (o_c[None, :] == ic_r[:, None] - 1) | (o_c[None, :] == ic_r[:, None])
                 b_p3 = tl.where(forced[:, None, :], 1.0, nsa_exp2(b_s3 - b_lse_3d[:, :, None], EXP2_MODE))
 
