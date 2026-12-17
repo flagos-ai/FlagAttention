@@ -479,6 +479,96 @@ def _prune_dq_configs(configs, nargs, **kwargs):
     return _prune_tma_warp_spec(configs, nargs, **kwargs)
 
 
+@triton.jit
+def _selected_bwd_dq_step(
+    i,
+    b_dq,
+    b_dq2,
+    query,
+    kv,
+    descs,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BS: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    USE_TMA: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    V_FIRST: tl.constexpr,
+    SKIP_INVALID: tl.constexpr,
+):
+    indices_base, q_pos, b_q, b_q2, b_do, b_lse_log2, b_delta, scale_log2 = query
+    k_base, v_base, bos, T, o_d, o_d2, o_v = kv
+    k_desc, k_desc2, v_desc, i_v_off = descs
+    i_blk = tl.load(indices_base + i).to(tl.int32)
+    i_s = i_blk * BS
+    valid = (i_blk >= 0) & (i_blk < tl.cdiv(T, BS)) & (i_s <= q_pos)
+    if not SKIP_INVALID or valid:
+        i_s_load = tl.where(valid, i_s, 0)
+        o_s = i_s_load + tl.arange(0, BS)
+        m_causal = valid & (q_pos >= o_s) & (o_s < T)
+        tma_row = (bos.to(tl.int32) + i_s_load) if IS_VARLEN else i_s_load
+        # Consume V before loading K so its shared storage can be reused.
+        if V_FIRST:
+            if USE_TMA:
+                b_v = v_desc.load([tma_row, i_v_off])
+            else:
+                b_v = tl.load(
+                    v_base + o_s.to(tl.int64)[:, None] * (H * V) + o_v[None, :],
+                    mask=(o_s[:, None] < T) & (o_v[None, :] < V),
+                    other=0.0,
+                )
+            b_dp = tl.dot(b_do, tl.trans(b_v))
+        if USE_TMA:
+            if SPLIT_K:
+                b_k1 = k_desc.load([tma_row, 0])
+                b_k2 = k_desc2.load([tma_row, 128])
+            else:
+                b_k = k_desc.load([tma_row, 0])
+        else:
+            if SPLIT_K:
+                b_k1 = tl.load(
+                    k_base + o_s.to(tl.int64)[:, None] * (H * K) + o_d[None, :],
+                    mask=(o_s[:, None] < T),
+                    other=0.0,
+                )
+                b_k2 = tl.load(
+                    k_base + o_s.to(tl.int64)[:, None] * (H * K) + o_d2[None, :],
+                    mask=(o_s[:, None] < T) & (o_d2[None, :] < K),
+                    other=0.0,
+                )
+            else:
+                b_k = tl.load(
+                    k_base + o_s.to(tl.int64)[:, None] * (H * K) + o_d[None, :],
+                    mask=(o_s[:, None] < T) & (o_d[None, :] < K),
+                    other=0.0,
+                )
+        if SPLIT_K:
+            b_s = tl.dot(b_q, tl.trans(b_k1))
+            b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
+        else:
+            b_s = tl.dot(b_q, tl.trans(b_k))
+        b_p = tl.where(m_causal[None, :], exp2(b_s * scale_log2 - b_lse_log2[:, None]), 0.0)
+        if not V_FIRST:
+            if USE_TMA:
+                b_v = v_desc.load([tma_row, i_v_off])
+            else:
+                b_v = tl.load(
+                    v_base + o_s.to(tl.int64)[:, None] * (H * V) + o_v[None, :],
+                    mask=(o_s[:, None] < T) & (o_v[None, :] < V),
+                    other=0.0,
+                )
+            b_dp = tl.dot(b_do, tl.trans(b_v))
+        b_ds = b_p * (b_dp.to(tl.float32) - b_delta[:, None])
+        if SPLIT_K:
+            b_ds = b_ds.to(b_k1.dtype)
+            b_dq = tl.dot(b_ds, b_k1, b_dq)
+            b_dq2 = tl.dot(b_ds, b_k2, b_dq2)
+        else:
+            b_dq = tl.dot(b_ds.to(b_k.dtype), b_k, b_dq)
+    return b_dq, b_dq2
+
+
 @triton.heuristics(
     {
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
@@ -543,7 +633,7 @@ def parallel_nsa_bwd_kernel_dq(
         k_desc_base = k + (desc_bos * H + i_h) * K
         v_desc_base = v + (desc_bos * H + i_h) * V
         if SPLIT_K:
-            k_desc1 = make_tensor_descriptor(
+            k_desc = make_tensor_descriptor(
                 base=k_desc_base, shape=[T_desc, K], strides=[H * K, 1], block_shape=[BS, 128]
             )
             k_desc2 = make_tensor_descriptor(
@@ -586,13 +676,13 @@ def parallel_nsa_bwd_kernel_dq(
 
         o_g = i_h * G + tl.arange(0, G)
         if SPLIT_K:
-            o_d1 = tl.arange(0, 128)
+            o_d = tl.arange(0, 128)
             o_d2 = 128 + tl.arange(0, 64)
-            b_q1 = tl.load(q_base + o_g[:, None] * K + o_d1[None, :], mask=(o_g[:, None] < HQ), other=0.0)
+            b_q = tl.load(q_base + o_g[:, None] * K + o_d[None, :], mask=(o_g[:, None] < HQ), other=0.0)
             b_q2 = tl.load(
                 q_base + o_g[:, None] * K + o_d2[None, :], mask=(o_g[:, None] < HQ) & (o_d2[None, :] < K), other=0.0
             )
-            b_dq1 = tl.zeros([G, 128], dtype=tl.float32)
+            b_dq = tl.zeros([G, 128], dtype=tl.float32)
             b_dq2 = tl.zeros([G, 64], dtype=tl.float32)
         else:
             o_d = tl.arange(0, BK)
@@ -609,86 +699,40 @@ def parallel_nsa_bwd_kernel_dq(
 
         # Delta spans all V: subtract it once when value tiles are reduced.
         b_delta = tl.where(i_v == 0, b_delta, 0.0)
-        for i in tl.range(0, NS, warp_specialize=WARP_SPECIALIZE):
-            i_blk = tl.load(indices_base + i).to(tl.int32)
-            i_s = i_blk * BS
-            valid = (i_blk >= 0) & (i_blk < tl.cdiv(T, BS)) & (i_s <= q_pos)
-            if not SKIP_INVALID or valid:
-                i_s_load = tl.where(valid, i_s, 0)
-                o_s = i_s_load + tl.arange(0, BS)
-                m_causal = valid & (q_pos >= o_s) & (o_s < T)
-                tma_row = (bos.to(tl.int32) + i_s_load) if IS_VARLEN else i_s_load
-                # Consume V before loading K so its shared storage can be reused.
-                if V_FIRST:
-                    if USE_TMA:
-                        b_v = v_desc.load([tma_row, i_v_off])
-                    else:
-                        b_v = tl.load(
-                            v_base + o_s.to(tl.int64)[:, None] * (H * V) + o_v[None, :],
-                            mask=(o_s[:, None] < T) & (o_v[None, :] < V),
-                            other=0.0,
-                        )
-                    b_dp = tl.dot(b_do, tl.trans(b_v))
-                if USE_TMA:
-                    if SPLIT_K:
-                        b_k1 = k_desc1.load([tma_row, 0])
-                        b_k2 = k_desc2.load([tma_row, 128])
-                    else:
-                        b_k = k_desc.load([tma_row, 0])
-                else:
-                    if SPLIT_K:
-                        b_k1 = tl.load(
-                            k_base + o_s.to(tl.int64)[:, None] * (H * K) + o_d1[None, :],
-                            mask=(o_s[:, None] < T),
-                            other=0.0,
-                        )
-                        b_k2 = tl.load(
-                            k_base + o_s.to(tl.int64)[:, None] * (H * K) + o_d2[None, :],
-                            mask=(o_s[:, None] < T) & (o_d2[None, :] < K),
-                            other=0.0,
-                        )
-                    else:
-                        b_k = tl.load(
-                            k_base + o_s.to(tl.int64)[:, None] * (H * K) + o_d[None, :],
-                            mask=(o_s[:, None] < T) & (o_d[None, :] < K),
-                            other=0.0,
-                        )
-                if SPLIT_K:
-                    b_s = tl.dot(b_q1, tl.trans(b_k1))
-                    b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
-                else:
-                    b_s = tl.dot(b_q, tl.trans(b_k))
-                b_p = tl.where(m_causal[None, :], exp2(b_s * scale_log2 - b_lse_log2[:, None]), 0.0)
-                if not V_FIRST:
-                    if USE_TMA:
-                        b_v = v_desc.load([tma_row, i_v_off])
-                    else:
-                        b_v = tl.load(
-                            v_base + o_s.to(tl.int64)[:, None] * (H * V) + o_v[None, :],
-                            mask=(o_s[:, None] < T) & (o_v[None, :] < V),
-                            other=0.0,
-                        )
-                    b_dp = tl.dot(b_do, tl.trans(b_v))
-                b_ds = b_p * (b_dp.to(tl.float32) - b_delta[:, None])
-                if SPLIT_K:
-                    b_ds = b_ds.to(b_k1.dtype)
-                    b_dq1 = tl.dot(b_ds, b_k1, b_dq1)
-                    b_dq2 = tl.dot(b_ds, b_k2, b_dq2)
-                else:
-                    b_dq = tl.dot(b_ds.to(b_k.dtype), b_k, b_dq)
+        if not SPLIT_K:
+            b_dq2 = tl.full((), 0, tl.float32)  # Loop-carried values cannot be None.
+        query = (indices_base, q_pos, b_q, b_q2 if SPLIT_K else None, b_do, b_lse_log2, b_delta, scale_log2)
+        kv = (k_base, v_base, bos, T, o_d, o_d2 if SPLIT_K else None, o_v)
+        descs = (
+            k_desc if USE_TMA else None,
+            k_desc2 if USE_TMA and SPLIT_K else None,
+            v_desc if USE_TMA else None,
+            i_v_off,
+        )
+        if WARP_SPECIALIZE:
+            for i in tl.range(0, NS, warp_specialize=True):
+                b_dq, b_dq2 = _selected_bwd_dq_step(
+                    i, b_dq, b_dq2, query, kv, descs, H, K, V, BS, SPLIT_K, USE_TMA, IS_VARLEN, V_FIRST, SKIP_INVALID
+                )
+        else:
+            for i in range(0, NS):
+                b_dq, b_dq2 = _selected_bwd_dq_step(
+                    i, b_dq, b_dq2, query, kv, descs, H, K, V, BS, SPLIT_K, USE_TMA, IS_VARLEN, V_FIRST, SKIP_INVALID
+                )
+
         if SPLIT_K:
-            b_dq1 *= scale
+            b_dq *= scale
             b_dq2 *= scale
             if ACCUM_DQ:
                 add_base = dq_add + (bos + i_t) * HQ * K
-                b_dq1 += tl.load(add_base + o_g[:, None] * K + o_d1[None, :], mask=o_g[:, None] < HQ, other=0).to(
+                b_dq += tl.load(add_base + o_g[:, None] * K + o_d[None, :], mask=o_g[:, None] < HQ, other=0).to(
                     tl.float32
                 )
                 b_dq2 += tl.load(
                     add_base + o_g[:, None] * K + o_d2[None, :], mask=(o_g[:, None] < HQ) & (o_d2[None, :] < K), other=0
                 ).to(tl.float32)
             tl.store(
-                dq_base + o_g[:, None] * K + o_d1[None, :], b_dq1.to(dq.dtype.element_ty), mask=(o_g[:, None] < HQ)
+                dq_base + o_g[:, None] * K + o_d[None, :], b_dq.to(dq.dtype.element_ty), mask=(o_g[:, None] < HQ)
             )
             tl.store(
                 dq_base + o_g[:, None] * K + o_d2[None, :],
@@ -712,15 +756,14 @@ def parallel_nsa_bwd_kernel_dq(
 def _prune_dkv_bq(configs, nargs, **kwargs):
     args = {**(nargs or {}), **kwargs}
     G = args.get("G", 1)
+    # Keep BQ=1 when a single group already exceeds the preferred tile limit.
+    max_n = max(256, G)
+    kept = [c for c in configs if 16 <= c.kwargs["BQ"] * G <= max_n]
     # Two-warp Blackwell dKV spills the live K/V and gradient tiles heavily.
-    # Retain it for small groups, where the gather/accumulator footprint is smaller.
-    kept = [
-        c
-        for c in configs
-        if c.kwargs["BQ"] * G >= 16
-        and c.kwargs["BQ"] * G <= 256
-        and not (IS_NVIDIA_BLACKWELL and G >= 16 and c.num_warps == 2)
-    ]
+    if IS_NVIDIA_BLACKWELL and G >= 16:
+        filtered = [c for c in kept if c.num_warps != 2]
+        if filtered:
+            kept = filtered
     simt_configs = _prune_non_tensor_core_configs(kept, args)
     return kept if simt_configs is None else simt_configs
 
@@ -728,7 +771,7 @@ def _prune_dkv_bq(configs, nargs, **kwargs):
 def _build_dkv_configs():
     return [
         triton.Config({"BQ": bq}, num_warps=w, num_stages=st, **({} if reg is None else {"maxnreg": reg}))
-        for bq in (2, 4, 8)
+        for bq in (1, 2, 4, 8, 16)
         for w in (2, 4)
         for st in (1, 2, 3)
         for reg in (None, 168, 255)

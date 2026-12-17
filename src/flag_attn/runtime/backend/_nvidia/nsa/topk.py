@@ -722,13 +722,33 @@ def parallel_nsa_topk(
     else:
         cu_seqlens_q = cu_seqlens_k = None
 
-    if cu_seqlens_q is not None and _HAS_NATIVE_TOPK:
+    if cu_seqlens_q is not None:
         if B != 1:
             raise ValueError("Packed variable-length Top-K requires batch size one")
+        if len(cu_seqlens_q) != len(cu_seqlens_k):
+            raise ValueError("Query and key sequence counts must match")
+
+    # Both kernels select a common width. Attention masks per-token counts.
+    count_max = (
+        block_counts
+        if isinstance(block_counts, int)
+        else (int(block_counts.max().item()) if block_counts.numel() else 0)
+    )
+    S = max(1, triton.next_power_of_2(count_max))
+    if count_max <= 0 or TQ == 0:
+        return torch.full((B, TQ, H, S), -1, dtype=torch.int32, device=q.device)
+    BS = block_size
+    TC = k.shape[1]
+    split_k = 128 < K <= 192
+    BK = 192 if split_k else max(triton.next_power_of_2(K), 16)
+    use_native_topk = (
+        _HAS_NATIVE_TOPK and TC < 65535 and _env_flag("FLAG_ATTN_NSA_NATIVE_TOPK", "FLA_NSA_NATIVE_TOPK", "1") != "0"
+    )
+
+    # Only unpack when the streaming merge cannot fit two sets of S candidates.
+    if cu_seqlens_q is not None and use_native_topk and BS < 2 * S:
         bounds_q = cu_seqlens_q.tolist()
         bounds_k = cu_seqlens_k.tolist()
-        if len(bounds_q) != len(bounds_k):
-            raise ValueError("Query and key sequence counts must match")
         selections = []
         k_start = 0
         for qa, qb, ka, kb in zip(bounds_q[:-1], bounds_q[1:], bounds_k[:-1], bounds_k[1:]):
@@ -746,42 +766,9 @@ def parallel_nsa_topk(
             )
             k_start += kc
         if selections:
-            width = max(
-                1,
-                triton.next_power_of_2(
-                    block_counts if isinstance(block_counts, int) else int(block_counts.max().item())
-                ),
-            )
-            selections = [torch.nn.functional.pad(x, (0, width - x.shape[-1]), value=-1) for x in selections]
+            selections = [torch.nn.functional.pad(x, (0, S - x.shape[-1]), value=-1) for x in selections]
             return torch.cat(selections, dim=1)
-        s = max(
-            1,
-            triton.next_power_of_2(
-                block_counts
-                if isinstance(block_counts, int)
-                else (int(block_counts.max().item()) if block_counts.numel() else 0)
-            ),
-        )
-        return torch.empty(B, TQ, H, s, dtype=torch.int32, device=q.device)
-
-    # the number of selected blocks for each token
-    count_max = (
-        block_counts
-        if isinstance(block_counts, int)
-        else (int(block_counts.max().item()) if block_counts.numel() else 0)
-    )
-    S = max(1, triton.next_power_of_2(count_max))
-    if count_max <= 0 or TQ == 0:
-        return torch.full((B, TQ, H, S), -1, dtype=torch.int32, device=q.device)
-    BS = block_size
-    TC = k.shape[1]
-    if TQ == 0:
         return torch.empty(B, TQ, H, S, dtype=torch.int32, device=q.device)
-    split_k = 128 < K <= 192
-    BK = 192 if split_k else max(triton.next_power_of_2(K), 16)
-    use_native_topk = (
-        _HAS_NATIVE_TOPK and TC < 65535 and _env_flag("FLAG_ATTN_NSA_NATIVE_TOPK", "FLA_NSA_NATIVE_TOPK", "1") != "0"
-    )
 
     # Fast B200 Two-Stage Top-K (Stage 1: pure tcgen05+TMA+WS score GEMM -> FP16 scores;
     # Stage 2: 1-warp warp-shuffle native tl.topk on packed int32). ~6-9x faster than streaming sort!
@@ -881,11 +868,7 @@ def parallel_nsa_topk(
         chunk_indices_q = (
             prepare_chunk_indices(cu_seqlens_q, BQ)
             if BQ > 1
-            else (
-                token_indices
-                if token_indices is not None
-                else (token_indices if token_indices is not None else prepare_token_indices(cu_seqlens_q))
-            )
+            else (token_indices if token_indices is not None else prepare_token_indices(cu_seqlens_q))
         )
         NTQ = len(chunk_indices_q)
     else:

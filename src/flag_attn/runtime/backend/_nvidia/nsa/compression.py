@@ -513,6 +513,82 @@ def parallel_nsa_compression_fwd_pingpong_kernel(
             tl.store(p_lse1, b_lse1.to(p_lse1.dtype.element_ty), mask=m_row1)
 
 
+@triton.jit
+def _compression_fwd_masked_step(
+    i_c,
+    b_m_s,
+    b_acc,
+    b_o,
+    query,
+    kv,
+    descs,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BC: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    USE_TMA: tl.constexpr,
+    LATE_V: tl.constexpr,
+    EXP2_MODE: tl.constexpr,
+):
+    b_q, b_q2, nc_r, scale_log2 = query
+    k_base, v_base, TC_seq, o_d, o_d2, o_v = kv
+    k_desc, k_desc2, v_desc, boc_tma, i_v_off = descs
+    o_c = i_c + tl.arange(0, BC)
+    if USE_TMA:
+        if SPLIT_K:
+            b_k1 = k_desc.load([boc_tma + i_c, 0])
+            b_k2 = k_desc2.load([boc_tma + i_c, 128])
+            if not LATE_V:
+                b_v = v_desc.load([boc_tma + i_c, i_v_off])
+            b_s = tl.dot(b_q, tl.trans(b_k1))
+            b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
+        else:
+            b_k = k_desc.load([boc_tma + i_c, 0])
+            if not LATE_V:
+                b_v = v_desc.load([boc_tma + i_c, i_v_off])
+            b_s = tl.dot(b_q, tl.trans(b_k))
+    else:
+        m_c_load = o_c < TC_seq
+        o_c64 = o_c.to(tl.int64)
+        b_v = tl.load(
+            v_base + o_c64[:, None] * (H * V) + o_v[None, :],
+            mask=m_c_load[:, None] & (o_v[None, :] < V),
+            other=0.0,
+        )
+        if SPLIT_K:
+            b_k1 = tl.load(k_base + o_c64[:, None] * (H * K) + o_d[None, :], mask=m_c_load[:, None], other=0.0)
+            b_k2 = tl.load(
+                k_base + o_c64[:, None] * (H * K) + o_d2[None, :],
+                mask=m_c_load[:, None] & (o_d2[None, :] < K),
+                other=0.0,
+            )
+            b_s = tl.dot(b_q, tl.trans(b_k1))
+            b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
+        else:
+            b_k = tl.load(
+                k_base + o_c64[:, None] * (H * K) + o_d[None, :],
+                mask=m_c_load[:, None] & (o_d[None, :] < K),
+                other=0.0,
+            )
+            b_s = tl.dot(b_q, tl.trans(b_k))
+
+    b_s = b_s * scale_log2
+    b_s = tl.where(o_c[None, :] < nc_r[:, None], b_s, float("-inf"))
+
+    b_mp_s = b_m_s
+    b_m_s = tl.maximum(b_m_s, tl.max(b_s, 1))
+    b_mw_s = tl.where(b_m_s == float("-inf"), 0.0, b_m_s)
+    b_r = exp2(b_mp_s - b_mw_s)
+    b_p = nsa_exp2(b_s - b_mw_s[:, None], EXP2_MODE)
+    b_acc = b_acc * b_r + tl.sum(b_p, 1)
+    b_o = b_o * b_r[:, None]
+    if USE_TMA and LATE_V:
+        b_v = v_desc.load([boc_tma + i_c, i_v_off])
+    b_o = tl.dot(b_p.to(b_v.dtype), b_v, b_o)
+    return b_m_s, b_acc, b_o
+
+
 @triton.heuristics(
     {
         "IS_VARLEN": lambda args: args["cu_seqlens_q"] is not None,
@@ -594,7 +670,7 @@ def parallel_nsa_compression_fwd_kernel(
     o_qg = tl.arange(0, BQ * G)
     o_g = i_h * G + o_qg % G
     if SPLIT_K:
-        o_d1 = tl.arange(0, 128)
+        o_d = tl.arange(0, 128)
         o_d2 = 128 + tl.arange(0, 64)
     else:
         o_d = tl.arange(0, BK)
@@ -615,7 +691,7 @@ def parallel_nsa_compression_fwd_kernel(
         if USE_TMA:
             TC_all = TC_TOTAL.to(tl.int32)
             if SPLIT_K:
-                k_desc1 = make_tensor_descriptor(
+                k_desc = make_tensor_descriptor(
                     base=k_base_global, shape=[TC_all, K], strides=[H * K, 1], block_shape=[BC, 128]
                 )
                 k_desc2 = make_tensor_descriptor(
@@ -638,7 +714,7 @@ def parallel_nsa_compression_fwd_kernel(
         v_base_seq = v + (boc * H + i_h) * V
         if USE_TMA:
             if SPLIT_K:
-                k_desc1 = make_tensor_descriptor(
+                k_desc = make_tensor_descriptor(
                     base=k_base_seq, shape=[TC_seq, K], strides=[H * K, 1], block_shape=[BC, 128]
                 )
                 k_desc2 = make_tensor_descriptor(
@@ -687,11 +763,10 @@ def parallel_nsa_compression_fwd_kernel(
         if USE_QO_TMA:
             b_q = qd.load([(bos_q + t_first).to(tl.int32), 0, 0]).reshape([BQ * G, 128 if SPLIT_K else BK])
             if SPLIT_K:
-                b_q1 = b_q
                 b_q2 = qd2.load([(bos_q + t_first).to(tl.int32), 0, 128]).reshape([BQ * G, 64])
         else:
             if SPLIT_K:
-                b_q1 = tl.load(q_row_base + o_d1[None, :], mask=m_row[:, None], other=0.0)
+                b_q = tl.load(q_row_base + o_d[None, :], mask=m_row[:, None], other=0.0)
                 b_q2 = tl.load(q_row_base + o_d2[None, :], mask=m_row[:, None] & (o_d2[None, :] < K), other=0.0)
             else:
                 b_q = tl.load(q_row_base + o_d[None, :], mask=m_row[:, None] & (o_d[None, :] < K), other=0.0)
@@ -717,11 +792,11 @@ def parallel_nsa_compression_fwd_kernel(
             for i_c in range(0, nc_full_end, BC):
                 if USE_TMA:
                     if SPLIT_K:
-                        b_k1 = k_desc1.load([boc_tma + i_c, 0])
+                        b_k1 = k_desc.load([boc_tma + i_c, 0])
                         b_k2 = k_desc2.load([boc_tma + i_c, 128])
                         if not LATE_V:
                             b_v = v_desc.load([boc_tma + i_c, i_v_off])
-                        b_s = tl.dot(b_q1, tl.trans(b_k1))
+                        b_s = tl.dot(b_q, tl.trans(b_k1))
                         b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
                     else:
                         b_k = k_desc.load([boc_tma + i_c, 0])
@@ -733,11 +808,11 @@ def parallel_nsa_compression_fwd_kernel(
                     o_c64 = o_c.to(tl.int64)
                     b_v = tl.load(v_base + o_c64[:, None] * (H * V) + o_v[None, :], mask=(o_v[None, :] < V), other=0.0)
                     if SPLIT_K:
-                        b_k1 = tl.load(k_base + o_c64[:, None] * (H * K) + o_d1[None, :])
+                        b_k1 = tl.load(k_base + o_c64[:, None] * (H * K) + o_d[None, :])
                         b_k2 = tl.load(
                             k_base + o_c64[:, None] * (H * K) + o_d2[None, :], mask=(o_d2[None, :] < K), other=0.0
                         )
-                        b_s = tl.dot(b_q1, tl.trans(b_k1))
+                        b_s = tl.dot(b_q, tl.trans(b_k1))
                         b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
                     else:
                         b_k = tl.load(
@@ -753,61 +828,25 @@ def parallel_nsa_compression_fwd_kernel(
                 b_o = tl.dot(b_p.to(b_v.dtype), b_v, b_o)
 
         # Masked loop: one boundary tile after the full loop, or all tiles when unified.
-        for i_c in tl.range(
-            0 if WARP_SPECIALIZE or UNIFIED_LOOP else nc_full_end, NC_max, BC, warp_specialize=WARP_SPECIALIZE
-        ):
-            o_c = i_c + tl.arange(0, BC)
-            if USE_TMA:
-                if SPLIT_K:
-                    b_k1 = k_desc1.load([boc_tma + i_c, 0])
-                    b_k2 = k_desc2.load([boc_tma + i_c, 128])
-                    if not LATE_V:
-                        b_v = v_desc.load([boc_tma + i_c, i_v_off])
-                    b_s = tl.dot(b_q1, tl.trans(b_k1))
-                    b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
-                else:
-                    b_k = k_desc.load([boc_tma + i_c, 0])
-                    if not LATE_V:
-                        b_v = v_desc.load([boc_tma + i_c, i_v_off])
-                    b_s = tl.dot(b_q, tl.trans(b_k))
-            else:
-                m_c_load = o_c < TC_seq
-                o_c64 = o_c.to(tl.int64)
-                b_v = tl.load(
-                    v_base + o_c64[:, None] * (H * V) + o_v[None, :],
-                    mask=m_c_load[:, None] & (o_v[None, :] < V),
-                    other=0.0,
+        query = (b_q, b_q2 if SPLIT_K else None, nc_r, scale_log2)
+        kv = (k_base, v_base, TC_seq, o_d, o_d2 if SPLIT_K else None, o_v)
+        descs = (
+            k_desc if USE_TMA else None,
+            k_desc2 if USE_TMA and SPLIT_K else None,
+            v_desc if USE_TMA else None,
+            boc_tma,
+            i_v_off,
+        )
+        if WARP_SPECIALIZE:
+            for i_c in tl.range(0, NC_max, BC, warp_specialize=True):
+                b_m_s, b_acc, b_o = _compression_fwd_masked_step(
+                    i_c, b_m_s, b_acc, b_o, query, kv, descs, H, K, V, BC, SPLIT_K, USE_TMA, LATE_V, EXP2_MODE
                 )
-                if SPLIT_K:
-                    b_k1 = tl.load(k_base + o_c64[:, None] * (H * K) + o_d1[None, :], mask=m_c_load[:, None], other=0.0)
-                    b_k2 = tl.load(
-                        k_base + o_c64[:, None] * (H * K) + o_d2[None, :],
-                        mask=m_c_load[:, None] & (o_d2[None, :] < K),
-                        other=0.0,
-                    )
-                    b_s = tl.dot(b_q1, tl.trans(b_k1))
-                    b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
-                else:
-                    b_k = tl.load(
-                        k_base + o_c64[:, None] * (H * K) + o_d[None, :],
-                        mask=m_c_load[:, None] & (o_d[None, :] < K),
-                        other=0.0,
-                    )
-                    b_s = tl.dot(b_q, tl.trans(b_k))
-
-            b_s = b_s * scale_log2
-            b_s = tl.where(o_c[None, :] < nc_r[:, None], b_s, float("-inf"))
-
-            b_mp_s = b_m_s
-            b_m_s = tl.maximum(b_m_s, tl.max(b_s, 1))
-            b_mw_s = tl.where(b_m_s == float("-inf"), 0.0, b_m_s)
-            b_r = exp2(b_mp_s - b_mw_s)
-            b_p = nsa_exp2(b_s - b_mw_s[:, None], EXP2_MODE)
-            b_acc = b_acc * b_r + tl.sum(b_p, 1)
-            b_o = b_o * b_r[:, None]
-            if USE_TMA and LATE_V:
-                b_v = v_desc.load([boc_tma + i_c, i_v_off])
-            b_o = tl.dot(b_p.to(b_v.dtype), b_v, b_o)
+        else:
+            for i_c in range(0 if UNIFIED_LOOP else nc_full_end, NC_max, BC):
+                b_m_s, b_acc, b_o = _compression_fwd_masked_step(
+                    i_c, b_m_s, b_acc, b_o, query, kv, descs, H, K, V, BC, SPLIT_K, USE_TMA, LATE_V, EXP2_MODE
+                )
 
         has_valid = nc_r > 0
         b_acc_safe = tl.where(has_valid, b_acc, 1.0)
@@ -837,9 +876,9 @@ def parallel_nsa_compression_fwd_kernel(
                 o_c = i_c + tl.arange(0, BC)
                 if USE_TMA:
                     if SPLIT_K:
-                        b_k1 = k_desc1.load([boc_tma + i_c, 0])
+                        b_k1 = k_desc.load([boc_tma + i_c, 0])
                         b_k2 = k_desc2.load([boc_tma + i_c, 128])
-                        b_s2 = tl.dot(b_q1, tl.trans(b_k1))
+                        b_s2 = tl.dot(b_q, tl.trans(b_k1))
                         b_s2 = tl.dot(b_q2, tl.trans(b_k2), b_s2) * scale_log2
                     else:
                         b_k = k_desc.load([boc_tma + i_c, 0])
@@ -849,14 +888,14 @@ def parallel_nsa_compression_fwd_kernel(
                     o_c64 = o_c.to(tl.int64)
                     if SPLIT_K:
                         b_k1 = tl.load(
-                            k_base + o_c64[:, None] * (H * K) + o_d1[None, :], mask=m_c_load[:, None], other=0.0
+                            k_base + o_c64[:, None] * (H * K) + o_d[None, :], mask=m_c_load[:, None], other=0.0
                         )
                         b_k2 = tl.load(
                             k_base + o_c64[:, None] * (H * K) + o_d2[None, :],
                             mask=m_c_load[:, None] & (o_d2[None, :] < K),
                             other=0.0,
                         )
-                        b_s2 = tl.dot(b_q1, tl.trans(b_k1))
+                        b_s2 = tl.dot(b_q, tl.trans(b_k1))
                         b_s2 = tl.dot(b_q2, tl.trans(b_k2), b_s2) * scale_log2
                     else:
                         b_k = tl.load(
@@ -918,6 +957,48 @@ def _build_bwd_dq_configs():
     if SUPPORTS_NSA_WARP_SPEC and os.environ.get("FLAG_ATTN_NSA_CMP_WARP_SPEC", "0") == "1":
         configs += [triton.Config({"WARP_SPECIALIZE": True}, num_warps=4, num_stages=st) for st in stages]
     return configs
+
+
+@triton.jit
+def _compression_bwd_dq_step(
+    i_c,
+    b_dq,
+    b_dq2,
+    query,
+    kv,
+    descs,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BC: tl.constexpr,
+    BV: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    USE_TMA: tl.constexpr,
+):
+    b_q, b_q2, b_do, b_lse, b_delta, nc_r, scale_log2 = query
+    k_base, v_base, TC, o_d, o_d2, o_v = kv
+    kd, kd2, vd, i_v = descs
+    o_c = i_c + tl.arange(0, BC)
+    if USE_TMA:
+        b_k = kd.load([i_c, 0])
+        b_v = vd.load([i_c, (i_v * BV).to(tl.int32)])
+        if SPLIT_K:
+            b_k2 = kd2.load([i_c, 128])
+    else:
+        b_k = tl.load(k_base + o_c[:, None] * H * K + o_d[None, :], (o_c[:, None] < TC) & (o_d[None, :] < K), 0)
+        b_v = tl.load(v_base + o_c[:, None] * H * V + o_v[None, :], (o_c[:, None] < TC) & (o_v[None, :] < V), 0)
+        if SPLIT_K:
+            b_k2 = tl.load(k_base + o_c[:, None] * H * K + o_d2[None, :], (o_c[:, None] < TC) & (o_d2[None, :] < K), 0)
+    b_s = tl.dot(b_q, tl.trans(b_k))
+    if SPLIT_K:
+        b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
+    b_p = tl.where(o_c[None, :] < nc_r[:, None], exp2(b_s * scale_log2 - b_lse[:, None]), 0.0)
+    b_dp = tl.dot(b_do, tl.trans(b_v))
+    b_ds = (b_p * (b_dp - b_delta[:, None])).to(b_k.dtype)
+    b_dq = tl.dot(b_ds, b_k, b_dq)
+    if SPLIT_K:
+        b_dq2 = tl.dot(b_ds, b_k2, b_dq2)
+    return b_dq, b_dq2
 
 
 @triton.heuristics(
@@ -1031,29 +1112,22 @@ def parallel_nsa_compression_bwd_kernel_dq(
             kd2 = make_tensor_descriptor(k_base, [TC, K], [H * K, 1], [BC, 64])
         vd = make_tensor_descriptor(v_base, [TC, V], [H * V, 1], [BC, BV])
     b_dq = tl.zeros([BQ * G, 128 if SPLIT_K else BK], tl.float32)
-    for i_c in tl.range(0, nc_max, BC, warp_specialize=WARP_SPECIALIZE):
-        o_c = i_c + tl.arange(0, BC)
-        if USE_TMA:
-            b_k = kd.load([i_c, 0])
-            b_v = vd.load([i_c, (i_v * BV).to(tl.int32)])
-            if SPLIT_K:
-                b_k2 = kd2.load([i_c, 128])
-        else:
-            b_k = tl.load(k_base + o_c[:, None] * H * K + o_d[None, :], (o_c[:, None] < TC) & (o_d[None, :] < K), 0)
-            b_v = tl.load(v_base + o_c[:, None] * H * V + o_v[None, :], (o_c[:, None] < TC) & (o_v[None, :] < V), 0)
-            if SPLIT_K:
-                b_k2 = tl.load(
-                    k_base + o_c[:, None] * H * K + o_d2[None, :], (o_c[:, None] < TC) & (o_d2[None, :] < K), 0
-                )
-        b_s = tl.dot(b_q, tl.trans(b_k))
-        if SPLIT_K:
-            b_s = tl.dot(b_q2, tl.trans(b_k2), b_s)
-        b_p = tl.where(o_c[None, :] < nc_r[:, None], exp2(b_s * scale_log2 - b_lse[:, None]), 0.0)
-        b_dp = tl.dot(b_do, tl.trans(b_v))
-        b_ds = (b_p * (b_dp - b_delta[:, None])).to(b_k.dtype)
-        b_dq = tl.dot(b_ds, b_k, b_dq)
-        if SPLIT_K:
-            b_dq2 = tl.dot(b_ds, b_k2, b_dq2)
+    if not SPLIT_K:
+        b_dq2 = tl.full((), 0, tl.float32)  # Loop-carried values cannot be None.
+    query = (b_q, b_q2 if SPLIT_K else None, b_do, b_lse, b_delta, nc_r, scale_log2)
+    kv = (k_base, v_base, TC, o_d, o_d2 if SPLIT_K else None, o_v)
+    descs = (kd if USE_TMA else None, kd2 if USE_TMA and SPLIT_K else None, vd if USE_TMA else None, i_v)
+    if WARP_SPECIALIZE:
+        for i_c in tl.range(0, nc_max, BC, warp_specialize=True):
+            b_dq, b_dq2 = _compression_bwd_dq_step(
+                i_c, b_dq, b_dq2, query, kv, descs, H, K, V, BC, BV, SPLIT_K, USE_TMA
+            )
+    else:
+        for i_c in range(0, nc_max, BC):
+            b_dq, b_dq2 = _compression_bwd_dq_step(
+                i_c, b_dq, b_dq2, query, kv, descs, H, K, V, BC, BV, SPLIT_K, USE_TMA
+            )
+
     tl.store(dq_base + o_d[None, :], (b_dq * scale).to(dq.dtype.element_ty), m_row[:, None] & (o_d[None, :] < K))
     if SPLIT_K:
         tl.store(dq_base + o_d2[None, :], (b_dq2 * scale).to(dq.dtype.element_ty), m_row[:, None] & (o_d2[None, :] < K))
@@ -1064,6 +1138,8 @@ def _prune_compression_dkv_bq(configs, nargs, **kwargs):
     G = args.get("G", 1)
     BK = args.get("BK", 0)
     BV = args.get("BV", 0)
+    # Round up to the smallest available tile when ceil(16 / G) is not a power of two.
+    min_bq = triton.next_power_of_2(max(1, triton.cdiv(16, G)))
     max_n = 256 if (IS_NVIDIA_BLACKWELL and (BK <= 128 or args.get("SPLIT_K", False)) and BV <= 128) else 128
     kept = [
         c
@@ -1071,12 +1147,14 @@ def _prune_compression_dkv_bq(configs, nargs, **kwargs):
         if (not c.kwargs.get("WARP_SPECIALIZE", False) or (args.get("USE_TMA", False) and c.kwargs["BQ"] * G >= 64))
         and c.kwargs["BQ"] * G >= 16
         and (
-            c.kwargs["BQ"] == max(1, triton.cdiv(16, G))
+            c.kwargs["BQ"] == min_bq
             or (c.kwargs["BQ"] * G <= max_n and (BK <= 128 or args.get("SPLIT_K", False)) and BV <= 128)
         )
     ]
     if args.get("T", 0) >= 2048 and G >= 16:
-        kept = [c for c in kept if c.num_warps >= 4 and c.kwargs["BQ"] >= 4]
+        filtered = [c for c in kept if c.num_warps >= 4 and c.kwargs["BQ"] >= 4]
+        if filtered:
+            kept = filtered
     simt_configs = _prune_non_tensor_core_configs(kept, args)
     return kept if simt_configs is None else simt_configs
 
@@ -1084,7 +1162,7 @@ def _prune_compression_dkv_bq(configs, nargs, **kwargs):
 def _build_compression_dkv_configs():
     warps = nsa_num_warps((2, 4, 8) if IS_NVIDIA_BLACKWELL else (1, 2, 4))
     stages = [2, 3, 4] if IS_NVIDIA_BLACKWELL else [2, 3]
-    bqs = [1, 2, 4, 8] if IS_NVIDIA_BLACKWELL else [1, 2, 4]
+    bqs = [1, 2, 4, 8, 16]
     configs = [
         triton.Config({"BQ": bq, "WARP_SPECIALIZE": False}, num_warps=w, num_stages=s, **regs)
         for bq in bqs
@@ -1101,6 +1179,62 @@ def _build_compression_dkv_configs():
             for st in stages
         ]
     return configs
+
+
+@triton.jit
+def _compression_bwd_dkv_step(
+    i,
+    b_dk,
+    b_dk2,
+    b_dv,
+    query,
+    kv,
+    descs,
+    HQ: tl.constexpr,
+    G: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BQ: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    USE_TMA: tl.constexpr,
+):
+    q, do, lse, delta, bos, T, o_qg, o_g, o_d, o_d2, o_v = query
+    b_k, b_k2, b_v, o_c_end, scale_log2 = kv
+    qd, qd2, dod, i_v = descs
+    o_q = i + o_qg // G
+    m_q = o_q < T
+    if USE_TMA:
+        b_q = qd.load([(bos + i).to(tl.int32), 0, 0]).reshape([BQ * G, 128 if SPLIT_K else BK])
+        if SPLIT_K:
+            b_q2 = qd2.load([(bos + i).to(tl.int32), 0, 128]).reshape([BQ * G, 64])
+        b_do = dod.load([(bos + i).to(tl.int32), 0, (i_v * BV).to(tl.int32)]).reshape([BQ * G, BV])
+    else:
+        p_q = q + (bos + o_q[:, None]) * HQ * K + o_g[:, None] * K
+        b_q = tl.load(p_q + o_d[None, :], m_q[:, None] & (o_d[None, :] < K), 0.0)
+        if SPLIT_K:
+            b_q2 = tl.load(p_q + o_d2[None, :], m_q[:, None] & (o_d2[None, :] < K), 0.0)
+        b_do = tl.load(
+            do + (bos + o_q[:, None]) * HQ * V + o_g[:, None] * V + o_v[None, :],
+            m_q[:, None] & (o_v[None, :] < V),
+            0.0,
+        )
+    b_lse = tl.load(lse + (bos + o_q) * HQ + o_g, m_q, 0.0).to(tl.float32) * RCP_LN2
+    b_delta = tl.load(delta + (bos + o_q) * HQ + o_g, m_q, 0.0).to(tl.float32)
+    b_delta = tl.where(i_v == 0, b_delta, 0.0)
+    b_s = tl.dot(b_k, tl.trans(b_q))
+    if SPLIT_K:
+        b_s = tl.dot(b_k2, tl.trans(b_q2), b_s)
+    b_p = exp2(b_s * scale_log2 - b_lse[None, :])
+    b_p = tl.where(m_q[None, :] & (o_q[None, :] >= o_c_end[:, None]), b_p, 0.0)
+    b_dv = tl.dot(b_p.to(b_do.dtype), b_do, b_dv)
+    b_dp = tl.dot(b_v, tl.trans(b_do))
+    b_ds = (b_p * (b_dp - b_delta[None, :])).to(b_q.dtype)
+    b_dk = tl.dot(b_ds, b_q, b_dk)
+    if SPLIT_K:
+        b_dk2 = tl.dot(b_ds, b_q2, b_dk2)
+    return b_dk, b_dk2, b_dv
 
 
 @triton.heuristics(
@@ -1216,38 +1350,21 @@ def parallel_nsa_compression_bwd_kernel_dkv(
         dod = make_tensor_descriptor(do + i_h * G * V, [all_q, G, V], [HQ * V, V, 1], [BQ, G, BV])
 
     # One streaming loop shares staging buffers across diagonal, bulk, and tail.
-    for i in tl.range(q_start, T, BQ, warp_specialize=WARP_SPECIALIZE):
-        o_q = i + o_qg // G
-        m_q = o_q < T
-        if USE_TMA:
-            b_q = qd.load([(bos + i).to(tl.int32), 0, 0]).reshape([BQ * G, 128 if SPLIT_K else BK])
-            if SPLIT_K:
-                b_q2 = qd2.load([(bos + i).to(tl.int32), 0, 128]).reshape([BQ * G, 64])
-            b_do = dod.load([(bos + i).to(tl.int32), 0, (i_v * BV).to(tl.int32)]).reshape([BQ * G, BV])
-        else:
-            p_q = q + (bos + o_q[:, None]) * HQ * K + o_g[:, None] * K
-            b_q = tl.load(p_q + o_d[None, :], m_q[:, None] & (o_d[None, :] < K), 0.0)
-            if SPLIT_K:
-                b_q2 = tl.load(p_q + o_d2[None, :], m_q[:, None] & (o_d2[None, :] < K), 0.0)
-            b_do = tl.load(
-                do + (bos + o_q[:, None]) * HQ * V + o_g[:, None] * V + o_v[None, :],
-                m_q[:, None] & (o_v[None, :] < V),
-                0.0,
+    if not SPLIT_K:
+        b_dk2 = tl.full((), 0, tl.float32)  # Loop-carried values cannot be None.
+    query = (q, do, lse, delta, bos, T, o_qg, o_g, o_d, o_d2 if SPLIT_K else None, o_v)
+    kv = (b_k, b_k2 if SPLIT_K else None, b_v, o_c_end, scale_log2)
+    descs = (qd if USE_TMA else None, qd2 if USE_TMA and SPLIT_K else None, dod if USE_TMA else None, i_v)
+    if WARP_SPECIALIZE:
+        for i in tl.range(q_start, T, BQ, warp_specialize=True):
+            b_dk, b_dk2, b_dv = _compression_bwd_dkv_step(
+                i, b_dk, b_dk2, b_dv, query, kv, descs, HQ, G, K, V, BQ, BK, BV, SPLIT_K, USE_TMA
             )
-        b_lse = tl.load(lse + (bos + o_q) * HQ + o_g, m_q, 0.0).to(tl.float32) * RCP_LN2
-        b_delta = tl.load(delta + (bos + o_q) * HQ + o_g, m_q, 0.0).to(tl.float32)
-        b_delta = tl.where(i_v == 0, b_delta, 0.0)
-        b_s = tl.dot(b_k, tl.trans(b_q))
-        if SPLIT_K:
-            b_s = tl.dot(b_k2, tl.trans(b_q2), b_s)
-        b_p = exp2(b_s * scale_log2 - b_lse[None, :])
-        b_p = tl.where(m_q[None, :] & (o_q[None, :] >= o_c_end[:, None]), b_p, 0.0)
-        b_dv = tl.dot(b_p.to(b_do.dtype), b_do, b_dv)
-        b_dp = tl.dot(b_v, tl.trans(b_do))
-        b_ds = (b_p * (b_dp - b_delta[None, :])).to(b_q.dtype)
-        b_dk = tl.dot(b_ds, b_q, b_dk)
-        if SPLIT_K:
-            b_dk2 = tl.dot(b_ds, b_q2, b_dk2)
+    else:
+        for i in range(q_start, T, BQ):
+            b_dk, b_dk2, b_dv = _compression_bwd_dkv_step(
+                i, b_dk, b_dk2, b_dv, query, kv, descs, HQ, G, K, V, BQ, BK, BV, SPLIT_K, USE_TMA
+            )
 
     b_dk *= scale
     if ATOMIC:
