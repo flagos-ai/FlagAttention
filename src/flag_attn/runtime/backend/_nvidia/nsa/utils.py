@@ -22,6 +22,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_attn.nsa.index import prepare_chunk_offsets
+
 from ._compat import RCP_LN2 as _RCP_LN2
 from ._compat import exp2, log2
 from ._compat import (
@@ -252,5 +254,17 @@ def validate_compressed_layout(q, k, tk, block_size, cu_q, cu_k, v=None):
     if cu_q is None and cu_k is None:
         if not tk // block_size <= k.shape[1] <= triton.cdiv(tk, block_size):
             raise ValueError("Compressed length must include all full blocks and at most one partial block")
-    elif cu_q is None or cu_k is None or k.shape[0] != 1 or len(cu_q) != len(cu_k):
+    elif (
+        cu_q is None
+        or cu_k is None
+        or k.shape[0] != 1
+        or cu_q.ndim != 1
+        or cu_k.ndim != 1
+        or len(cu_q) != len(cu_k)
+        or len(cu_k) < 1
+    ):
         raise ValueError("Packed compression requires batch size one and matching query and key offsets")
+    else:
+        expected_tc = int(prepare_chunk_offsets(cu_k, block_size)[-1].item()) if len(cu_k) > 1 else 0
+        if k.shape[1] != expected_tc:
+            raise ValueError(f"Expected {expected_tc} packed compressed blocks, got {k.shape[1]}")
