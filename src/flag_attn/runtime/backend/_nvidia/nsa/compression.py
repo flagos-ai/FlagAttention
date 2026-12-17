@@ -32,7 +32,7 @@ from .utils import (
     select_nsa_exp2_mode,
     validate_compressed_layout,
 )
-from flag_attn.nsa.index import prepare_chunk_indices, prepare_chunk_offsets, prepare_token_indices
+from flag_attn.nsa.index import prepare_chunk_indices, prepare_token_indices
 from ._compat import exp2, log2, make_tensor_descriptor, unflatten_program_id
 from ._compat import (
     IS_NVIDIA_BLACKWELL,
@@ -1409,7 +1409,7 @@ def parallel_nsa_compression_fwd(
     token_indices_q: torch.LongTensor | None = None,
     block_counts: torch.LongTensor | int | None = None,
 ):
-    validate_compressed_layout(q, k, TK, block_size, cu_seqlens_q, cu_seqlens_k, v)
+    chunk_offsets = validate_compressed_layout(q, k, TK, block_size, cu_seqlens_q, cu_seqlens_k, v)
     B, TQ, HQ, K, V = *q.shape, v.shape[-1]
     H = k.shape[2]
     G = HQ // H
@@ -1522,7 +1522,6 @@ def parallel_nsa_compression_fwd(
     exp2_mode = select_nsa_exp2_mode(use_tma=use_tma, tile_elems=BQ * G * BC)
     cond_rescale = SUPPORTS_NSA_COND_RESCALE
 
-    chunk_offsets = prepare_chunk_offsets(cu_seqlens_k, BS) if cu_seqlens_k is not None else None
     if cu_seqlens_q is not None:
         chunk_indices_q = (
             prepare_chunk_indices(cu_seqlens_q, BQ)
@@ -1640,7 +1639,7 @@ def parallel_nsa_compression_bwd(
     need_dq: bool = True,
     need_dkv: bool = True,
 ):
-    validate_compressed_layout(q, k, q.shape[1], block_size, cu_seqlens, cu_seqlens, v)
+    chunk_offsets = validate_compressed_layout(q, k, q.shape[1], block_size, cu_seqlens, cu_seqlens, v)
     B, T, HQ, K, V = *q.shape, v.shape[-1]
     TC = k.shape[1]
     H = k.shape[2]
@@ -1653,12 +1652,11 @@ def parallel_nsa_compression_bwd(
     T_BUCKET = 0 if T <= 2048 else 1 if T <= 16384 else 2
     LAYOUT = int(cu_seqlens is not None)
     if cu_seqlens is not None:
-        chunk_offsets = prepare_chunk_offsets(cu_seqlens, BS)
         if chunk_indices is None:
             chunk_indices = prepare_chunk_indices(chunk_offsets, BC)
         NC = len(chunk_indices)
     else:
-        chunk_indices, chunk_offsets = None, None
+        chunk_indices = None
         NC = triton.cdiv(TC, BC)
 
     if delta is None:

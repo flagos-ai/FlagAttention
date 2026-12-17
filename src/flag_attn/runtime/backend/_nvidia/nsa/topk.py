@@ -15,7 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_attn.nsa.index import prepare_chunk_indices, prepare_chunk_offsets, prepare_token_indices
+from flag_attn.nsa.index import prepare_chunk_indices, prepare_token_indices
 from ._compat import (
     IS_NVIDIA_BLACKWELL,
     autotune_cache_kwargs,
@@ -745,7 +745,7 @@ def parallel_nsa_topk(
     else:
         cu_seqlens_q = cu_seqlens_k = None
 
-    validate_compressed_layout(q, k, TK, block_size, cu_seqlens_q, cu_seqlens_k)
+    chunk_offsets = validate_compressed_layout(q, k, TK, block_size, cu_seqlens_q, cu_seqlens_k)
 
     # Both kernels select a common width. Attention masks per-token counts.
     count_max = (
@@ -896,7 +896,6 @@ def parallel_nsa_topk(
         NTQ = triton.cdiv(TQ, BQ)
 
     block_indices = torch.zeros(B, TQ, H, S, dtype=torch.int32, device=q.device)
-    chunk_offsets = prepare_chunk_offsets(cu_seqlens_k, BS) if cu_seqlens_k is not None else None
     use_tma = can_use_tma(k, max_block_dim=max(BC, 128 if split_k else BK))
     if use_tma:
         ensure_triton_allocator()

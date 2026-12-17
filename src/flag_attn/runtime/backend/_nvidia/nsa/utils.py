@@ -22,8 +22,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_attn.nsa.index import prepare_chunk_offsets
-
 from ._compat import RCP_LN2 as _RCP_LN2
 from ._compat import exp2, log2
 from ._compat import (
@@ -246,6 +244,16 @@ def argsort(
     return x, ids
 
 
+def compute_chunk_offsets(cu_seqlens: torch.Tensor, chunk_size: int) -> torch.Tensor:
+    """Recompute offsets each call because packed lengths can change in place."""
+    counts = torch.div(cu_seqlens[1:] - cu_seqlens[:-1] + chunk_size - 1, chunk_size, rounding_mode="floor")
+    out = torch.empty(cu_seqlens.numel(), dtype=cu_seqlens.dtype, device=cu_seqlens.device)
+    out[0] = 0
+    if counts.numel() > 0:
+        torch.cumsum(counts, dim=0, out=out[1:])
+    return out
+
+
 def validate_compressed_layout(q, k, tk, block_size, cu_q, cu_k, v=None):
     if v is not None and k.shape[:3] != v.shape[:3]:
         raise ValueError("Compressed keys and values must match in batch, length and heads")
@@ -254,7 +262,8 @@ def validate_compressed_layout(q, k, tk, block_size, cu_q, cu_k, v=None):
     if cu_q is None and cu_k is None:
         if not tk // block_size <= k.shape[1] <= triton.cdiv(tk, block_size):
             raise ValueError("Compressed length must include all full blocks and at most one partial block")
-    elif (
+        return None
+    if (
         cu_q is None
         or cu_k is None
         or k.shape[0] != 1
@@ -264,7 +273,14 @@ def validate_compressed_layout(q, k, tk, block_size, cu_q, cu_k, v=None):
         or len(cu_k) < 1
     ):
         raise ValueError("Packed compression requires batch size one and matching query and key offsets")
-    else:
-        expected_tc = int(prepare_chunk_offsets(cu_k, block_size)[-1].item()) if len(cu_k) > 1 else 0
+
+    offsets = compute_chunk_offsets(cu_k, block_size)
+    if cu_k.device.type == "cpu" or offsets.numel() == 1:
+        expected_tc = int(offsets[-1].item()) if offsets.numel() > 1 else 0
         if k.shape[1] != expected_tc:
             raise ValueError(f"Expected {expected_tc} packed compressed blocks, got {k.shape[1]}")
+    else:
+        torch._assert_async(
+            offsets[-1] == k.shape[1], "Packed compressed KV length does not match cu_seqlens_k chunk offsets"
+        )
+    return offsets
