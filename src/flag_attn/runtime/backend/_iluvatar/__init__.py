@@ -11,3 +11,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+"""Lazy Iluvatar backend overrides."""
+
+import importlib
+
+_OPERATOR_EXPORTS = {
+    "chunk_gka": (".gka.chunk", "chunk_gka"),
+    "fused_recurrent_gka": (".gka.fused_recurrent", "fused_recurrent_gka"),
+}
+
+
+def __getattr__(name):
+    try:
+        module, symbol = _OPERATOR_EXPORTS[name]
+    except KeyError as exc:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+    value = getattr(importlib.import_module(module, __name__), symbol)
+    globals()[name] = value
+    return value
+
+
+__all__ = sorted(_OPERATOR_EXPORTS)

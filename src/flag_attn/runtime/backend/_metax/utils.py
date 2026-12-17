@@ -16,7 +16,6 @@
 """Runtime compatibility helpers for the MetaX MSA kernels."""
 
 import inspect
-import re
 from collections.abc import Callable, Iterable
 from typing import Any, TypeVar, overload
 
@@ -53,13 +52,7 @@ class _CurrentPlatform:
         return str(getattr(target, "backend", "")).lower()
 
     def is_metax(self) -> bool:
-        """Return whether the active Triton target is MetaX/MACA.
-
-        MetaX exposes the CUDA PyTorch ABI, so ``torch.version.cuda`` and the
-        ``cuda`` device type do not distinguish it from NVIDIA. mcTriton does:
-        its active target backend is named ``maca``. The device-name fallback
-        keeps detection useful in stripped-down or pre-initialization setups.
-        """
+        """Identify MetaX via the Triton target or device name despite its CUDA-compatible ABI."""
         backend = self.triton_backend()
         if backend in {"maca", "metax"}:
             return True
@@ -81,9 +74,7 @@ class _CurrentPlatform:
     def is_arch_support_pdl(self) -> bool:
         if not torch.cuda.is_available():
             return False
-        # HIP/ROCm and MetaX mcTriton do not accept CUDA's launch_pdl runtime
-        # argument. C550 reports CUDA capability 9.0 through the compatibility
-        # ABI, so the backend check must happen before the capability check.
+        # C550 reports CUDA capability 9.0, but its runtime rejects launch_pdl.
         if torch.version.hip is not None:
             return False
         if self.is_metax():
@@ -92,7 +83,6 @@ class _CurrentPlatform:
             capability = torch.cuda.get_device_capability()
         except RuntimeError:
             return False
-        # PDL is enabled only for CUDA devices with the required capability.
         return capability >= (9, 0)
 
     def attention_launch_kwargs(
@@ -105,8 +95,6 @@ class _CurrentPlatform:
         """Return backend-safe launch options for dot-heavy attention kernels."""
         if not self.is_metax():
             return {}
-        # mcTriton accepts these MACAOptions at the launch site. The
-        # flash-attention scenario enables its chain-dot scheduling path.
         return {
             "num_warps": num_warps,
             "num_stages": num_stages,
@@ -121,19 +109,6 @@ current_platform = _CurrentPlatform()
 def round_up(n: int, d: int) -> int:
     """Round n up to the nearest multiple of d."""
     return (n + d - 1) // d * d
-
-
-def has_triton_tle(major: int = 0, minor: int = 0, patch: int = 0) -> bool:
-    """Return whether the installed Triton exposes the TLE language module."""
-    try:
-        import triton
-        import triton.experimental.tle.language as _tle  # noqa: F401
-    except Exception:
-        return False
-    version = str(getattr(triton, "__version__", "0.0.0"))
-    release = [int(value) for value in re.findall(r"\d+", version)[:3]]
-    release += [0] * (3 - len(release))
-    return tuple(release[:3]) >= (major, minor, patch)
 
 
 @overload
@@ -155,13 +130,7 @@ def triton_jit(
     do_not_specialize_on_alignment: Iterable[int | str] | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Call ``triton.jit`` across upstream Triton and mcTriton 3.0.
-
-    ``do_not_specialize_on_alignment`` was added after the Triton version used
-    by the C550 FlagOS image. On older releases, mapping those arguments to
-    ``do_not_specialize`` also removes the pointer-alignment cache key and is a
-    conservative compatibility fallback.
-    """
+    """Map alignment-only specialization controls to do_not_specialize on older Triton releases."""
     import triton
 
     alignment_args = tuple(do_not_specialize_on_alignment or ())

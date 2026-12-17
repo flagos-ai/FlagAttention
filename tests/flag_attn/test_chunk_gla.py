@@ -25,7 +25,6 @@ import functools
 import inspect
 import inspect as _inspect
 import os
-import os as _os
 
 import pytest
 import torch
@@ -49,7 +48,7 @@ def exp(x):
 # --- From fla/utils.py: autotune_cache_kwargs ---
 if "cache_results" in _inspect.signature(triton.autotune).parameters:
     _autotune_cache_kwargs = {
-        "cache_results": _os.getenv("FLA_CACHE_RESULTS", "1") == "1"
+        "cache_results": os.getenv("FLA_CACHE_RESULTS", "1") == "1"
     }
 else:
     _autotune_cache_kwargs = {}
@@ -897,6 +896,11 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _ieee_dot_precision(monkeypatch):
+    monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _compat_prepare_chunk_indices_kwarg():
     sig = inspect.signature(_prepare_chunk_indices)
@@ -905,7 +909,7 @@ def _compat_prepare_chunk_indices_kwarg():
         return
     import sys
 
-    mod = sys.modules["flag_attn.FLA.gated_linear_attention.chunk_gla"]
+    mod = sys.modules["flag_attn.FLA.gated_linear_attention.chunk"]
     old = mod.prepare_chunk_indices
 
     def _wrapped(cu_seqlens, chunk_size, cu_seqlens_cpu=None):
@@ -946,16 +950,23 @@ def _assert_close(name, actual, expected, ratio, err_atol=1e-6):
             (2, 1024, 8, 128, 10.0, torch.float16),
             (4, 2048, 8, 64, 1.0, torch.float16),
         ]
+    ] + [
+        pytest.param(
+            1, 63, 1, 64, [0.01, 1.0] * 32, torch.float16,
+            id="strong-decay-fp16",
+            marks=pytest.mark.skipif(test_backend.device != "musa", reason="MUSA diagonal gate regression"),
+        ),
     ],
 )
 def test_chunk(B, T, H, D, dtype, gate_logit_normalizer):
     torch.manual_seed(42)
-    os.environ["TRITON_F32_DEFAULT"] = "ieee"
     device = torch.device(test_backend.device)
 
     q = torch.rand(B, T, H, D, dtype=dtype, device=device).requires_grad_()
     k = torch.rand(B, T, H, D, dtype=dtype, device=device).requires_grad_()
     v = torch.rand(B, T, H, D, dtype=dtype, device=device).requires_grad_()
+    if isinstance(gate_logit_normalizer, list):
+        gate_logit_normalizer = q.new_tensor(gate_logit_normalizer)
     g = (
         F.logsigmoid(torch.rand(B, T, H, D, dtype=dtype, device=device))
         / gate_logit_normalizer
@@ -1013,7 +1024,6 @@ def test_chunk(B, T, H, D, dtype, gate_logit_normalizer):
 )
 def test_chunk_state_v_first(B, T, H, D, dtype):
     torch.manual_seed(42)
-    os.environ["TRITON_F32_DEFAULT"] = "ieee"
     device = torch.device(test_backend.device)
 
     q = torch.rand(B, T, H, D, dtype=dtype, device=device)
@@ -1067,11 +1077,16 @@ def test_chunk_state_v_first(B, T, H, D, dtype):
             (4, 64, [0, 256, 500, 1000], torch.float16),
             (4, 100, [0, 15, 100, 300, 1200, 2000], torch.float16),
         ]
+    ] + [
+        pytest.param(
+            4, 128, [0, 15, 81, 159], torch.float16,
+            id="packed-chunk-end-gates",
+            marks=pytest.mark.skipif(test_backend.device != "musa", reason="MUSA pre-gated forward"),
+        ),
     ],
 )
 def test_chunk_varlen(H, D, cu_seqlens, dtype):
     torch.manual_seed(42)
-    os.environ["TRITON_F32_DEFAULT"] = "ieee"
     device = torch.device(test_backend.device)
 
     N = len(cu_seqlens) - 1
@@ -1123,3 +1138,25 @@ def test_chunk_varlen(H, D, cu_seqlens, dtype):
     _assert_close("dv", ref_dv, tri_dv, 0.005)
     _assert_close("dg", ref_dg, tri_dg, 0.005)
     _assert_close("dh0", ref_dh0, tri_dh0, 0.005)
+
+
+@pytest.mark.chunk_gla
+@pytest.mark.skipif(test_backend.runtime.device.vendor_name != "metax", reason="MetaX BF16 inference")
+@pytest.mark.parametrize(
+    "width,gate_scale,query_exp", [(128, 0.005, 0), (256, 1.0, 0), (512, 4.0, 0), (128, 1.0, 95)]
+)
+def test_dense_bf16_inference(width, gate_scale, query_exp):
+    torch.manual_seed(42)
+    shape = (2, 192, 2, width)
+    q, k, v, logits = [
+        torch.randn(shape, device=test_backend.device, dtype=torch.bfloat16) for _ in range(4)
+    ]
+    q *= 2.0**query_exp
+    k *= 2.0**-query_exp
+    g = F.logsigmoid(logits) * gate_scale
+    actual, final = chunk_gla(q, k, v, g)
+    # Evaluate the original per-token recurrence in FP32, including state
+    # carried across two chunk boundaries.
+    ref, _ = fused_recurrent_gla(q.float(), k.float(), v.float(), gk=g.float())
+    assert final is None
+    _assert_close("dense BF16 output", ref, actual.float(), 0.004)
