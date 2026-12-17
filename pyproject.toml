@@ -56,6 +56,7 @@ nvidia = [
     "parallax-kernel @ git+https://github.com/Yifei-Zuo/Parallax.git@987102538da4c831a0b6f2dde03ce3251182a7cf",  # Parallax decode
     "flash-moba @ git+https://github.com/mit-han-lab/flash-moba.git@39d9ac043b271d046a2181a9991e99a26b67bca1",  # MoBA
     "flash-attn-4[cu13] @ git+https://github.com/Dao-AILab/flash-attention.git@54b044c8cf897dfcc2577a665559d1bfda0bfc80#subdirectory=flash_attn/cute",  # Inkling FA4
+    "infllm-v2 @ git+https://github.com/OpenBMB/infllmv2_cuda_impl.git@b7a6ee93cde560e13a4a59060b9554f0a829c4d9",  # InfLLM-V2
 ]
 
 mthreads = [
@@ -73,7 +74,11 @@ exclude-dependencies = [
     "torch",
     "triton",
 ]
-no-build-isolation-package = ["flash-moba", "hpc-ops"]
+no-build-isolation-package = ["flash-moba", "hpc-ops", "infllm-v2"]
+
+[tool.uv.extra-build-variables]
+# Work around the CUTLASS compatibility issue with CUDA 13.
+infllm-v2 = { NVCC_PREPEND_FLAGS = "-DCUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL" }
 
 [[tool.uv.index]]
 name = "mthreads"
