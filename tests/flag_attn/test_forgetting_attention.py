@@ -42,7 +42,6 @@ def _torch_acp_reference(inputs, case, threshold=-10.0, scale=None):
         v = v.repeat_interleave(groups, dim=2)
     q = q.transpose(1, 2)
     k = k.transpose(1, 2)
-    q_low, k_low = q, k
     q = q.float()
     k = k.float()
     v = v.float().transpose(1, 2)
@@ -63,11 +62,10 @@ def _torch_acp_reference(inputs, case, threshold=-10.0, scale=None):
         key_end = min(n, n - m + query_end)
         keys = torch.arange(key_start, key_end, device=q.device)
         if m == 1:
-            # Decode multiplies in the input dtype, then accumulates in FP32.
             scores = (
-                q_low[:, :, query_start:query_end].unsqueeze(-2)
-                * k_low[:, :, key_start:key_end].unsqueeze(-3)
-            ).float().sum(-1)
+                q[:, :, query_start:query_end].unsqueeze(-2)
+                * k[:, :, key_start:key_end].unsqueeze(-3)
+            ).sum(-1)
         else:
             scores = torch.matmul(q[:, :, query_start:query_end], k[:, :, key_start:key_end].transpose(-1, -2))
         scores = scores * sm_scale
