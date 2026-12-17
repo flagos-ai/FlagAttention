@@ -244,13 +244,28 @@ def argsort(
     return x, ids
 
 
+_chunk_offsets_cache: list[tuple[torch.Tensor, int, int, torch.Tensor]] = []
+
+
 def compute_chunk_offsets(cu_seqlens: torch.Tensor, chunk_size: int) -> torch.Tensor:
-    """Recompute offsets each call because packed lengths can change in place."""
+    """Reuse offsets for prepare_chunk_indices until packed lengths change in place."""
+    # Inference tensors have no version counter, so always recompute their offsets.
+    version = None if cu_seqlens.is_inference() else cu_seqlens._version
+    if version is not None:
+        for index, (ref, last_version, last_size, offsets) in enumerate(_chunk_offsets_cache):
+            if cu_seqlens is ref and version == last_version and chunk_size == last_size:
+                _chunk_offsets_cache.append(_chunk_offsets_cache.pop(index))
+                return offsets
+
     counts = torch.div(cu_seqlens[1:] - cu_seqlens[:-1] + chunk_size - 1, chunk_size, rounding_mode="floor")
     out = torch.empty(cu_seqlens.numel(), dtype=cu_seqlens.dtype, device=cu_seqlens.device)
     out[0] = 0
     if counts.numel() > 0:
         torch.cumsum(counts, dim=0, out=out[1:])
+    if version is not None:
+        if len(_chunk_offsets_cache) >= 8:
+            _chunk_offsets_cache.pop(0)
+        _chunk_offsets_cache.append((cu_seqlens, version, chunk_size, out))
     return out
 
 
