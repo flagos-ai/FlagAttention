@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared Forgetting Attention inputs, ACP adapter and bitwise checks."""
+"""Shared Forgetting Attention inputs and bitwise checks."""
 
 from dataclasses import dataclass
 
@@ -72,26 +72,6 @@ def call_optimized(inputs, case, threshold=-10.0, scale=None):
         sm_scale=case.scale if scale is None else scale,
         adaptive_threshold=threshold,
     )
-
-
-def call_official(inputs, case, threshold=-10.0, scale=None):
-    q, k, v, gate = inputs
-    # Include padding, GQA expansion and cropping in the measured ACP call.
-    d = case.head_dim
-    padded = 1 << (d - 1).bit_length()
-    if d != padded:
-        q, k, v = (F.pad(t, (0, padded - d)) for t in (q, k, v))
-    groups = case.query_heads // case.kv_heads
-    if groups != 1:
-        k, v = (t.repeat_interleave(groups, dim=2) for t in (k, v))
-    out = flag_attn.naive_forgetting_attention(
-        q, k, v, gate,
-        head_first=False,
-        seq_start=None,
-        sm_scale=case.scale if scale is None else scale,
-        adaptive_threshold=threshold,
-    )
-    return out if d == padded else out[..., :d].contiguous()
 
 
 def assert_bitwise(actual, expected):

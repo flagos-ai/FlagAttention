@@ -15,8 +15,7 @@ except ImportError:
     TensorDescriptor = None
 
 from flag_attn.forgetting.launch import record_launch
-from flag_attn.forgetting.naive import get_fwd_config
-from flag_attn.forgetting.parallel import _generic_parallel_forgetting_attn, _validate
+from flag_attn.forgetting.parallel import _generic_parallel_forgetting_attn, _validate, get_fwd_config
 from flag_attn.runtime import torch_device_fn
 
 

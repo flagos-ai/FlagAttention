@@ -50,6 +50,7 @@ ascend = [
 ]
 
 nvidia = [
+    "forgetting-transformer @ git+https://github.com/zhixuan-lin/forgetting-transformer.git@883f260c636e87971339749b0d8310004794a5cc",  # Official Forgetting Attention ACP benchmark
     "flash-linear-attention[cuda]>=0.6.0",  # GDN2, GLA, AttnRes, Parallax prefill, Wall, Log-Linear
     "hpc-ops @ git+https://github.com/Tencent/hpc-ops.git@cf749c826bba95decaf5519620892469a2334569",  # HY3
     # Use the shared CuTe stack below, not Parallax's cutedsl extra with old pins.

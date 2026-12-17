@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 
 from flag_attn.forgetting.launch import record_launch
-from flag_attn.forgetting.naive import get_fwd_config
+from flag_attn.forgetting.parallel import get_fwd_config
 
 
 def maybe_contiguous(x):
