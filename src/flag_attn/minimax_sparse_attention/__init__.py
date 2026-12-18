@@ -17,13 +17,17 @@
 
 The cache layout is compatible with vLLM:
   kv_cache: [num_blocks, num_kv_heads, 128, 2*head_dim]  K=[..., :head_dim] V=[..., head_dim:]
+  Ascend also accepts (K, V) as separate BF16 views, each [num_blocks, 128, num_kv_heads, head_dim].
   index_kv_cache: [num_blocks, 128, head_dim]
   block_table: [batch, max_blocks]
 """
 
 from typing import Literal
 
+from flag_attn.runtime import device
 from flag_attn.runtime.backend import resolve_operator
+
+SUPPORTS_SEPARATE_KV = device.vendor_name == "ascend"
 
 _OPERATOR_EXPORTS = {
     "SPARSE_BLOCK_SIZE": ("SPARSE_BLOCK_SIZE", "flag_attn.minimax_sparse_attention.index_topk", "SPARSE_BLOCK_SIZE"),
@@ -90,6 +94,7 @@ def minimax_m3_sparse_attn(*args, stage: Literal["prefill", "decode"] = "prefill
 
 
 __all__ = [
+    "SUPPORTS_SEPARATE_KV",
     "SPARSE_BLOCK_SIZE",
     "minimax_m3_index_decode",
     "minimax_m3_index_decode_score",
