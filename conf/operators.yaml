@@ -13,6 +13,22 @@
 # limitations under the License.
 
 ops:
+  - id: chunk_oja2
+    description: Oja2 chunk forward and backward used by GSA2 training; experimental NVIDIA H20 port.
+    for:
+      - chunk_oja2
+    labels:
+      - fused
+      - FLA
+      - NoCPU
+    kind:
+      - Attention
+    stages:
+      - alpha: 'unreleased'
+    tests:
+      - tests/flag_attn/test_chunk_oja2.py
+      - tests/flag_attn/test_oja2_recording.py
+    benchmark: benchmark/test_chunk_oja2_benchmark.py
   - id: fused_recurrent_gated_delta_rule_packed_decode
     description: TLE packed single-token GDN decode with fused gates and indexed state updates.
     for:
