@@ -42,6 +42,7 @@ _OPERATOR_EXPORTS = {
     "parallel_forgetting_attn": (".forgetting", "parallel_forgetting_attn"),
     "parallel_parallax": (".FLA.parallax", "parallel_parallax"),
     "parallel_moba": (".FLA.moba", "parallel_moba"),
+    "parallel_wall_attn": (".FLA.wall_attn", "parallel_wall_attn"),
     "parallel_nsa": (".FLA.nsa.parallel", "parallel_nsa"),
     "parallel_nsa_compression": (".FLA.nsa.compression", "parallel_nsa_compression"),
     "sage_attention": (".sageattention.attn_qk_int8_per_block", "forward"),
