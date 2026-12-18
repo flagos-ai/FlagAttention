@@ -31,7 +31,7 @@ Twenty-six inventory entries are registered in [`conf/operators.yaml`](./conf/op
 | Operator family | Public import | Main layout/use | Gradient support | Stage |
 | --- | --- | --- | --- | --- |
 | MiniMax M3 sparse attention | Six `flag_attn.minimax_m3_*` functions | 128-token page scoring, top-k selection, sparse prefill and decode | Inference | Alpha |
-| Parallel NSA | `flag_attn.parallel_nsa.parallel_nsa`, `parallel_nsa_compression` | Native sparse attention and compression; fixed or packed variable lengths | Forward + backward | Alpha |
+| Parallel NSA | `flag_attn.parallel_nsa`, `flag_attn.parallel_nsa_compression` | Native sparse attention and compression; fixed or packed variable lengths | Forward + backward | Alpha |
 | InfLLM-V2 | `flag_attn.infllmv2_attention`, `infllmv2_decode` | Continuous-packed causal prefill with block selection, plus variable-length decode | Forward + backward (prefill) | Alpha |
 | Parallel MoBA | `flag_attn.parallel_moba` | Variable-length Mixture-of-Block-Attention with causal chunk routing | Forward + backward | Alpha |
 | Hy3 attention | `flag_attn.hy3_attention` | FP8 paged block-sparse prefill and six BF16/FP8 decode variants | Inference | Alpha |
@@ -45,7 +45,7 @@ Twenty-six inventory entries are registered in [`conf/operators.yaml`](./conf/op
 | Chunk Gated Delta Rule | `flag_attn.chunk_gated_delta_rule` | Chunked delta-rule recurrence; head-first or sequence-first | Forward | Alpha |
 | GDN2 | `flag_attn.chunk_gdn2` | Chunked GDN2 prefill with native Triton/TLE and vendor paths | Forward/inference | Alpha |
 | Kimi Delta Attention | `flag_attn.chunk_kda` | Specialized chunked KDA inference; constraints depend on the active backend | Inference | Alpha |
-| Log-Linear Attention | `flag_attn.log_linear_attn`, `chunk_log_linear_attn` | Dense log-linear attention with multi-level gate scales; TLE kernels | Forward | Alpha |
+| Log-Linear Attention | `flag_attn.log_linear_attn`, `chunk_log_linear_attn` | Dense log-linear attention with multi-level gate scales; TLE kernels, plus a native Triton kernel on Ascend | Forward | Alpha |
 | Parallax | `flag_attn.parallel_parallax` | Parameterized local linear attention; prefill, decode and KV-cache decode stages | Forward + backward (prefill) | Alpha |
 | Wall Attention | `flag_attn.parallel_wall_attn` | Gated windowed attention with optional sink bias and packed variable lengths | Forward + backward | Alpha |
 
@@ -53,12 +53,12 @@ Twenty-six inventory entries are registered in [`conf/operators.yaml`](./conf/op
 
 | Operator family | Public import | Main layout/use | Gradient support | Stage |
 | --- | --- | --- | --- | --- |
-| SageAttention | `flag_attn.sage_attention.forward`, `per_block_int8` | Per-block INT8 Q/K quantization and attention; HND or NHD layout | Forward | Alpha |
+| SageAttention | `flag_attn.sage_attention`, `from flag_attn.sageattention import per_block_int8` | Per-block INT8 Q/K quantization and attention; HND or NHD layout | Forward | Alpha |
 | DiffKV attention | `flag_attn.diffkv_attention` | Paged decode with asymmetric K/V head dimensions; Triton and TLE paths | Inference | Alpha |
-| Forgetting Attention | `flag_attn.parallel_forgetting_attn` | Attention with per-token log forget gates; SM90 TLE path with Triton fallback | Forward + backward | Alpha |
+| Forgetting Attention | `flag_attn.parallel_forgetting_attn` | Attention with per-token log forget gates; Ascend, Hopper TLE, or portable Triton | Forward | Alpha |
 | Fused AttnRes | `flag_attn.fused_attnres` | Softmax mixing of RMS-normalized residual sources, with optional fused output RMSNorm | Inference | Alpha |
 
-The top-level package exports every operator above except SageAttention and Parallel NSA, which are submodule APIs. Vendor-specific development interfaces are available under `flag_attn.runtime.backend._<vendor>` but are not treated as stable public APIs.
+Every operator named in [`conf/operators.yaml`](./conf/operators.yaml) is available as `flag_attn.<name>`. The implementation packages for SageAttention, Native Sparse Attention, DiffKV, and Forgetting Attention are `flag_attn.sageattention`, `flag_attn.nsa`, `flag_attn.diffkv`, and `flag_attn.forgetting`. Vendor-specific development interfaces are available under `flag_attn.runtime.backend._<vendor>` but are not treated as stable public APIs.
 
 ## Requirements and backends
 
@@ -82,7 +82,7 @@ Vendor packages currently ship overrides for these operator families:
 | `_hygon` | `cuda` | MiniMax M3, SageAttention, NSA, GLA, KDA, AttnRes, and a private `mla` family |
 | `_mthreads` | `musa` | MiniMax M3, SageAttention, NSA, GLA, KDA, GDN2, MoBA |
 | `_enflame` | `gcu` | MiniMax M3, SageAttention, NSA, GLA, KDA, GDN2, AttnRes, Parallax |
-| `_ascend` | `npu` | Gated Delta Rule, Parallax, GDN2, SageAttention |
+| `_ascend` | `npu` | Gated Delta Rule, Parallax, GDN2, SageAttention, Log-Linear Attention, Forgetting Attention, InfLLM-V2 |
 | `_thead` | `cuda` | MiniMax M3, Wall Attention |
 | `_iluvatar` | `cuda` | None declared yet |
 
@@ -258,8 +258,8 @@ The sparse attention kernels support GQA and BF16 KV caches, with FP8 cache scal
 
 ```python
 import torch
-from flag_attn.sage_attention import forward as sage_attention
-from flag_attn.sage_attention import per_block_int8
+from flag_attn import sage_attention
+from flag_attn.sageattention import per_block_int8
 
 B, H, N, D = 1, 2, 128, 64
 q = torch.randn(B, H, N, D, device="cuda", dtype=torch.float16)
@@ -276,7 +276,7 @@ out, lse = sage_attention(
 
 Both `HND` (`[B,H,N,D]`) and `NHD` (`[B,N,H,D]`) layouts are supported. Q is quantized in 128-token blocks and K in 64-token blocks by default. The forward kernel accepts boolean or additive attention masks.
 
-`forward` always returns `(out, lse)`; when `return_lse=False`, `lse` is an empty CPU tensor. The public `flag_attn.sage_attention` submodule automatically selects the Ascend implementation on an available NPU; other vendor-specific SageAttention implementations use their backend development modules.
+`sage_attention` always returns `(out, lse)`. When `return_lse=False`, `lse` is an empty CPU tensor. `flag_attn.sage_attention` selects the implementation registered for the detected backend, including the Ascend implementation on an available NPU.
 
 ## Recurrent, linear, and remaining operator APIs
 
@@ -284,26 +284,36 @@ Both `HND` (`[B,H,N,D]`) and `NHD` (`[B,N,H,D]`) layouts are supported. Q is qua
 
 GLA, GDN2, and KDA use sequence-first `[B,T,H,D]`. Gated Delta Rule defaults to head-first `[B,H,T,D]` with `head_first=True`, and also accepts sequence-first input. Most recurrent APIs return `(output, final_state)` and support packed variable-length sequences through `cu_seqlens`.
 
-- [`chunk_gla`](./src/flag_attn/FLA/gated_linear_attention/chunk_gla.py) implements chunked gated linear attention with autograd and optional initial/final recurrent states.
+- [`chunk_gla`](./src/flag_attn/FLA/gated_linear_attention/chunk.py) implements chunked gated linear attention with autograd and optional initial/final recurrent states.
 - [`chunk_gated_delta_rule`](./src/flag_attn/FLA/gated_delta_rule/api.py) provides a forward-only delta-rule implementation. `head_first=True` uses `[B,H,T,D]`; `BT` is currently fixed at 64.
-- [`chunk_gdn2`](./src/flag_attn/gdn2/chunk.py) dispatches between native Triton, TLE, and vendor-specific GDN2 forward paths.
+- [`chunk_gdn2`](./src/flag_attn/gdn2/__init__.py) dispatches through the vendor registry. The [generic forward](./src/flag_attn/gdn2/chunk.py) uses standard Triton. The [NVIDIA override](./src/flag_attn/runtime/backend/_nvidia/gdn2/chunk.py) uses the fused path for 16-token chunks on supported GPUs with a compatible TLE compiler.
 - [`chunk_kda`](./src/flag_attn/FLA/chunk_kda.py) is an inference API. The generic CUDA path needs a Triton build providing TLE, and rejects grad-enabled calls, non-BF16 or non-contiguous inputs, `K != 128`, `V != 128`, and GVA. Chunk size defaults to 16; vendor implementations may differ.
-- [`log_linear_attn`](./src/flag_attn/FLA/log_linear_attn/chunk_tle.py) is a dense, forward-only Log-Linear Attention entry built on TLE kernels. It takes `(q, k, v, g, level_scales)`, where `level_scales` supplies the per-level gate scales. `chunk_log_linear_attn` is the same function under its inventory name.
+- [`log_linear_attn`](./src/flag_attn/FLA/log_linear_attn/chunk_tle.py) is a dense, forward-only Log-Linear Attention entry built on TLE kernels. It takes `(q, k, v, g, level_scales)`, where `level_scales` supplies the per-level gate scales. `chunk_log_linear_attn` is the same function under its inventory name. On Ascend the same two names resolve to a [native Triton implementation](./src/flag_attn/runtime/backend/_ascend/FLA/log_linear_attn/chunk.py). It requires BF16 `q/k/v`, FP32 finite `g: [B,T,H]`, and BF16 `level_scales: [B,T,H,ceil(log2(T))+1]`. `g` has no sign restriction. It also requires one shared Q/K head (`q/k: [B,T,1,K]`), `v: [B,T,H,V]`, `T=1` or a power of two `T >= 64`, and `K, V` independently in `{64, 128, 256}`. The implementation is forward-only and does not support autograd.
 - [`parallel_parallax`](./src/flag_attn/FLA/parallax) is parameterized local linear attention with a single public entry and three stages selected by `stage=`. Prefill (`"prefill"`, the default) takes `(q, r, k, v)` with `q/r: [B,T,HQ,D]` and `k/v: [B,T,H,D]`, supports GQA, autograd, an optional `window_size`, and packed variable lengths via `cu_seqlens`. Note that `r` is not pre-scaled by `scale`. The `"decode"` and `"kvcache"` stages route to the KV-cache decode kernels.
+
+  Generic kernels use standard Triton only. Hopper tuning, TLE async loads and cluster kernels live in [`runtime/backend/_nvidia/hopper/parallax`](./src/flag_attn/runtime/backend/_nvidia/hopper/parallax). Runtime dispatch selects implementations using the input device and available TLE APIs; unsupported devices and decode without TLE use generic kernels. The `flag_attn.parallax_decode` and `flag_attn.parallax_attn_with_kvcache` aliases retain their arguments and use the same dispatch. Set `FLAG_ATTN_FORCE_GENERIC=1` before pytest to validate portable kernels; normal usage needs no override.
+
+  ```bash
+  # Validate accuracy and performance through public APIs in both modes.
+  FLAG_ATTN_FORCE_GENERIC=1 python -m pytest -m parallel_parallax tests/flag_attn/test_parallax*.py benchmark/test_parallax*_benchmark.py
+  env -u FLAG_ATTN_FORCE_GENERIC python -m pytest -m parallel_parallax tests/flag_attn/test_parallax*.py benchmark/test_parallax*_benchmark.py
+  ```
+
 - [`parallel_wall_attn`](./src/flag_attn/FLA/wall_attn/parallel.py) is gated windowed attention taking `(q, k, v, g)` with optional `g_scalar`, `sink_bias`, `window_size`, and `cu_seqlens`. It provides forward and backward. The public entry validates its inputs and picks a numerically checked fast path or the general implementation; validation synchronizes with the host, so graph capture always uses the general path.
 
 ### Native Sparse Attention
 
-[`parallel_nsa`](./src/flag_attn/parallel_nsa) contains Native Sparse Attention selection and compression operators with fixed-length and packed-variable-length support, selected through `mode=`. `parallel_nsa` needs either precomputed `block_indices` or `g_cmp`, and `Hq/Hkv` must be a power of two and at least 16. Sliding-window composition additionally needs `g_swa` and the external `flash-attn` package. For fixed-length input, the compression API consumes full-length Q and K/V with time dimension `ceil(T / block_size)`, then returns `(output, lse)`; packed input stores the per-sequence compressed blocks consecutively.
+[`parallel_nsa`](./src/flag_attn/nsa) contains Native Sparse Attention selection and compression operators with fixed-length and packed-variable-length support, selected through `mode=`. `parallel_nsa` needs either precomputed `block_indices` or `g_cmp`, and `Hq/Hkv` must be a power of two and at least 16. Sliding-window composition additionally needs `g_swa` and the external `flash-attn` package. For fixed-length input, the compression API consumes full-length Q and K/V with time dimension `ceil(T / block_size)`, then returns `(output, lse)`; packed input stores the per-sequence compressed blocks consecutively.
 
 ### Other sparse and fused operators
 
 - [`infllmv2_attention`](./src/flag_attn/infllmv2) runs continuous-packed causal prefill by default and variable-length decode with `stage="decode"`. Prefill takes packed `q/k/v` with `cu_seqlens_q`, `cu_seqlens_k`, and the two max lengths; each Q sequence is the suffix of its KV sequence, so KV must contain the cached prefix plus the current chunk. Block selection parameters live in `InfLLMV2Config`, which currently supports causal mode only. Gradients flow through all supplied Q/K/V. The operator performs no paged-cache or in-place cache updates.
+  On Ascend, packed causal prefill, backward, and decode support FP16 and BF16 on stock Triton-Ascend 3.6.0.post2. Use non-decreasing int32 offsets from zero to the packed token count on the current NPU and a finite softmax scale. The public entries make strided inputs contiguous. Sparse selection supports power-of-two TopK up to 2048 and up to 4096 KV blocks. Eligible dense and sparse inference use temporary CANN pages sized from actual per-sequence KV lengths. Other inference shapes, scales outside [-1, 1], and training use native kernels. Eager decode reads the packed KV offsets once and derives query lengths from the batch shape. Graph capture supports single-sequence dense inference with exact lengths. Replay uses shape-derived addresses and produces NaNs for invalid offsets. Backward above 128 queries uses FP32 atomic accumulation. Backward rejects tiles with `max(16, next_pow2(block_size)) * next_pow2(head_dim) > 8192` before compilation, including block size 96 with head dimension 128. Forward K/V tiles are capped at `block_size * next_pow2(head_dim) <= 16384`, `block_size` must be a positive power of two and a multiple of `k1_stride`, and unsupported values are rejected at the public entry before any allocation or launch. Prefill, decode and backward accept a query tile of at most 4096 elements, `max(16, next_pow2(Hq/Hkv)) * next_pow2(head_dim) <= 4096`, and at most 32 query heads per KV head. Sparse selection supports head dimensions up to 128; the dense path accepts 256 with a 16-row tile. Larger ratios or tiles are rejected at the public entry before any launch.
 - [`parallel_moba`](./src/flag_attn/FLA/moba/parallel.py) is causal variable-length MoBA over packed `[seqlen, heads, head_dim]` tensors, taking `cu_seqlens`, `max_seqlen`, `moba_chunk_size`, and `moba_topk`. `moba_topk` counts the current causal chunk, matching FlashMoBA. It supports MHA/GQA/MQA, head dimensions up to 256, and top-k up to 64. The inference path deliberately skips host-side validation of value-dependent metadata; the autograd path retains it.
-- [`hy3_attention`](./src/flag_attn/hpc_ops_attention) exposes FP8 paged block-sparse prefill (`stage="prefill"`) and six decode implementations selected by `variant=`: `bf16_static`, `bf16_dynamic`, `fp8_qk_static`, `fp8_qk_dynamic`, `fp8_kv_static`, `fp8_kv_dynamic`. Here `qk` means per-token Q/K with per-head V quantization, and `kv` means per-token Q with per-tensor K/V quantization; `static` and `dynamic` select the scheduling policy. Decode forwards `(inputs, workspace)` unchanged, so prepare the workspace with the matching implementation module first. This family requires PyTorch 2.7.0.
+- [`hy3_attention`](./src/flag_attn/hpc_ops_attention) exposes FP8 paged block-sparse prefill (`stage="prefill"`) and six decode implementations selected by `variant=`: `bf16_static`, `bf16_dynamic`, `fp8_qk_static`, `fp8_qk_dynamic`, `fp8_kv_static`, `fp8_kv_dynamic`. Here `qk` means per-token Q/K with per-head V quantization, and `kv` means per-token Q with per-tensor K/V quantization; `static` and `dynamic` select the scheduling policy. Decode forwards `(inputs, workspace)` unchanged. Prepare it through `flag_attn.hy3_attention_prepare(inputs, variant=...)`; `flag_attn.Hy3StaticBF16Inputs`, `flag_attn.Hy3DynamicBF16Inputs`, and `flag_attn.Hy3FP8DecodeInputs` expose the input contracts. The runtime automatically selects the available backend implementation. Portable kernels use standard Triton, including software E4M3 conversion; NVIDIA Hopper kernels live under `runtime/backend/_nvidia/hopper/hpc_ops_attention`. Set `FLAG_ATTN_FORCE_GENERIC=1` before starting Python to validate the portable implementation using the same public API and `pytest -m hy3_attention`. This family requires PyTorch 2.7.0.
 - [`inkling_fa4_rel_attention`](./src/flag_attn/inkling_fa4) is inference-only paged varlen attention that adds relative-position logits, with arguments mirroring the vLLM operator of the same name. Caches use `[num_blocks, block_size, num_kv_heads, head_dim]`. `backend=` accepts `"auto"` (default), `"triton"`, or `"tle"`, and `INKLING_FA4_BACKEND` sets the same choice; auto prefers TLE and falls back to Triton when TLE is unavailable or the layout is unsupported.
-- [`diffkv_attention`](./src/flag_attn/diffkv_attention/api.py) is paged decode with asymmetric K/V head dimensions: `query: [B,Hq,Dqk]`, `key_cache: [NB,BS,Hkv,Dqk]`, `value_cache: [NB,BS,Hkv,Dv]`, returning `[B,Hq,Dv]`. `window_size=-1` means full context; `path` selects the `"2d"` or `"3d"` launch, with `num_segments` controlling split-KV on the 3D path; `backend` accepts `"auto"`, `"tle"`, or `"triton"`.
-- [`parallel_forgetting_attn`](./src/flag_attn/forgetting_attention/parallel.py) adds per-token log forget gates through `log_fgate`, with `head_first=`, `seq_start=`, `sm_scale=`, and `adaptive_threshold=`. On SM90 with compatible TLE it uses the TLE kernel; otherwise the ordinary Triton kernel handles head dimensions 16, 32, 60, 64, 100, and 128 by zero-padding without changing attention scaling or pruning.
+- [`diffkv_attention`](./src/flag_attn/diffkv/api.py) is paged decode with asymmetric K/V head dimensions: `query: [B,Hq,Dqk]`, `key_cache: [NB,BS,Hkv,Dqk]`, `value_cache: [NB,BS,Hkv,Dv]`, returning `[B,Hq,Dv]`. `window_size=-1` means full context; `path` selects the `"2d"` or `"3d"` launch, with `num_segments` controlling split-KV on the 3D path; `backend` accepts `"auto"`, `"tle"`, or `"triton"`.
+- [`parallel_forgetting_attn`](./src/flag_attn/forgetting/parallel.py) adds per-token log forget gates through `log_fgate`, with `head_first=`, `seq_start=`, `sm_scale=`, and `adaptive_threshold=`. The portable implementation remains under `forgetting/` and uses standard Triton kernels with backend-neutral host preparation. Hopper TMA/WGMMA kernels and the specialized prefix scan live under `runtime/backend/_nvidia/hopper/forgetting`; NVIDIA launch tuning lives under `runtime/backend/_nvidia/forgetting`. On NVIDIA, the runtime selects compatible Hopper kernels automatically and otherwise uses the portable implementation, which supports head dimensions 16, 32, 60, 64, 100, and 128. The [Ascend 910B implementation](./src/flag_attn/runtime/backend/_ascend/forgetting_attention.py) is forward-only and supports FP16 and BF16 with head dimensions 16–128. Ascend ACP enforces explicit thresholds that are finite and nonpositive in FP32 and documents nonpositive log forget gates as a caller contract. Auto evaluates the Generic formula in the input dtype before casting to FP32. An Auto result of `-inf` keeps all key blocks for that head. Set `FLAG_ATTN_FORCE_GENERIC=1` before starting Python to validate the portable path with the same top-level API and `pytest -m parallel_forgetting_attn`. The top-level `prepare_forgetting_attention` and `capture_forgetting_attention` expose prefix/boundary preparation and launch tracing used by the tests.
 - [`fused_attnres`](./src/flag_attn/FLA/attnres/fused.py) aggregates residual sources: each source is RMS-normalized for scoring against `query`, then a softmax over the source axis mixes the original residuals, with `output_rms_weight` optionally fusing the next sublayer's RMSNorm. It is inference-only with no autograd formula, tuned for Kimi K3 shapes, and supports up to 16 sources and hidden sizes up to 8192.
 
 These alpha APIs are optimized for specific model layouts. Read their docstrings and tests before integrating them; arguments and backend constraints may change.
@@ -400,8 +410,8 @@ FlagAttention/
 │   ├── hpc_ops_attention/          # Hy3 FP8 prefill + six decode variants
 │   ├── sage_attention/             # INT8 Q/K quantization + attention
 │   ├── diffkv_attention/           # Paged DiffKV, Triton and TLE paths
-│   ├── inkling_fa4/                # FA4 relative attention, Triton and TLE paths
-│   ├── forgetting_attention/       # Forgetting Attention + naive reference
+│   ├── inkling_fa4/                # Portable Triton FA4 relative attention
+│   ├── forgetting/                 # Forgetting Attention + naive reference
 │   │
 │   │   # Layer 2 -- vendor dispatch
 │   ├── runtime/

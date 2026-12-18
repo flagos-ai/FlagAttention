@@ -24,7 +24,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_attn.inkling_fa4.relative_attention import _validate_inputs
+from flag_attn.inkling_fa4.inkling_fa4_rel_attention import _validate_inputs
 
 from . import launch_configs
 

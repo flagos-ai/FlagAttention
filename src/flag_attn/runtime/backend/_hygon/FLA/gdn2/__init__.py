@@ -12,4 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-__all__ = []
+from .chunk import chunk_gdn2
+
+__all__ = ["chunk_gdn2"]

@@ -44,6 +44,7 @@ _METRIC_DEFAULTS = {
     "gbps_base": None,
     "gbps": None,
     "speedup": None,
+    "speedup_source": None,
     "accuracy": None,
     "tflops": None,
     "utilization": None,
@@ -170,6 +171,15 @@ def record_benchmark_result(
     """Write a FlagGems record to the configured sink or pytest recorder."""
 
     metrics = [dict(metric) for metric in result]
+    for metric in metrics:
+        metric["speedup_source"] = (
+            "origin"
+            if metric.get("speedup") is not None
+            and _finite_positive_speedup(
+                metric.get("latency_base"), metric.get("latency")
+            ) is not None
+            else None
+        )
     if _BASE_DATA is not None:
         from flag_attn.testing import backend as test_backend
 

@@ -13,6 +13,27 @@
 # limitations under the License.
 
 
+"""MSA latency benchmarks; select an entry point from the repository root.
+
+Original BF16-Q benchmark, optional vLLM baseline::
+
+    pytest -q -s benchmark/test_minimax_sparse_attention_benchmark.py::test_msa_benchmark
+
+Manual SM100 matrix, MiniMax baseline (120 configs, attention + full chain)::
+
+    pytest -q -s benchmark/test_minimax_sparse_attention_benchmark.py::test_msa_minimax_benchmark
+
+Use existing --stage/--dtype/-k filters and --record json --output PATH.
+The SM100 entry requires MiniMax-AI/MSA installed from source (including
+submodules), its CUDA C++/CuTe dependencies, and TE NVFP4Quantizer. Validated:
+MSA 80434d7f67877c6570ca19cac444b84bc9855dac, CUTLASS DSL 4.5.3, Quack 0.5.0,
+CUDA 13.4, TE 2.19.0, FlagTree 0.7.0+git317a0249 (Triton 3.6.0), NGC 26.09.
+Disable forced TF32 for shared reference Top-K preparation. Dependencies
+are never installed automatically; ordinary SM90 CI does not need MiniMax.
+In non-root containers, point MINFER_FMHA_CACHE_DIR, MM_SPARSE_ATTN_AOT_CACHE,
+XDG_CACHE_HOME and PyTorch/CUDA compiler caches at writable directories.
+"""
+
 from __future__ import annotations
 
 
@@ -37,32 +58,42 @@ except ModuleNotFoundError:  # Direct script execution.
 
 from flag_attn.testing import backend as test_backend
 from flag_attn import minimax_m3_sparse_attn, runtime
-from flag_attn.minimax_sparse_attention import (
+from flag_attn import (
     SPARSE_BLOCK_SIZE,
     minimax_m3_index_decode,
     minimax_m3_index_score,
     minimax_m3_index_topk,
 )
-from flag_attn.minimax_sparse_attention import minimax_m3_sparse_attn_decode
+from flag_attn import minimax_m3_sparse_attn_decode
 from functools import partial
 
 try:
-    from vllm.models.minimax_m3.common.ops.index_topk import (
-        minimax_m3_index_decode as vllm_index_decode,
-    )
-    from vllm.models.minimax_m3.common.ops.index_topk import (
-        minimax_m3_index_score as vllm_index_score,
-    )
-    from vllm.models.minimax_m3.common.ops.index_topk import (
-        minimax_m3_index_topk as vllm_index_topk,
-    )
-    from vllm.models.minimax_m3.common.ops.sparse_attn import (
-        minimax_m3_sparse_attn as vllm_sparse_attn,
-    )
-    from vllm.models.minimax_m3.common.ops.sparse_attn import (
-        minimax_m3_sparse_attn_decode as vllm_sparse_attn_decode,
-    )
+    if runtime.device.vendor_name == "ascend":
+        # Initialize ops before the model package to avoid v0.32 circular imports.
+        import vllm_ascend.ops  # noqa: F401
+        from vllm_ascend.models.minimax_m3.ops import msa_m3_npu as vllm_msa_npu
+        from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 
+        vllm_index_decode = vllm_msa_npu.minimax_m3_index_decode
+        vllm_index_score = vllm_index_topk = None  # Native Index owns both stages.
+        vllm_sparse_attn = vllm_msa_npu.minimax_m3_sparse_attn
+        vllm_sparse_attn_decode = vllm_msa_npu.minimax_m3_sparse_attn_decode
+    else:
+        from vllm.models.minimax_m3.common.ops.index_topk import (
+            minimax_m3_index_decode as vllm_index_decode,
+        )
+        from vllm.models.minimax_m3.common.ops.index_topk import (
+            minimax_m3_index_score as vllm_index_score,
+        )
+        from vllm.models.minimax_m3.common.ops.index_topk import (
+            minimax_m3_index_topk as vllm_index_topk,
+        )
+        from vllm.models.minimax_m3.common.ops.sparse_attn import (
+            minimax_m3_sparse_attn as vllm_sparse_attn,
+        )
+        from vllm.models.minimax_m3.common.ops.sparse_attn import (
+            minimax_m3_sparse_attn_decode as vllm_sparse_attn_decode,
+        )
     VLLM_AVAILABLE = True
     VLLM_IMPORT_ERROR = ""
 except Exception as exc:  # vLLM is an optional benchmark baseline.
@@ -76,7 +107,7 @@ except Exception as exc:  # vLLM is an optional benchmark baseline.
 
 # vLLM M3 prefill is validated on these vendors; other vLLM installs may
 # dispatch to a different backend and are not a trustworthy baseline.
-VLLM_BASELINE_VENDORS = {"nvidia", "hygon"}
+VLLM_BASELINE_VENDORS = {"nvidia", "hygon", "ascend"}
 
 warnings.filterwarnings("ignore", message="tl.make_block_ptr is deprecated")
 triton.knobs.autotuning.adjust_block_size = False
@@ -96,18 +127,26 @@ class _CachedPlatform:
         return getattr(self._platform, name)
 
 
-_flag_attn_index_module = sys.modules[minimax_m3_index_decode.__module__]
-_flag_attn_sparse_module = sys.modules[minimax_m3_sparse_attn_decode.__module__]
-_flag_attn_platform = _CachedPlatform(_flag_attn_index_module.current_platform)
-_flag_attn_index_module.current_platform = _flag_attn_platform
-_flag_attn_sparse_module.current_platform = _flag_attn_platform
+def _cache_pdl_support(*operators):
+    cached_platforms = {}
+    for operator in operators:
+        module = sys.modules[operator.__module__]
+        platform = getattr(module, "current_platform", None)
+        if not callable(getattr(platform, "is_arch_support_pdl", None)):
+            continue
+        if isinstance(platform, _CachedPlatform):
+            continue
+        key = id(platform)
+        if key not in cached_platforms:
+            cached_platforms[key] = _CachedPlatform(platform)
+        module.current_platform = cached_platforms[key]
 
-if VLLM_AVAILABLE and runtime.device.vendor_name in VLLM_BASELINE_VENDORS:
-    _vllm_index_module = sys.modules[vllm_index_decode.__module__]
-    _vllm_sparse_module = sys.modules[vllm_sparse_attn_decode.__module__]
-    _vllm_platform = _CachedPlatform(_vllm_index_module.current_platform)
-    _vllm_index_module.current_platform = _vllm_platform
-    _vllm_sparse_module.current_platform = _vllm_platform
+
+if runtime.device.vendor_name != "ascend":
+    _cache_pdl_support(minimax_m3_index_decode, minimax_m3_sparse_attn_decode)
+
+if VLLM_AVAILABLE and runtime.device.vendor_name in {"nvidia", "hygon"}:
+    _cache_pdl_support(vllm_index_decode, vllm_sparse_attn_decode)
 
 
 BLOCK = SPARSE_BLOCK_SIZE
@@ -131,6 +170,8 @@ PREFILL_SHAPES = [
     (1, 1024, 16384, 1, 8),
     (1, 4096, 16384, 1, 8),
     (1, 8192, 16384, 1, 8),
+    (1, 12288, 16384, 1, 8),  # Hopper KV-outer crossover.
+    (1, 128, 131072, 1, 8),  # Wide-row radix TopK crossover.
     (1, 128, 65536, 1, 8),
     (1, 1024, 65536, 1, 8),
     (4, 128, 4096, 1, 8),
@@ -192,7 +233,7 @@ class MSABenchmarkArgs:
 class MSAData:
     q: torch.Tensor
     idx_q: torch.Tensor
-    kv_cache: torch.Tensor
+    kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
     index_kv_cache: torch.Tensor
     block_table: torch.Tensor
     cu_q: torch.Tensor
@@ -203,6 +244,115 @@ class MSAData:
     v_scale: torch.Tensor | None
 
 
+class AscendMSABaseline:
+    """Prepare immutable metadata once; time native Index and Attention together.
+
+    Use the vLLM-Ascend 0.32 public API for the validation baseline. The ops
+    module owns Index and Attention dispatch; Decode passes the returned
+    indices and counts directly to the 0.32 Attention entry.
+    """
+
+    def __init__(
+        self,
+        ops: Any,
+        data: Any,
+        *,
+        causal_mask: torch.Tensor,
+        output: torch.Tensor,
+        seq_len: int,
+        num_kv_heads: int,
+        topk: int,
+        init_blocks: int,
+        local_blocks: int,
+        decode: bool,
+        decode_query_len: int,
+    ) -> None:
+        self.decode = decode
+        self.data = data
+        self.index = (
+            ops.minimax_m3_index_decode if decode else ops.minimax_m3_index_prefill
+        )
+        self.attention = (
+            ops.minimax_m3_sparse_attn_decode if decode else ops.minimax_m3_sparse_attn
+        )
+        cu_q = data.cu_q.to(dtype=torch.int32).contiguous()
+        seq_lens = data.seq_lens.to(dtype=torch.int32).contiguous()
+        context_lens = data.prefix_lens.to(dtype=torch.int32).contiguous()
+        block_table = data.block_table.to(dtype=torch.int32).contiguous()
+        # Match the model metadata builder: floor(context tokens / KV page size).
+        start_loc = torch.div(context_lens, 128, rounding_mode="floor")
+        query_len = data.q.shape[0] // seq_lens.numel()
+        self.index_kwargs = dict(
+            idx_q=data.idx_q,
+            index_kv_cache=data.index_kv_cache,
+            block_table=block_table,
+            cu_seqlens_q=cu_q,
+            seq_lens=seq_lens,
+            context_lens=context_lens,
+            start_loc=start_loc,
+            causal_mask=causal_mask,
+            topk=topk,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+        )
+        self.attention_kwargs = dict(
+            q=data.q,
+            kv_cache=data.kv_cache,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            num_kv_heads=num_kv_heads,
+            sm_scale=data.sm_scale,
+            output=output,
+        )
+        if decode:
+            self.index_kwargs["decode_query_len"] = decode_query_len
+            self.attention_kwargs["decode_query_len"] = decode_query_len
+        else:
+            self.index_kwargs.update(max_query_len=query_len, max_seq_len=seq_len)
+            self.attention_kwargs.update(
+                cu_seqlens_q=cu_q,
+                prefix_lens=context_lens,
+                max_query_len=query_len,
+            )
+            # These scheduling arguments are part of the 0.32 prefill API.
+            # Match model-side metadata preparation outside per-layer timing.
+            block_lens = torch.div(seq_lens + BLOCK - 1, BLOCK, rounding_mode="floor")
+            self.attention_kwargs.update(
+                total_kv_blocks=int(block_lens.sum().item()),
+                max_kv_blocks=int(block_lens.max().item()),
+            )
+
+    def __call__(self) -> None:
+        # Conversion belongs to the measured invocation, on both providers.
+        from flag_attn.runtime.backend._ascend.msa.index_topk import to_bf16
+        from flag_attn.runtime.backend._ascend.msa.sparse_attn import prepare_kv_cache
+
+        index_kwargs = dict(self.index_kwargs)
+        attention_kwargs = dict(self.attention_kwargs)
+        index_kwargs["idx_q"] = to_bf16(self.data.idx_q)
+        index_kwargs["index_kv_cache"] = to_bf16(self.data.index_kv_cache)
+        attention_kwargs["q"] = to_bf16(self.data.q)
+        packed = (
+            prepare_kv_cache(self.data.kv_cache, self.data.k_scale, self.data.v_scale)
+            if isinstance(self.data.kv_cache, torch.Tensor) else self.data.kv_cache
+        )
+        if isinstance(packed, torch.Tensor):
+            head_dim = self.data.q.shape[-1]
+            attention_kwargs["kv_cache"] = (
+                packed[..., :head_dim].permute(0, 2, 1, 3).contiguous(),
+                packed[..., head_dim:].permute(0, 2, 1, 3).contiguous(),
+            )
+        if self.decode:
+            indices, counts = self.index(**index_kwargs)
+            self.attention(
+                topk_idx=indices,
+                select_num_idx=counts,
+                **attention_kwargs,
+            )
+        else:
+            indices = self.index(**index_kwargs)
+            self.attention(topk_idx=indices, **attention_kwargs)
+
 def _require_cuda() -> None:
     if not (test_backend.supports_operator("minimax_m3_sparse_attn") or test_backend.supports_operator("minimax_m3_sparse_attn_decode")):
         raise RuntimeError("This benchmark requires an available accelerator.")
@@ -211,6 +361,10 @@ def _require_cuda() -> None:
 def _encode_fp8(value: torch.Tensor, scale: float) -> torch.Tensor:
     if FP8_DTYPE is None:
         raise RuntimeError("This PyTorch build does not provide float8_e4m3fn.")
+    if runtime.device.vendor_name == "ascend":
+        # Input generation is outside timing; transfer bytes to avoid native FP8 casts.
+        encoded = (value.cpu() / scale).to(FP8_DTYPE)
+        return encoded.view(torch.uint8).to(value.device).view(FP8_DTYPE)
     return (value / scale).to(FP8_DTYPE)
 
 
@@ -308,8 +462,12 @@ def make_data(
     v_paged = v_cont.reshape(total_blocks, BLOCK, num_kv_heads, HEAD_DIM).permute(
         0, 2, 1, 3
     )
-    kv_cache[..., :HEAD_DIM] = k_paged
-    kv_cache[..., HEAD_DIM:] = v_paged
+    if dtype_name == "fp8" and runtime.device.vendor_name == "ascend":
+        kv_cache.view(torch.uint8)[..., :HEAD_DIM] = k_paged.view(torch.uint8)
+        kv_cache.view(torch.uint8)[..., HEAD_DIM:] = v_paged.view(torch.uint8)
+    else:
+        kv_cache[..., :HEAD_DIM] = k_paged
+        kv_cache[..., HEAD_DIM:] = v_paged
     index_kv_cache = index_k_cont.reshape(total_blocks, BLOCK, HEAD_DIM)
 
     physical_pages = torch.randperm(total_blocks, device=device, generator=generator)
@@ -485,6 +643,8 @@ def bench_fn(fn: Callable, warmup: int, rep: int) -> float:
 def _supports_fp8_scales() -> bool:
     if not VLLM_AVAILABLE:
         return False
+    if runtime.device.vendor_name == "ascend":
+        return True  # The timed adapter dequantizes FP8 storage for the 0.32 BF16 API.
     try:
         prefill_params = inspect.signature(vllm_sparse_attn).parameters
         decode_params = inspect.signature(vllm_sparse_attn_decode).parameters
@@ -557,6 +717,15 @@ def _vllm_kv_layout(prefill: Callable, decode: Callable) -> str:
 def _vllm_data(data: MSAData, layout: str) -> MSAData:
     if layout == "packed4d":
         return data
+    if layout == "ascend":
+        if data.kv_cache.dtype in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None)):
+            return data
+        # Explicit K/V tensors avoid ambiguity when both page count and the
+        # K/V axis happen to have size two. Prepare native storage before timing.
+        cache = data.kv_cache
+        key = cache[..., :HEAD_DIM].permute(0, 2, 1, 3).contiguous()
+        value = cache[..., HEAD_DIM:].permute(0, 2, 1, 3).contiguous()
+        return replace(data, kv_cache=(key, value))
     if layout != "split5d":
         raise ValueError(f"Unsupported vLLM KV cache layout: {layout}")
     cache = data.kv_cache
@@ -789,12 +958,14 @@ def _run_dtype(
     if dtype_name == "fp8" and run_vllm and not _supports_fp8_scales():
         print("[baseline] vLLM FP8 skipped: k_scale/v_scale are unavailable")
         run_vllm = False
-    vllm_layout = (
-        _vllm_kv_layout(vllm_sparse_attn, vllm_sparse_attn_decode)
-        if run_vllm
-        else None
-    )
+    vllm_layout = None
+    if run_vllm:
+        vllm_layout = (
+            "ascend" if runtime.device.vendor_name == "ascend"
+            else _vllm_kv_layout(vllm_sparse_attn, vllm_sparse_attn_decode)
+        )
 
+    check_outputs = runtime.device.vendor_name != "ascend"
     mode = f"decode qlen={args.decode_qlen}" if args.decode else "prefill"
     use_identity_pages = args.identity_pages or dtype_name == "fp8"
     page_mode = "identity" if use_identity_pages else "random"
@@ -807,16 +978,19 @@ def _run_dtype(
     )
     print("Timing: eager execution with backend device events")
     if run_vllm:
-        print(f"vLLM KV cache layout: {vllm_layout}; outputs checked before timing")
+        if check_outputs:
+            print(f"vLLM KV cache layout: {vllm_layout}; outputs checked before timing")
+        else:
+            print(f"vLLM KV cache layout: {vllm_layout}")
         print("Provider order: alternates by shape")
     else:
         print("vLLM baseline: unavailable; FlagAttn only")
 
     headers = [("Shape [B,Q,S,KVH,H]", 28), ("FlagAttn(ms)", 13)]
     if run_vllm:
-        headers.extend(
-            [("vLLM(ms)", 10), ("vLLM/ours", 10), ("Cosine", 9), ("Match", 6)]
-        )
+        headers.extend([("vLLM(ms)", 10), ("vLLM/ours", 10)])
+        if check_outputs:
+            headers.extend([("Cosine", 9), ("Match", 6)])
     if args.per_step:
         if args.decode:
             headers.extend([("IdxDec(ms)", 11), ("AttnDec(ms)", 11)])
@@ -828,11 +1002,22 @@ def _run_dtype(
     print(separator)
 
     device = torch.device(test_backend.device)
+    ascend_native = run_vllm and runtime.device.vendor_name == "ascend"
+    # The model also prepares this reusable CANN mask outside per-layer calls.
+    causal_mask = (
+        AttentionMaskBuilder(device).get_splitfuse_attn_mask() if ascend_native else None
+    )
     recorder = BenchmarkRecorder(
         record_property,
         op_name="minimax_m3_sparse_attn",
         dtype=str(torch.bfloat16 if dtype_name == "bf16" else FP8_DTYPE),
-        baseline="vLLM" if run_vllm else None,
+        baseline=("vLLM-Ascend" if runtime.device.vendor_name == "ascend" else "vLLM") if run_vllm else None,
+        baseline_module=vllm_sparse_attn.__module__ if run_vllm else None,
+        baseline_index_module=vllm_index_decode.__module__ if run_vllm else None,
+        **(
+            {"baseline_api": "vllm-ascend-public", "baseline_source_file": vllm_msa_npu.__file__}
+            if ascend_native else {}
+        ),
         vllm_kv_layout=vllm_layout,
         phase="decode" if args.decode else "prefill",
         topk=args.topk,
@@ -897,6 +1082,24 @@ def _run_dtype(
                     flag_attn_output,
                 )
 
+        ascend_baseline = None
+        if ascend_native and run_vllm:
+            assert vllm_data is not None and vllm_output is not None
+            assert causal_mask is not None
+            ascend_baseline = AscendMSABaseline(
+                vllm_msa_npu,
+                vllm_data,
+                causal_mask=causal_mask,
+                output=vllm_output,
+                seq_len=seq_len,
+                num_kv_heads=num_kv_heads,
+                topk=args.topk,
+                init_blocks=args.init_blocks,
+                local_blocks=args.local_blocks,
+                decode=args.decode,
+                decode_query_len=args.decode_qlen,
+            )
+
         def vllm_run() -> None:
             assert vllm_output is not None
             assert vllm_data is not None
@@ -927,6 +1130,9 @@ def _run_dtype(
                     vllm_output,
                 )
 
+        if ascend_baseline is not None:
+            vllm_run = ascend_baseline
+
         vllm_ms = None
         accuracy = None
         can_compare = run_vllm
@@ -939,15 +1145,16 @@ def _run_dtype(
                 print(f"[baseline] vLLM skipped: {error}")
                 run_vllm = can_compare = False
         if can_compare:
-            assert vllm_output is not None and vllm_layout is not None
-            accuracy = _check_outputs(
-                flag_attn_output,
-                vllm_output,
-                shape=shape,
-                dtype_name=dtype_name,
-                mode=mode,
-                layout=vllm_layout,
-            )
+            if check_outputs:
+                assert vllm_output is not None and vllm_layout is not None
+                accuracy = _check_outputs(
+                    flag_attn_output,
+                    vllm_output,
+                    shape=shape,
+                    dtype_name=dtype_name,
+                    mode=mode,
+                    layout=vllm_layout,
+                )
             providers = (
                 (("flag_attn", flag_attn_run), ("vllm", vllm_run))
                 if shape_index % 2 == 0
@@ -971,10 +1178,13 @@ def _run_dtype(
                 [
                     (f"{vllm_ms:.4f}" if can_compare else "N/A", 10),
                     (f"{vllm_ms / flag_attn_ms:.2f}x" if can_compare else "N/A", 10),
-                    (f"{accuracy:.6f}" if can_compare else "N/A", 9),
-                    ("pass" if can_compare else "N/A", 6),
                 ]
             )
+            if check_outputs:
+                row.extend([
+                    (f"{accuracy:.6f}" if can_compare else "N/A", 9),
+                    ("pass" if can_compare else "N/A", 6),
+                ])
         if args.per_step:
             if args.decode:
                 row.extend(
@@ -997,14 +1207,15 @@ def _run_dtype(
             shape_detail=shape,
             latency_base=vllm_ms,
             latency=flag_attn_ms,
-            accuracy=accuracy,
             steps=steps,
+            **({"accuracy": accuracy} if check_outputs else {}),
         )
 
         # Release this shape before make_data allocates the next one. The
         # closures and provider tuple also hold references to GPU tensors.
         if can_compare:
             del providers, timings
+        del ascend_baseline
         del flag_attn_run, vllm_run, flag_attn_output, vllm_output, vllm_data, data, generator
         test_backend.device_fn.empty_cache()
 
@@ -1079,3 +1290,114 @@ def test_msa_benchmark(request, record_property) -> None:
         rep=int(request.config.getoption("--iter", default=DEFAULT_REP)),
     )
     run_benchmark(args, record_property)
+
+
+def pytest_generate_tests(metafunc):
+    if "msa_benchmark_case" not in metafunc.fixturenames:
+        return
+    from test_minimax_sparse_attention import msa_cases
+
+    cases = msa_cases(stage=metafunc.config.getoption("--stage"),
+                      dtype=metafunc.config.getoption("--dtype"))
+    if metafunc.config.getoption("--quick"):
+        cases = [c for c in cases if c.tp == 4 and c.label in ("P1", "D1")]
+    metafunc.parametrize("msa_benchmark_case", cases, ids=lambda case: case.id)
+
+
+def _minimax_functions(data, selected):
+    """Public MiniMax APIs, automatic backend choice, native input layouts."""
+    import fmha_sm100 as mm
+    from fmha_sm100.sparse import (
+        build_k2q_csr, fp4_indexer_block_scores, sparse_atten_func, sparse_atten_nvfp4_kv_func,
+    )
+
+    c = data.case
+    nb = data.pages.shape[1]
+    cuk = torch.arange(c.batch + 1, device="cuda", dtype=torch.int32) * c.kv
+    cup = torch.arange(c.batch + 1, device="cuda", dtype=torch.int32) * nb
+    flat_pages = data.pages.flatten().contiguous()
+    qlens = torch.full((c.batch,), c.q, dtype=torch.int32)
+    klens = torch.full((c.batch,), c.kv, dtype=torch.int32)
+    if c.packed:
+        def scores():
+            return fp4_indexer_block_scores(
+                data.iq, data.ik, data.iqs, data.iks, data.cuq, cuk, cup,
+                max_seqlen_q=c.q, max_seqlen_k=c.kv, kv_indices=flat_pages,
+                fp4_format="nvfp4", causal=True, scale_layout="public")
+    else:
+        index_plan = mm.fmha_sm100_plan(qlens, klens, c.heads, causal=True, page_size=128, output_maxscore=True)
+        index_k = data.ik.unsqueeze(1).contiguous()
+
+        def scores():
+            return mm.fmha_sm100(data.iq, index_k, index_k, index_plan, sm_scale=1.,
+                                 kv_indices=flat_pages, output_o=False, output_maxscore=True)[1]
+
+    def select():
+        return mm.sparse_topk_select(scores(), c.topk, num_valid_pages=nb)
+
+    if c.dtype in ("bf16", "fp8"):
+        plan = mm.fmha_sm100_plan(qlens, klens, c.heads * c.gqa, num_kv_heads=c.heads,
+                                 qo_offset=klens-qlens, page_size=128, kv_block_num=c.topk,
+                                 causal=True, use_fp8_kvcache=c.dtype == "fp8")
+        output = torch.empty_like(data.output)
+
+        def attention(ids):
+            return mm.fmha_sm100(data.q, data.k, data.v, plan, kv_indices=flat_pages,
+                                 kv_block_indexes=ids, sm_scale=128**-.5, out=output,
+                                 output_maxscore=False, output_o=True)[0]
+
+        fixed = selected.permute(1, 0, 2).contiguous()
+        return lambda: attention(fixed), lambda: attention(select()), "fmha_sm100(auto)"
+
+    def attention(ids):
+        ptr, rows, schedule = build_k2q_csr(
+            ids, data.cuq, cuk, 128, total_k=c.batch*c.kv, max_seqlen_k=c.kv,
+            max_seqlen_q=c.q, total_rows=c.batch*nb, qhead_per_kv=c.gqa, return_schedule=True)
+        kwargs = dict(cu_seqlens_q=data.cuq, cu_seqlens_k=cuk, max_seqlen_q=c.q,
+                      max_seqlen_k=c.kv, causal=True, softmax_scale=128**-.5,
+                      page_table=data.pages, seqused_k=data.seq, schedule=schedule,
+                      return_softmax_lse=False)
+        if c.packed:
+            return sparse_atten_nvfp4_kv_func(data.q, data.k, data.v, data.ks_storage, data.vs_storage,
+                                             data.kg, data.vg, ptr, rows, c.topk, **kwargs)
+        return sparse_atten_func(data.q, data.k, data.v, ptr, rows, c.topk, **kwargs)
+
+    return (lambda: attention(selected), lambda: attention(select().permute(1, 0, 2).contiguous()),
+            "sparse_atten_nvfp4_kv_func" if c.packed else "sparse_atten_func")
+
+
+@pytest.mark.minimax_m3_sparse_attn
+def test_msa_minimax_benchmark(msa_benchmark_case, request, record_property):
+    """Manual SM100 matrix: performance only, no reference-result filtering."""
+    if not test_backend.is_nvidia() or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("MiniMax MSA benchmark requires NVIDIA SM100")
+    # Selecting this entry point requires a working MiniMax installation.
+    import fmha_sm100
+    from test_minimax_sparse_attention import DTYPES, make_msa_inputs
+    from flag_attn.testing.minimax_sparse_attention import reference_selection
+
+    c = msa_benchmark_case
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        data = make_msa_inputs(c)
+        # Shared reference-owned Top-K is preparation, not a correctness gate.
+        # Each timed full chain recomputes its own native selection.
+        selected = reference_selection(data)
+        minimax_attention, minimax_chain, entry = _minimax_functions(data, selected)
+        functions = {
+            "flag_attention": lambda: data.attention(selected), "minimax_attention": minimax_attention,
+            "flag_chain": lambda: data.attention(data.select()), "minimax_chain": minimax_chain,
+        }
+        values = {name: bench_fn(fn, DEFAULT_WARMUP, DEFAULT_REP) for name, fn in functions.items()}
+        for phase in ("attention", "chain"):
+            recorder = BenchmarkRecorder(record_property, op_name="minimax_m3_sparse_attn",
+                                         dtype=DTYPES[c.dtype], mode=c.stage, baseline="MiniMax MSA",
+                                         baseline_entry=entry, baseline_module=fmha_sm100.__file__)
+            shape = (c.batch, c.q, c.kv, c.heads, c.heads * c.gqa)
+            recorder.add(shape_detail=[shape, {"phase": phase}], case_id=c.id,
+                         latency=values["flag_" + phase], latency_base=values["minimax_" + phase])
+            recorder.record()
+        print(c.id, {name + "_us": round(value * 1000, 3) for name, value in values.items()}, flush=True)
+    finally:
+        torch.set_float32_matmul_precision(previous)

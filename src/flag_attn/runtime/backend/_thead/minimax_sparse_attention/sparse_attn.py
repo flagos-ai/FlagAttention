@@ -47,6 +47,7 @@ except ImportError:
 _TLE_PREFILL_AVAILABLE = False
 
 
+@torch.no_grad()
 def _absorb_fp8_kv(
     kv_cache: torch.Tensor,
     k_scale: torch.Tensor | None,
@@ -517,6 +518,7 @@ def _gqa_sparse_fwd_kernel(
     BLOCK_SIZE_QH: tl.constexpr,
     USE_FP8: tl.constexpr,  # fp8 KV cache: dequantize K/V to q.dtype on load
     KV_SCALE_MODE: tl.constexpr,  # 0: none, 1: scalar, 2: [kv_head, token]
+    TILES_PER_PAGE: tl.constexpr = 1,
 ):
     sm_scale_log2e = sm_scale * 1.4426950409
     pid_q = tl.program_id(0)
@@ -532,7 +534,9 @@ def _gqa_sparse_fwd_kernel(
         return
     real_q_loop = min(num_q_loop, q_block_len - pid_q * num_q_loop)
     bt_row = block_table_ptr + pid_b * stride_bt_b
-    off_n = tl.arange(0, BLOCK_SIZE_K)
+    # Keep TopK in page units and stream smaller tiles through online softmax.
+    TILE_K: tl.constexpr = BLOCK_SIZE_K // TILES_PER_PAGE
+    off_n = tl.arange(0, TILE_K)
     if USE_FP8 and KV_SCALE_MODE == 1:
         # Scalar scales are invariant across every selected page. Fold K into
         # the logits scale and delay V until the normalized output.
@@ -543,7 +547,7 @@ def _gqa_sparse_fwd_kernel(
         t_ptr_j = t_ptr + (q_block_start + pid_q_j) * stride_tn + pid_kh * stride_th
         # Valid block count from seq position (no sentinel): block_size_q == 1.
         q_abs = prefix_len + pid_q_j * BLOCK_SIZE_Q
-        valid_blocks = (q_abs + BLOCK_SIZE_K) // BLOCK_SIZE_K
+        valid_blocks = q_abs // BLOCK_SIZE_K + 1
         real_topk = tl.minimum(max_topk, valid_blocks)
         q_ptrs = tl.make_block_ptr(
             base=q_ptr + q_start * stride_qn + pid_kh * gqa_group_size * stride_qh,
@@ -558,7 +562,7 @@ def _gqa_sparse_fwd_kernel(
             tl.arange(0, BLOCK_SIZE_Q)[:, None]
             + pid_q_j * BLOCK_SIZE_Q
             + prefix_len
-            - tl.arange(0, BLOCK_SIZE_K)[None, :]
+            - tl.arange(0, TILE_K)[None, :]
         )
         m_i = tl.full((BLOCK_SIZE_QH,), float("-inf"), dtype=tl.float32)
 
@@ -578,22 +582,26 @@ def _gqa_sparse_fwd_kernel(
             q_qk = (q / qk_q_scale[:, None]).to(tl.float8e4nv)
         else:
             q_qk = q
-        for _ in range(real_topk):
-            blk = tl.load(t_ptr_j).to(tl.int32)
-            t_ptr_j = t_ptr_j + stride_tk
-            c = blk * BLOCK_SIZE_K
+        for tile in range(real_topk * TILES_PER_PAGE):
+            slot = tile // TILES_PER_PAGE
+            offset = (tile % TILES_PER_PAGE) * TILE_K
+            blk = tl.load(t_ptr_j + slot * stride_tk).to(tl.int32)
+            c = blk * BLOCK_SIZE_K + offset
             page = tl.load(bt_row + blk).to(tl.int64)
 
             pos = c + off_n
             pos_mask = pos < seq_len
 
-            k_base_ptr = kv_cache_ptr + page * stride_kv_blk + pid_kh * stride_kv_h
+            k_base_ptr = (
+                kv_cache_ptr + offset * stride_kv_pos
+                + page * stride_kv_blk + pid_kh * stride_kv_h
+            )
             k_ptrs = tl.make_block_ptr(
                 base=k_base_ptr,
-                shape=(BLOCK_SIZE_K, head_dim),
+                shape=(TILE_K, head_dim),
                 strides=(stride_kv_pos, stride_kv_d),
                 offsets=(0, 0),
-                block_shape=(BLOCK_SIZE_K, BLOCK_SIZE_D),
+                block_shape=(TILE_K, BLOCK_SIZE_D),
                 order=(1, 0),
             )
             k = tl.load(
@@ -606,7 +614,7 @@ def _gqa_sparse_fwd_kernel(
                     k_scale = tl.load(
                         k_scale_ptr
                         + pid_kh * stride_ks_h
-                        + (page * BLOCK_SIZE_K + off_n) * stride_ks_t,
+                        + (page * BLOCK_SIZE_K + offset + off_n) * stride_ks_t,
                         mask=pos_mask,
                         other=1.0,
                     )
@@ -614,14 +622,14 @@ def _gqa_sparse_fwd_kernel(
             if USE_FP8:
                 qk_dot *= qk_q_scale[:, None]
 
-            is_full_causal = (c + BLOCK_SIZE_K) <= q_abs
-            is_full_seq    = (c + BLOCK_SIZE_K) <= seq_len
+            is_full_causal = (c + TILE_K) <= q_abs
+            is_full_seq    = (c + TILE_K) <= seq_len
 
-            qk = tl.zeros((BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32)
+            qk = tl.zeros((BLOCK_SIZE_Q, BLOCK_SIZE_H, TILE_K), dtype=tl.float32)
             if not is_full_causal:
                 qk += tl.where(off_q[:, None, :] >= c, 0, float("-inf"))
 
-            qk = tl.reshape(qk, BLOCK_SIZE_QH, BLOCK_SIZE_K)
+            qk = tl.reshape(qk, BLOCK_SIZE_QH, TILE_K)
             if USE_FP8:
                 if KV_SCALE_MODE == 1:
                     qk += qk_dot * qk_scale
@@ -648,10 +656,10 @@ def _gqa_sparse_fwd_kernel(
             v_base_ptr = k_base_ptr + head_dim * stride_kv_d
             v_ptrs = tl.make_block_ptr(
                 base=v_base_ptr,
-                shape=(BLOCK_SIZE_K, head_dim),
+                shape=(TILE_K, head_dim),
                 strides=(stride_kv_pos, stride_kv_d),
                 offsets=(0, 0),
-                block_shape=(BLOCK_SIZE_K, BLOCK_SIZE_D),
+                block_shape=(TILE_K, BLOCK_SIZE_D),
                 order=(1, 0),
             )
             v = tl.load(
@@ -665,7 +673,7 @@ def _gqa_sparse_fwd_kernel(
                     v_scale = tl.load(
                         v_scale_ptr
                         + pid_kh * stride_vs_h
-                        + (page * BLOCK_SIZE_K + off_n) * stride_vs_t,
+                        + (page * BLOCK_SIZE_K + offset + off_n) * stride_vs_t,
                         mask=pos_mask,
                         other=1.0,
                     )
@@ -2397,7 +2405,6 @@ def _kv_scale_args(
     )
 
 
-@torch.no_grad()
 def minimax_m3_sparse_attn(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -2418,6 +2425,7 @@ def minimax_m3_sparse_attn(
     batch = cu_seqlens_q.shape[0] - 1
     topk = topk_idx.shape[-1]
     gqa_group_size = num_heads // num_kv_heads
+    bf16_prefill = q.dtype == kv_cache.dtype == torch.bfloat16
     kv_cache, k_scale, v_scale = _absorb_fp8_kv(kv_cache, k_scale, v_scale, head_dim)
     use_fp8 = kv_cache.dtype in _FP8_DTYPES
     (
@@ -2451,13 +2459,10 @@ def minimax_m3_sparse_attn(
         _gqa_sparse_fwd_fallback_kernel[grid](
             q, kv_cache, k_scale_arg, v_scale_arg, topk_idx, output,
             block_table, cu_seqlens_q, cu_seqlens_q, seq_lens, prefix_lens,
-            num_kv_heads, gqa_group_size, head_dim, topk, 1, sm_scale,
-            q.stride(0), q.stride(1), q.stride(2),
-            kv_cache.stride(0), kv_cache.stride(1), kv_cache.stride(2),
-            kv_cache.stride(3),
+            num_kv_heads, gqa_group_size, head_dim, topk, 1, float(sm_scale),
+            *q.stride(), *kv_cache.stride(),
             stride_ks_h, stride_ks_t, stride_vs_h, stride_vs_t,
-            topk_idx.stride(0), topk_idx.stride(1), topk_idx.stride(2),
-            output.stride(0), output.stride(1), output.stride(2),
+            *topk_idx.stride(), *output.stride(),
             block_table.stride(0),
             BLOCK_SIZE_Q=1,
             BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
@@ -2524,13 +2529,10 @@ def minimax_m3_sparse_attn(
         _gqa_sparse_fwd_kernel[grid](
             q, kv_cache, k_scale_arg, v_scale_arg, topk_idx, output,
             block_table, cu_seqlens_q, cu_seqlens_q, seq_lens, prefix_lens,
-            num_kv_heads, gqa_group_size, head_dim, topk, 1, sm_scale,
-            q.stride(0), q.stride(1), q.stride(2),
-            kv_cache.stride(0), kv_cache.stride(1), kv_cache.stride(2),
-            kv_cache.stride(3),
+            num_kv_heads, gqa_group_size, head_dim, topk, 1, float(sm_scale),
+            *q.stride(), *kv_cache.stride(),
             stride_ks_h, stride_ks_t, stride_vs_h, stride_vs_t,
-            topk_idx.stride(0), topk_idx.stride(1), topk_idx.stride(2),
-            output.stride(0), output.stride(1), output.stride(2),
+            *topk_idx.stride(), *output.stride(),
             block_table.stride(0),
             BLOCK_SIZE_Q=1,
             BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
@@ -2539,7 +2541,10 @@ def minimax_m3_sparse_attn(
             BLOCK_SIZE_QH=dot_block_h,
             USE_FP8=use_fp8,
             KV_SCALE_MODE=kv_scale_mode,
-            num_warps=4,
+            # A single warp processes 16 tokens at a time, reducing the
+            # shared storage required by the pipelined K and V loads.
+            TILES_PER_PAGE=SPARSE_BLOCK_SIZE // 16 if bf16_prefill else 1,
+            num_warps=1 if bf16_prefill else 4,
             num_stages=3,
         )
         return

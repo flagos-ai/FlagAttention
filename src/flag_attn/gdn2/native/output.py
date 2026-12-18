@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_attn import runtime
 from flag_attn.FLA.index import prepare_chunk_indices
 
 from ..triton_ops_helper import exp2
@@ -25,7 +26,7 @@ from ..triton_ops_helper import exp2
         for block_k in [32, 64]
         for block_v in [64, 128]
         for num_warps in [2, 4, 8]
-        for num_stages in [2, 3, 4]
+        for num_stages in ([2] if runtime.device.vendor_name == "nvidia" else [2, 3, 4])
     ],
     key=["BT", "HV", "STATE_V_FIRST"],
 )

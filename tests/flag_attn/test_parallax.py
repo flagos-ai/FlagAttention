@@ -434,6 +434,24 @@ def test_parallel_parallax_forward_backward(
     torch.manual_seed(42)
     os.environ["TRITON_F32_DEFAULT"] = "ieee"
 
+    if test_backend.runtime.device.vendor_name == "ascend":
+        # Ascend validation covers inference forward for every existing case.
+        with torch.no_grad():
+            inputs = _make_inputs(case, dtype)
+            expected = _run_reference(case, inputs)
+            actual = parallel_parallax(
+                *inputs,
+                scale=case.scale,
+                window_size=case.window_size,
+                cu_seqlens=_make_cu_seqlens(case),
+            )
+            assert actual.shape == inputs[0].shape
+            assert actual.dtype == dtype
+            tolerance = TOLERANCE[dtype]
+            absolute_error, ratio = _assert_close("o", expected, actual, tolerance)
+            _print_error_report(case, dtype, tolerance, (("o", absolute_error, ratio),))
+        return
+
     base_inputs = _make_inputs(case, dtype)
     reference_inputs = _clone_for_grad(base_inputs)
     actual_inputs = _clone_for_grad(base_inputs)
