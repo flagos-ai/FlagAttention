@@ -8,33 +8,10 @@ rescaled operands and logits. Other inputs use direct gated scores and
 online softmax.
 """
 
-from pathlib import Path
-
+import triton.experimental.tle as tle
 import torch
 import triton
 import triton.language as tl
-import triton.experimental.tle.language.raw as raw
-from triton.experimental.tle.raw import dialect
-
-
-@dialect(
-    name="cann",
-    file=str(Path(__file__).with_name("ops") / "wall_global_prefix.cpp"),
-    extern_func_name="prefix_owned",
-    pipeline={"core": "vector", "pipe": "PIPE_V"},
-)
-def prefix_op(*args, **kwargs):
-    ...
-
-
-@dialect(
-    name="cann",
-    file=str(Path(__file__).with_name("ops") / "wall_global_stats.cpp"),
-    extern_func_name="stats_bounds",
-    pipeline={"core": "vector", "pipe": "PIPE_V"},
-)
-def stats_bounds_op(*args, **kwargs):
-    ...
 
 
 @triton.jit
@@ -52,28 +29,30 @@ def _wall_prepare(
     batch = bh // HQ
     head = bh % HQ
     kh = head // (HQ // H)
-    r = tl.arange(0, 64)
+    BT: tl.constexpr = 128
+    r = tl.arange(0, BT)
     d = tl.program_id(1) * 16 + tl.arange(0, 16)
-    field = tl.arange(0, 8)[:, None]
-    state = tl.where(field == 3, tl.full((8, 16), -float('inf'), tl.float32), tl.full((8, 16), 0.0, tl.float32))
-    for c in range(T // 64):
-        rows = c * 64 + r
+    totals = tl.zeros((BT, 16), tl.float32)
+    g_peak = tl.full((BT, 16), -float("inf"), tl.float32)
+    q_peak = tl.zeros((BT,), tl.float32)
+    k_peak = tl.zeros((BT,), tl.float32)
+    v_peak = tl.zeros((BT, 16), tl.float32)
+    for c in range(T // BT):
+        rows = c * BT + r
         x = tl.load(G + (((batch * T + rows) * HQ + head) * 64)[:, None] + d[None, :]).to(tl.float32)
         qval = tl.load(Q + (((batch * T + rows) * HQ + head) * 64)[:, None] + d[None, :]).to(tl.float32)
         kval = tl.load(K + (((batch * T + rows) * H + kh) * 64)[:, None] + d[None, :]).to(tl.float32)
         vv = tl.load(V + (((batch * T + rows) * H + kh) * 64)[:, None] + d[None, :]).to(tl.float32)
-        work = tl.full((64, 16), 0.0, tl.float32)
-        aux = tl.full((256,), 0.0, tl.float32)
-        (x, qval, kval, vv, state, work, aux) = raw.call(
-            stats_bounds_op, [x, qval, kval, vv, state, work, aux],
-            output_indices=[0, 1, 2, 3, 4, 5, 6],
-        )
-    total = tl.sum(tl.where(field == 0, state, 0.0), 0)
-    gmax = tl.max(tl.max(tl.where(field == 3, state, -float("inf")), 0), 0)
-    qm = tl.max(tl.max(tl.where(field == 4, state, 0.0), 0), 0)
-    km = tl.max(tl.max(tl.where(field == 5, state, 0.0), 0), 0)
-    vm = tl.max(tl.max(tl.where(field == 6, state, 0.0), 0), 0)
-    center = total * 0.5
+        totals += x
+        g_peak = tl.maximum(g_peak, x)
+        q_peak = tl.maximum(q_peak, tl.sum(qval * qval, 1))
+        k_peak = tl.maximum(k_peak, tl.sum(kval * kval, 1))
+        v_peak = tl.maximum(v_peak, tl.abs(vv))
+    gmax = tl.max(tl.reshape(g_peak, (BT * 16,)), 0)
+    qm = tl.max(q_peak, 0)
+    km = tl.max(k_peak, 0)
+    vm = tl.max(tl.reshape(v_peak, (BT * 16,)), 0)
+    center = tl.sum(totals, 0) * 0.5
     # The group L2 norm bounds each channel, with a margin for FP32 rounding.
     bound = tl.abs(center) + 0.5 * tl.log(tl.maximum(1.0, tl.maximum(qm, km) + 2.0))
     # Nonpositive gates bound causal channel weights by one. The exponent
@@ -85,13 +64,19 @@ def _wall_prepare(
     meta = safe << 30 | (qi & 1023) << 10 | ki & 1023
     tl.store(META + bh * 4 + tl.program_id(1), meta)
     carry = tl.zeros((16,), tl.float32)
-    for c in range(T // 64):
-        rows = c * 64 + r
+    for c in range(T // BT):
+        rows = c * BT + r
         qp = (((batch * T + rows) * HQ + head) * 64)[:, None] + d[None, :]
         kv = (((batch * T + rows) * H + kh) * 64)[:, None] + d[None, :]
         gg = tl.load(G + qp).to(tl.float32)
-        work = tl.full((64, 16), 0, tl.float32)
-        (cp, carry, work) = raw.call(prefix_op, [center, gg, carry, work], output_indices=[1, 2, 3])
+        prefix = gg
+        for i in tl.static_range(7):
+            a = tle.dsa.extract_slice(prefix, [0, 0], [BT - (1 << i), 16], [1, 1])
+            b = tle.dsa.extract_slice(prefix, [1 << i, 0], [BT - (1 << i), 16], [1, 1])
+            prefix = tle.dsa.insert_slice(prefix, a + b, [1 << i, 0], [BT - (1 << i), 16], [1, 1])
+        prefix = prefix + carry[None, :]
+        carry = tl.reshape(tle.dsa.extract_slice(prefix, [BT - 1, 0], [1, 16], [1, 1]), (16,))
+        cp = prefix - center[None, :]
         tl.store(DELTA + qp, cp)
         delta = tl.where(safe != 0, cp, 0.0) * 1.4426950216
         q = tl.load(Q + qp).to(tl.float32)
