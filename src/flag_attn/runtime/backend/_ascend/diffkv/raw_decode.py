@@ -10,7 +10,7 @@ import triton.language as tl
 
 from triton.experimental.tle.language import raw
 from triton.experimental.tle.raw import dialect
-from triton.experimental.tle.raw.cann.runtime import _find_ccec, _find_llvm_link, _template_include_dirs
+from triton.experimental.tle.raw.cann.runtime import _find_ccec, _find_llvm_link
 from triton.compiler.errors import CompilationError, MLIRCompilationError
 
 from .diffkv_decode import _diffkv_reduce_kernel
@@ -154,8 +154,6 @@ def supports_raw_decode(query, key_cache, value_cache):
 
 @lru_cache(maxsize=1)
 def _raw_toolchain_available():
-    if not any((Path(directory) / "Utils.h").is_file() for directory in _template_include_dirs()):
-        return False
     try:
         _find_llvm_link(_find_ccec())
     except RuntimeError:
