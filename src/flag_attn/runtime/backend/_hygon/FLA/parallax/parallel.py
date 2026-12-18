@@ -99,6 +99,18 @@ def parallax_prune_configs(configs, named_args, **kwargs):
 
     cu_seqlens = _autotune_arg(named_args, kwargs, "cu_seqlens")
     if cu_seqlens is None:
+        store_aux = _autotune_arg(named_args, kwargs, "STORE_AUX")
+        if (
+            store_aux is not False
+            and expected_bk in (64, 128)
+            and triton.runtime.driver.active.get_current_target().arch == "gfx936"
+        ):
+            block_s = 64 if expected_bk == 64 else 32
+            preferred = [
+                cfg for cfg in valid
+                if cfg.kwargs["BS"] == block_s and cfg.num_warps == 4 and cfg.num_stages == 1
+            ]
+            return _copy_autotune_configs(preferred or valid)
         return _copy_autotune_configs(valid)
 
     block_t = _autotune_arg(named_args, kwargs, "BT")
@@ -110,11 +122,15 @@ def parallax_prune_configs(configs, named_args, **kwargs):
 def parallax_prune_preprocess_configs(configs, named_args, **kwargs):
     """Varlen chunk indices require preprocess BP to remain equal to BT."""
     cu_seqlens = _autotune_arg(named_args, kwargs, "cu_seqlens")
-    if cu_seqlens is None:
-        return _copy_autotune_configs(configs)
     block_t = _autotune_arg(named_args, kwargs, "BT")
-    tile_matches = [cfg for cfg in configs if cfg.kwargs["BP"] == block_t]
-    return _copy_autotune_configs(tile_matches)
+    valid = configs if cu_seqlens is None else [cfg for cfg in configs if cfg.kwargs["BP"] == block_t]
+    if triton.runtime.driver.active.get_current_target().arch == "gfx936":
+        preferred = [
+            cfg for cfg in valid
+            if cfg.kwargs["BP"] == block_t and cfg.num_warps == 2 and cfg.num_stages == 1
+        ]
+        return _copy_autotune_configs(preferred or valid)
+    return _copy_autotune_configs(valid)
 
 
 @triton.jit(do_not_specialize=["T"])
