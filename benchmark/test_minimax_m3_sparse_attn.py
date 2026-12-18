@@ -17,11 +17,11 @@
 
 Original BF16-Q benchmark, optional vLLM baseline::
 
-    pytest -q -s benchmark/test_minimax_sparse_attention_benchmark.py::test_msa_benchmark
+    pytest -q -s benchmark/test_minimax_m3_sparse_attn.py::test_msa_benchmark
 
 Manual SM100 matrix, MiniMax baseline (120 configs, attention + full chain)::
 
-    pytest -q -s benchmark/test_minimax_sparse_attention_benchmark.py::test_msa_minimax_benchmark
+    pytest -q -s benchmark/test_minimax_m3_sparse_attn.py::test_msa_minimax_benchmark
 
 Use existing --stage/--dtype/-k filters and --record json --output PATH.
 The SM100 entry requires MiniMax-AI/MSA installed from source (including
@@ -1277,6 +1277,7 @@ def run_benchmark(
 
 # This shared benchmark runs both prefill and decode.
 @pytest.mark.minimax_m3_sparse_attn
+@pytest.mark.op_timeout(1200)
 @pytest.mark.skipif(
     not (test_backend.supports_operator("minimax_m3_sparse_attn") or test_backend.supports_operator("minimax_m3_sparse_attn_decode")), reason="requires an available accelerator"
 )
