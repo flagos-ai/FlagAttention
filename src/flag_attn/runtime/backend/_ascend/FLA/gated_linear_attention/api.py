@@ -22,7 +22,7 @@ import os
 
 import torch
 
-from .chunk import MAX_HEAD_DIM, _use_fused_output, chunk_gla_fwd_chunked
+from .chunk import MAX_HEAD_DIM, chunk_gla_fwd_chunked
 from .chunk_bwd import chunk_gla_bwd_chunked
 from .chunk_varlen import chunk_gla_varlen
 from .chunk_varlen_kernel import chunk_gla_varlen_kernel
@@ -96,7 +96,7 @@ def chunk_gla(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Ascend GLA, chunked when possible and recurrent otherwise.
 
-    The signature follows flag_attn.FLA.gated_linear_attention.chunk_gla.
+    The signature follows flag_attn.FLA.gated_linear_attention.chunk.chunk_gla.
     ``g`` is a per-key gate of shape ``[B, T, H, K]``; ``initial_state`` is
     float32, in the ``[B, H, V, K]`` ``state_v_first`` layout when requested.
     Variable-length inputs with ``state_v_first`` are served by the recurrent
@@ -114,7 +114,7 @@ def chunk_gla(
             needs_backward = torch.is_grad_enabled() and any(
                 t is not None and t.requires_grad for t in (q, k, v, g, initial_state)
             )
-            if _use_fused_output(q.shape[-1], v.shape[-1], q.shape[1]) and not needs_backward:
+            if not needs_backward:
                 return chunk_gla_fwd_chunked(
                     q.contiguous(), k.contiguous(), v.contiguous(), g.contiguous(),
                     scale=scale,

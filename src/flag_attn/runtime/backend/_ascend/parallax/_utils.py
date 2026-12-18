@@ -53,3 +53,12 @@ def backward_streams(device, concurrent=True):
     finally:
         current.wait_stream(dqr)
         current.wait_stream(dkv)
+
+
+def _launch_on_device(kernel, grid, args, **options):
+    """Use Triton's launcher on the device owning the inputs."""
+    device = args[0].device
+    if torch.npu.current_device() == device.index:
+        return kernel[grid](*args, **options)
+    with torch.npu.device(device):
+        return kernel[grid](*args, **options)

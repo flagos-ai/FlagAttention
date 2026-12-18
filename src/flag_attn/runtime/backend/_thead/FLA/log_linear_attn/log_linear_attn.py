@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Forward-only Triton implementation of dense Log-Linear Attention."""
+"""Dense, forward-only Log-Linear Attention on the T-Head PPU."""
 
 import math
 from functools import lru_cache
@@ -21,337 +21,412 @@ import torch
 import triton
 import triton.language as tl
 
-CHUNK_SIZE = 64
-BLOCK_KEY = 64
-BLOCK_VALUE = 64
-BLOCK_T = tl.constexpr(64)
-
 
 @lru_cache(maxsize=None)
-def _level_lut(device_index: int) -> torch.Tensor:
-    device = torch.device("cuda", device_index)
-    lut = torch.zeros((CHUNK_SIZE, CHUNK_SIZE), dtype=torch.int32, device=device)
-    rows = torch.arange(CHUNK_SIZE, device=device)[:, None]
-    cols = torch.arange(CHUNK_SIZE, device=device)[None, :]
-    for level in range(1, int(math.log2(CHUNK_SIZE)) + 1):
+def _level_lut(device, chunk_size):
+    # bit_length(i ^ j) selects the dyadic level, including zero on the diagonal.
+    indices = torch.arange(chunk_size, dtype=torch.int32, device="cpu")
+    xor = indices[:, None] ^ indices[None, :]
+    levels = torch.zeros_like(xor)
+    for bit in range(chunk_size.bit_length() - 1):
+        levels += xor >= (1 << bit)
+    return levels.to(device)
+
+
+@triton.jit
+def _qk_kernel(q, k, scores, K: tl.constexpr, C: tl.constexpr):
+    tile = tl.program_id(0)
+    chunk = tl.program_id(1).to(tl.int64)
+    row_tile = tile // (C // 64)
+    col_tile = tile % (C // 64)
+    if col_tile <= row_tile // 2:
+        rows = row_tile * 32 + tl.arange(0, 32)
+        cols = col_tile * 64 + tl.arange(0, 64)
+        keys = tl.arange(0, K)
+        t = chunk * C
+        q_tile = tl.load(q + (t + rows[:, None]) * K + keys[None, :])
+        k_tile = tl.load(k + (t + cols[:, None]) * K + keys[None, :])
+        tl.store(scores + (t + rows[:, None]) * C + cols[None, :],
+                 tl.dot(q_tile, tl.trans(k_tile)))
+
+
+@triton.jit
+def _gate_values_kernel(v, g, scaled_v, local_g, H: tl.constexpr, V: tl.constexpr,
+                        C: tl.constexpr, BV: tl.constexpr):
+    chunk = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    tile = tl.program_id(2)
+    rows = chunk * C + tl.arange(0, C)
+    cols = tile * BV + tl.arange(0, BV)
+    gates = tl.load(g + rows * H + head)
+    scan = tl.cumsum(gates, 0)
+    if tile == 0:
+        tl.store(local_g + rows * H + head, scan)
+    address = (rows[:, None] * H + head) * V + cols[None, :]
+    values = tl.load(v + address)
+    tl.store(scaled_v + address, values * tl.exp(tl.sum(gates, 0) - scan)[:, None])
+
+
+@triton.jit
+def _chunk_prefix_kernel(local_g, prefix, N: tl.constexpr, H: tl.constexpr, C: tl.constexpr):
+    bh = tl.program_id(0)
+    chunks = tl.arange(0, N)
+    t = ((bh // H).to(tl.int64) * N + chunks + 1) * C - 1
+    tail = tl.load(local_g + t * H + bh % H)
+    # Global prefixes are subtracted only after accumulation in FP64.
+    out = prefix + bh.to(tl.int64) * (N + 1)
+    tl.store(out + chunks + 1, tl.cumsum(tail.to(tl.float64), 0))
+    tl.store(out, 0.)
+
+
+@triton.jit
+def _fold_four_kernel(raw, history, prefix, roots,
+                      N: tl.constexpr, H: tl.constexpr, K: tl.constexpr,
+                      V: tl.constexpr, GROUPS: tl.constexpr, STEP: tl.constexpr,
+                      X: tl.constexpr):
+    group = tl.program_id(1).to(tl.int64)
+    batch = group // GROUPS
+    node = group % GROUPS
+    x = tl.program_id(0) * X + tl.arange(0, X)
+    size: tl.constexpr = K * H * V
+    valid = x < size
+    head = x % (H * V) // V
+    src = raw + group * 4 * size + x
+    start = node * 4 * STEP
+    pref = prefix + (batch * H + head) * (N + 1) + start
+    # GEMM writes [K,H,V]. History is consumed one [K,V] matrix per head.
+    off = (head * K + x // (H * V)) * V + x % V
+    dst = history + (batch * N + start) * size + off
+    a = tl.load(src, valid, 0.).to(tl.float32)
+    b = tl.load(src + size, valid, 0.).to(tl.float32)
+    c = tl.load(src + 2 * size, valid, 0.).to(tl.float32)
+    p2 = tl.load(pref + 2 * STEP, valid, 0.)
+    decay_b = (p2 - tl.load(pref + STEP, valid, 0.)).to(tl.float32)
+    ab = a * tl.exp(decay_b) + b
+    tl.store(dst + (STEP - 1) * size, a, valid)
+    tl.store(dst + (2 * STEP - 1) * size, ab, valid)
+    tl.store(dst + (3 * STEP - 1) * size, c, valid)
+    # Only subtrees with a following query interval need a parent.
+    if GROUPS > 1 and node < GROUPS - 1:
+        d = tl.load(src + 3 * size, valid, 0.).to(tl.float32)
+        p4 = tl.load(pref + 4 * STEP, valid, 0.)
+        decay_d = (p4 - tl.load(pref + 3 * STEP, valid, 0.)).to(tl.float32)
+        cd = c * tl.exp(decay_d) + d
+        tl.store(roots + group * size + x, ab * tl.exp((p4 - p2).to(tl.float32)) + cd, valid)
+
+
+@triton.jit
+def _publish_left_kernel(raw, history, N: tl.constexpr, H: tl.constexpr,
+                         K: tl.constexpr, V: tl.constexpr, X: tl.constexpr):
+    # A final two-child root only needs its left child for forward attention.
+    batch = tl.program_id(1).to(tl.int64)
+    x = tl.program_id(0) * X + tl.arange(0, X)
+    size: tl.constexpr = K * H * V
+    head = x % (H * V) // V
+    dst = ((batch * N + N // 2 - 1) * H + head) * K * V + x // (H * V) * V + x % V
+    tl.store(history + dst, tl.load(raw + batch * 2 * size + x, x < size, 0.), x < size)
+
+
+@triton.jit
+def _weight_kernel(scores, local_g, scales, lut, weights, prefix, inter_weights,
+                   T: tl.constexpr, H: tl.constexpr, L: tl.constexpr, C: tl.constexpr,
+                   N: tl.constexpr, LEVELS: tl.constexpr):
+    tile = tl.program_id(0)
+    row_tile = tile // (C // 64)
+    col_tile = tile % (C // 64)
+    bh = tl.program_id(1)
+    head = bh % H
+    chunk = tl.program_id(2)
+    first = (bh // H).to(tl.int64) * T + chunk * C
+    rows = row_tile * 32 + tl.arange(0, 32)
+    if col_tile <= row_tile // 2:
+        cols = col_tile * 64 + tl.arange(0, 64)
+        score = tl.load(scores + (first + rows[:, None]) * C + cols[None, :])
+        gm = tl.load(local_g + (first + rows) * H + head)
+        gn = tl.load(local_g + (first + cols) * H + head)
+        decay = tl.exp(gm[:, None] - gn[None, :])
+        if col_tile < row_tile // 2:
+            # Two distinct 64-token blocks share one level across this whole tile.
+            level_id = 7 + tl.log2((col_tile ^ (row_tile // 2)).to(tl.float32)).to(tl.int32)
+            gain = tl.load(scales + ((first + rows) * H + head) * L + level_id)
+            weighted = score * (decay * gain[:, None].to(tl.float32))
+        else:
+            levels = tl.load(lut + rows[:, None] * C + cols[None, :])
+            gain_matrix = tl.load(scales + ((first + rows[:, None]) * H + head) * L + levels)
+            weighted = score * (decay * gain_matrix.to(tl.float32))
+        base = (bh.to(tl.int64) * T + chunk * C) * C
+        tl.store(weights + base + rows[:, None] * C + cols[None, :],
+                 tl.where(rows[:, None] >= cols[None, :], weighted, 0.))
+    if LEVELS > 0 and col_tile == 0:
+        pos = first + rows
+        gate = tl.load(local_g + pos * H + head)
+        pref = prefix + bh.to(tl.int64) * (N + 1)
+        current = tl.load(pref + chunk)
+        for level in tl.static_range(LEVELS):
+            size = 1 << level
+            if (chunk & size) != 0:
+                mid = chunk // (2 * size) * (2 * size) + size
+                elapsed = (current - tl.load(pref + mid)).to(tl.float32)
+                scale = tl.load(scales + (pos * H + head) * L + L - LEVELS + level)
+                tl.store(inter_weights + (pos * H + head) * LEVELS + level,
+                         tl.exp(gate + elapsed) * scale)
+
+
+@triton.jit
+def _output_kernel(q, v, weights, history, inter_weights, out,
+                   T: tl.constexpr, H: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+                   C: tl.constexpr, N: tl.constexpr, LEVELS: tl.constexpr,
+                   M: tl.constexpr, BV: tl.constexpr):
+    column_tile = tl.program_id(0)
+    head = column_tile // (V // BV)
+    batch = tl.program_id(2).to(tl.int64)
+    bh = batch * H + head
+    row_tile = tl.program_id(1)
+    chunk = row_tile // (C // M)
+    rows = row_tile % (C // M) * M + tl.arange(0, M)
+    cols_v = (column_tile % (V // BV)) * BV + tl.arange(0, BV)
+    first = batch * T + chunk * C
+    pos = first + rows
+    acc = tl.full((M, BV), 0, tl.float32)
+    wbase = weights + (bh.to(tl.int64) * T + chunk * C) * C
+    for sub in range(row_tile % (C // M) * M // 64 + tl.cdiv(M, 64)):
+        cols = sub * 64 + tl.arange(0, 64)
+        w = tl.load(wbase + rows[:, None] * C + cols[None, :],
+                    mask=sub <= rows[:, None] // 64, other=0.)
+        values = tl.load(v + ((first + cols[:, None]) * H + head) * V + cols_v[None, :])
+        acc += tl.dot(w, values)
+    if LEVELS > 0:
+        keys = tl.arange(0, K)
+        query = tl.load(q + pos[:, None] * K + keys[None, :])
+        for level in tl.static_range(LEVELS):
+            size = 1 << level
+            if (chunk & size) != 0:
+                end = chunk // (2 * size) * (2 * size) + size - 1
+                base = ((batch * N + end) * H + head) * K * V
+                state = tl.load(history + base + keys[:, None] * V + cols_v[None, :])
+                scale = tl.load(inter_weights + (pos * H + head) * LEVELS + level)
+                if K == 128:
+                    scaled_query = (query.to(tl.float32) * scale[:, None]).to(tl.bfloat16)
+                    acc += tl.dot(scaled_query, state)
+                else:
+                    acc += tl.dot(query, state) * scale[:, None]
+    tl.store(out + (pos[:, None] * H + head) * V + cols_v[None, :], acc)
+
+
+@triton.jit
+def _short_local_kernel(q, k, v, g, scales, lut, out, workspace,
+                        T: tl.constexpr, H: tl.constexpr, L: tl.constexpr):
+    chunk = tl.program_id(0)
+    bh = tl.program_id(1)
+    head = bh % H
+    d = tl.arange(0, 64)
+    count: tl.constexpr = (T + 63) // 64
+    valid = chunk * 64 + d < T if T % 64 else tl.full((64,), True, tl.int1)
+    t = (bh // H).to(tl.int64) * T + chunk * 64 + d
+    q_block = tl.load(q + t[:, None] * 64 + d[None, :], valid[:, None], 0.)
+    k_block = tl.load(k + t[:, None] * 64 + d[None, :], valid[:, None], 0.)
+    v_block = tl.load(v + (t[:, None] * H + head) * 64 + d[None, :], valid[:, None], 0.)
+    gates = tl.load(g + t * H + head, valid, 0.)
+    scan = tl.cumsum(gates, 0)
+    level = tl.load(lut + d[:, None] * 64 + d[None, :])
+    scale_mask = valid[:, None] & valid[None, :] if T < 64 else valid[:, None]
+    gain = tl.load(scales + (t[:, None] * H + head) * L + level, scale_mask, 0.)
+    score = tl.dot(q_block, tl.trans(k_block)) * (tl.exp(scan[:, None] - scan[None, :]) * gain)
+    score = tl.where(d[:, None] >= d[None, :], score, 0.)
+    index = (bh.to(tl.int64) * count + chunk) * 4096 + d[:, None] * 64 + d[None, :]
+    # Recover the low bits discarded by the BF16 matrix operand.
+    score_hi = score.to(tl.bfloat16)
+    score_lo = (score - score_hi.to(tl.float32)).to(tl.bfloat16)
+    local = tl.dot(score_hi, v_block) + tl.dot(score_lo, v_block)
+    value_idx = (t[:, None] * H + head) * 64 + d[None, :]
+    if T <= 64:
+        tl.store(out + value_idx, local, valid[:, None])
+        return
+    tail = tl.sum(gates, 0)
+    # The FP32 workspace holds leaves, token gate sums, then chunk gate sums.
+    bh_count = tl.num_programs(1).to(tl.int64)
+    local_g = workspace + bh_count * count * 4096
+    tails = local_g + bh_count * T
+    tl.store(local_g + t * H + head, scan, valid)
+    tl.store(tails + bh * count + chunk, tail)
+    # Keep local and history contributions in FP32 until the final BF16 store.
+    tl.store(tails + bh_count * count + value_idx, local, valid[:, None])
+    if chunk < count - 1:
+        weighted_v = (v_block * tl.exp(tail - scan)[:, None]).to(tl.bfloat16)
+        tl.store(workspace + index, tl.dot(tl.trans(k_block), weighted_v))
+
+
+@triton.jit
+def _short_tree_kernel(workspace, history, N: tl.constexpr, T: tl.constexpr, LANES: tl.constexpr, LEVELS: tl.constexpr):
+    # Round the gather axis up to a power of two; only the first N chunks exist.
+    bh = tl.program_id(1)
+    chunk = tl.arange(0, LANES)
+    x = tl.program_id(0) * 64 + tl.arange(0, 64)
+    index = (bh.to(tl.int64) * N + chunk[:, None]) * 4096 + x[None, :]
+    tails = workspace + tl.num_programs(1).to(tl.int64) * (N * 4096 + T)
+    states = tl.load(workspace + index, chunk[:, None] < N - 1, 0.)
+    gates = tl.load(tails + bh * N + chunk, chunk < N, 0.)
+    for level in tl.static_range(1, LEVELS):
         half = 1 << (level - 1)
-        anchor = rows - rows % half
-        selected = (
-            (rows % (2 * half) >= half)
-            & (cols + half >= anchor)
-            & (cols < anchor)
-        )
-        lut = torch.where(selected, level, lut)
-    return lut
-
-
-def _chunk_local_cumsum(g: torch.Tensor) -> torch.Tensor:
-    batch, sequence, heads = g.shape
-    return (
-        g.view(batch, sequence // CHUNK_SIZE, CHUNK_SIZE, heads)
-        .cumsum(dim=2)
-        .view_as(g)
-    )
+        active = (chunk + 1) % (2 * half) == 0
+        sibling = chunk ^ half
+        left = tl.gather(states, sibling[:, None] + tl.full((LANES, 64), 0, tl.int32), 0)
+        states = tl.where(active[:, None], left * tl.exp(gates)[:, None] + states, states)
+        gates = tl.where(active, tl.gather(gates, sibling, 0) + gates, gates)
+    tl.store(history + index, states, chunk[:, None] < N - 1)
 
 
 @triton.jit
-def _local_fwd_kernel(
-    q,
-    k,
-    v,
-    g,
-    level_scales,
-    level_lut,
-    local_output,
-    states,
-    chunk_gates,
-    T: tl.constexpr,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    L: tl.constexpr,
-    NT: tl.constexpr,
-    BK: tl.constexpr,
-    BV: tl.constexpr,
-    NK: tl.constexpr,
-    NV: tl.constexpr,
-):
-    chunk_index = tl.program_id(0).to(tl.int64)
-    batch_head = tl.program_id(1).to(tl.int64)
-    tile_index = tl.program_id(2)
-    key_tile = tile_index // NV
-    value_tile = tile_index % NV
-    batch_index = batch_head // H
-    head_index = batch_head % H
+def _short_output_kernel(q, scales, workspace, history, out,
+                         T: tl.constexpr, H: tl.constexpr, L: tl.constexpr):
+    bh = tl.program_id(1)
+    head = bh % H
+    chunk = tl.program_id(0)
+    d = tl.arange(0, 64)
+    count: tl.constexpr = (T + 63) // 64
+    valid = chunk * 64 + d < T if T % 64 else tl.full((64,), True, tl.int1)
+    t = (bh // H).to(tl.int64) * T + chunk * 64 + d
+    query = tl.load(q + t[:, None] * 64 + d[None, :], valid[:, None], 0.)
+    bh_count = tl.num_programs(1).to(tl.int64)
+    local_g = workspace + bh_count * count * 4096
+    tails = local_g + bh_count * T
+    gates = tl.load(local_g + t * H + head, valid, 0.)
+    value_idx = (t[:, None] * H + head) * 64 + d[None, :]
+    acc = tl.load(tails + bh_count * count + value_idx, valid[:, None], 0.)
+    later = tl.full((), 0, tl.float32)
+    for level in tl.static_range(L - 7):
+        size = 1 << level
+        if (chunk & size) != 0:
+            end = chunk // (2 * size) * (2 * size) + size - 1
+            base = (bh.to(tl.int64) * count + end) * 4096
+            state = tl.load(history + base + d[:, None] * 64 + d[None, :])
+            gain = tl.load(scales + (t * H + head) * L + level + 7, valid, 0.)
+            acc += tl.dot(query, state) * (gain * tl.exp(gates + later))[:, None]
+            previous = end - size + 1 + tl.arange(0, 1 << level)
+            later += tl.sum(tl.load(tails + bh * count + previous), 0)
+    tl.store(out + (t[:, None] * H + head) * 64 + d[None, :], acc, valid[:, None])
 
-    offsets_t = tl.arange(0, BLOCK_T)
-    offsets_k = key_tile * BK + tl.arange(0, BK)
-    offsets_v = value_tile * BV + tl.arange(0, BV)
-    token_offsets = chunk_index * BLOCK_T + offsets_t
 
-    q_ptrs = q + (batch_index * T + token_offsets[:, None]) * K + offsets_k[None, :]
-    k_ptrs = k + (batch_index * T + token_offsets[:, None]) * K + offsets_k[None, :]
-    v_ptrs = (
-        v
-        + ((batch_index * T + token_offsets[:, None]) * H + head_index) * V
-        + offsets_v[None, :]
-    )
-    b_q = tl.load(q_ptrs).to(tl.float32)
-    b_k = tl.load(k_ptrs).to(tl.float32)
-    b_v = tl.load(v_ptrs).to(tl.float32)
-    b_g = tl.load(g + (batch_index * T + token_offsets) * H + head_index)
-
-    row = offsets_t[:, None]
-    col = offsets_t[None, :]
-    b_level = tl.load(level_lut + row * BLOCK_T + col)
-    scale_ptrs = (
-        level_scales
-        + ((batch_index * T + token_offsets[:, None]) * H + head_index) * L
-        + b_level
-    )
-    b_level_scale = tl.load(scale_ptrs).to(tl.float32)
-
-    b_score = tl.dot(b_q.to(q.dtype.element_ty), tl.trans(b_k.to(k.dtype.element_ty)))
-    b_score *= tl.exp(b_g[:, None] - b_g[None, :]) * b_level_scale
-    b_score = tl.where(row >= col, b_score, 0.0)
-    b_output = tl.dot(b_score.to(v.dtype.element_ty), b_v.to(v.dtype.element_ty))
-
-    output_ptrs = (
-        local_output
-        + (
-            (
-                ((batch_index * T + token_offsets[:, None]) * H + head_index) * NK
-                + key_tile
-            )
-            * V
+def _short_forward(q, k, v, g, scales, out):
+    batch, sequence, heads, _ = v.shape
+    count = (sequence + 63) // 64
+    depth = (count - 1).bit_length()
+    levels = scales.shape[-1]
+    if count == 1:
+        _short_local_kernel[(1, batch * heads)](
+            q, k, v, g, scales, _level_lut(q.device, 64), out, out, sequence, heads, levels
         )
-        + offsets_v[None, :]
+        return out
+    scratch_size = g.numel() + batch * heads * count * (4096 + 1)
+    scratch_size += v.numel()
+    workspace = torch.empty(scratch_size, device=q.device, dtype=g.dtype)
+    history = (torch.empty((batch, heads, count, 64, 64), device=v.device, dtype=v.dtype)
+               if sequence % 64 else torch.empty_like(v))
+    grid = (count, batch * heads)
+    _short_local_kernel[grid](
+        q, k, v, g, scales, _level_lut(q.device, 64), out, workspace,
+        sequence, heads, levels
     )
-    tl.store(output_ptrs, b_output.to(local_output.dtype.element_ty))
-
-    gate_last = tl.load(
-        g + (batch_index * T + chunk_index * BLOCK_T + BLOCK_T - 1) * H + head_index
-    )
-    b_v_scaled = b_v * tl.exp(gate_last - b_g)[:, None]
-    b_state = tl.dot(
-        tl.trans(b_k.to(k.dtype.element_ty)),
-        b_v_scaled.to(v.dtype.element_ty),
-    )
-    state_base = (
-        (((batch_index * NT + chunk_index) * H + head_index) * K) * V
-        + offsets_k[:, None] * V
-        + offsets_v[None, :]
-    )
-    tl.store(states + state_base, b_state)
-    if key_tile == 0 and value_tile == 0:
-        tl.store(
-            chunk_gates + (batch_index * NT + chunk_index) * H + head_index,
-            gate_last,
-        )
+    _short_tree_kernel[(64, batch * heads)](workspace, history, count, sequence, 1 << depth, depth)
+    _short_output_kernel[grid](q, scales, workspace, history, out, sequence, heads, levels)
+    return out
 
 
 @triton.jit
-def _merge_states_kernel(
-    states,
-    chunk_gates,
-    B: tl.constexpr,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    NT: tl.constexpr,
-    LEVEL: tl.constexpr,
-    HALF: tl.constexpr,
-    BLOCK: tl.constexpr,
-    BK: tl.constexpr,
-    BV: tl.constexpr,
-    NV: tl.constexpr,
-):
-    node_index = tl.program_id(0).to(tl.int64)
-    batch_head = tl.program_id(1).to(tl.int64)
-    tile_index = tl.program_id(2)
-    key_tile = tile_index // NV
-    value_tile = tile_index % NV
-    batch_index = batch_head // H
-    head_index = batch_head % H
-
-    right_end = (node_index + 1) * BLOCK - 1
-    left_end = right_end - HALF
-    offsets_k = key_tile * BK + tl.arange(0, BK)
-    offsets_v = value_tile * BV + tl.arange(0, BV)
-
-    previous_level_base = tl.full((), LEVEL - 1, tl.int64) * B * NT * H * K * V
-    left_base = (
-        previous_level_base
-        + (((batch_index * NT + left_end) * H + head_index) * K) * V
-        + offsets_k[:, None] * V
-        + offsets_v[None, :]
-    )
-    right_base = (
-        previous_level_base
-        + (((batch_index * NT + right_end) * H + head_index) * K) * V
-        + offsets_k[:, None] * V
-        + offsets_v[None, :]
-    )
-    left_state = tl.load(states + left_base)
-    right_state = tl.load(states + right_base)
-
-    offsets_chunk = tl.arange(0, HALF)
-    gate_ptrs = (
-        chunk_gates
-        + (batch_index * NT + right_end - HALF + 1 + offsets_chunk) * H
-        + head_index
-    )
-    right_decay = tl.exp(tl.sum(tl.load(gate_ptrs), axis=0))
-    merged = left_state * right_decay + right_state
-
-    output_level_base = tl.full((), LEVEL, tl.int64) * B * NT * H * K * V
-    output_base = (
-        output_level_base
-        + (((batch_index * NT + right_end) * H + head_index) * K) * V
-        + offsets_k[:, None] * V
-        + offsets_v[None, :]
-    )
-    tl.store(states + output_base, merged)
+def _full_leaf_kernel(k, v, prefix, states, T: tl.constexpr, H: tl.constexpr,
+                      K: tl.constexpr, V: tl.constexpr, N: tl.constexpr):
+    # Only complete chunks followed by a query need a history entry.
+    chunk = tl.program_id(0)
+    bh = tl.program_id(1).to(tl.int64)
+    tile = tl.program_id(2)
+    keys = tile // (V // 64) * 64 + tl.arange(0, 64)
+    cols = tile % (V // 64) * 64 + tl.arange(0, 64)
+    t = (bh // H) * T + chunk * 64 + tl.arange(0, 64)
+    gate = tl.load(prefix + t * H + bh % H)
+    last_gate = tl.load(prefix + ((bh // H) * T + chunk * 64 + 63) * H + bh % H)
+    decay = tl.exp((last_gate - gate).to(tl.float32))
+    kk = tl.load(k + t[:, None] * K + keys[None, :])
+    vv = tl.load(v + (t[:, None] * H + bh % H) * V + cols[None, :])
+    leaf = tl.dot(tl.trans(kk), (vv * decay[:, None]).to(tl.bfloat16))
+    ptr = states + (bh * N + chunk) * K * V
+    tl.store(ptr + keys[:, None] * V + cols[None, :], leaf)
 
 
 @triton.jit
-def _inter_fwd_kernel(
-    q,
-    g,
-    level_scales,
-    local_output,
-    states,
-    chunk_gates,
-    output,
-    B: tl.constexpr,
-    T: tl.constexpr,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    L: tl.constexpr,
-    NT: tl.constexpr,
-    NUM_LEVELS: tl.constexpr,
-    MAX_BLOCK: tl.constexpr,
-    BK: tl.constexpr,
-    BV: tl.constexpr,
-    NK: tl.constexpr,
-    NV: tl.constexpr,
-):
-    chunk_index = tl.program_id(0).to(tl.int64)
-    batch_head = tl.program_id(1).to(tl.int64)
-    tile_index = tl.program_id(2)
-    key_tile = tile_index // NV
-    value_tile = tile_index % NV
-    batch_index = batch_head // H
-    head_index = batch_head % H
-
-    offsets_t = tl.arange(0, BLOCK_T)
-    offsets_k = key_tile * BK + tl.arange(0, BK)
-    offsets_v = value_tile * BV + tl.arange(0, BV)
-    token_offsets = chunk_index * BLOCK_T + offsets_t
-
-    q_ptrs = q + (batch_index * T + token_offsets[:, None]) * K + offsets_k[None, :]
-    local_ptrs = (
-        local_output
-        + (
-            (
-                ((batch_index * T + token_offsets[:, None]) * H + head_index) * NK
-                + key_tile
-            )
-            * V
-        )
-        + offsets_v[None, :]
-    )
-    b_q = tl.load(q_ptrs).to(tl.float32)
-    b_output = tl.load(local_ptrs).to(tl.float32)
-    b_g = tl.load(g + (batch_index * T + token_offsets) * H + head_index)
-
-    current_end = chunk_index - 1
-    later_decay = tl.zeros([], dtype=tl.float32)
-    for level in tl.static_range(NUM_LEVELS):
-        block_size = 1 << level
-        if (chunk_index & block_size) != 0:
-            level_base = tl.full((), level, tl.int64) * B * NT * H * K * V
-            state_base = (
-                level_base
-                + (((batch_index * NT + current_end) * H + head_index) * K) * V
-                + offsets_k[:, None] * V
-                + offsets_v[None, :]
-            )
-            b_state = tl.load(states + state_base)
-            scale_ptrs = (
-                level_scales
-                + ((batch_index * T + token_offsets) * H + head_index) * L
-                + 7
-                + level
-            )
-            b_scale = tl.load(scale_ptrs).to(tl.float32)
-            b_q_scaled = b_q * (b_scale * tl.exp(b_g + later_decay))[:, None]
-            b_output += tl.dot(
-                b_q_scaled.to(q.dtype.element_ty),
-                b_state.to(q.dtype.element_ty),
-            )
-
-            offsets_chunk = tl.arange(0, MAX_BLOCK)
-            gate_ptrs = (
-                chunk_gates
-                + (batch_index * NT + current_end - block_size + 1 + offsets_chunk) * H
-                + head_index
-            )
-            later_decay += tl.sum(
-                tl.load(
-                    gate_ptrs,
-                    mask=offsets_chunk < block_size,
-                    other=0.0,
-                ),
-                axis=0,
-            )
-            current_end -= block_size
-
-    output_ptrs = (
-        output
-        + (
-            (
-                ((batch_index * T + token_offsets[:, None]) * H + head_index) * NK
-                + key_tile
-            )
-            * V
-        )
-        + offsets_v[None, :]
-    )
-    tl.store(output_ptrs, b_output.to(output.dtype.element_ty))
+def _merge_full_pairs_kernel(states, prefix, T: tl.constexpr, H: tl.constexpr,
+                             KV: tl.constexpr, N: tl.constexpr, HALF: tl.constexpr):
+    bh = tl.program_id(1).to(tl.int64)
+    end = (tl.program_id(0) + 1) * (2 * HALF) - 1
+    x = tl.program_id(2) * 256 + tl.arange(0, 256)
+    gate = prefix + ((bh // H) * T + (end + 1) * 64 - 1) * H + bh % H
+    decay = tl.exp((tl.load(gate) - tl.load(gate - HALF * 64 * H)).to(tl.float32))
+    right = states + (bh * N + end) * KV + x
+    tl.store(right, tl.load(right - HALF * KV) * decay + tl.load(right))
 
 
 @triton.jit
-def _reduce_output_kernel(
-    partial,
-    output,
-    T: tl.constexpr,
-    H: tl.constexpr,
-    V: tl.constexpr,
-    NK: tl.constexpr,
-    BV: tl.constexpr,
-):
-    token_index = tl.program_id(0).to(tl.int64)
-    batch_head = tl.program_id(1).to(tl.int64)
-    value_tile = tl.program_id(2)
-    batch_index = batch_head // H
-    head_index = batch_head % H
-    offsets_v = value_tile * BV + tl.arange(0, BV)
+def _tail_output_kernel(q, k, v, prefix, scales, lut, states, out,
+                        T: tl.constexpr, H: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+                        L: tl.constexpr, N: tl.constexpr, DEPTH: tl.constexpr):
+    chunk = tl.program_id(0)
+    bh = tl.program_id(1).to(tl.int64)
+    cols = tl.program_id(2) * 64 + tl.arange(0, 64)
+    row = tl.arange(0, 64)
+    pos = chunk * 64 + row
+    valid = pos < T
+    t = (bh // H) * T + pos
+    keys = tl.arange(0, K)
+    qk_ptr = t[:, None] * K + keys[None, :]
+    query = tl.load(q + qk_ptr, valid[:, None], 0.)
+    key = tl.load(k + qk_ptr, valid[:, None], 0.)
+    gate = tl.load(prefix + t * H + bh % H, valid, 0.)
+    level = tl.load(lut + row[:, None] * 64 + row[None, :])
+    causal = valid[:, None] & valid[None, :] & (row[:, None] >= row[None, :])
+    scale_ptr = scales + (t * H + bh % H) * L
+    gain = tl.load(scale_ptr[:, None] + level, causal, 0.)
+    delta = tl.where(causal, (gate[:, None] - gate[None, :]).to(tl.float32), -float("inf"))
+    weight = tl.dot(query, tl.trans(key)) * (tl.exp(delta) * gain)
+    value_ptr = (t[:, None] * H + bh % H) * V + cols[None, :]
+    values = tl.load(v + value_ptr, valid[:, None], 0.)
+    acc = tl.dot(weight.to(tl.bfloat16), values)
+    for depth in tl.static_range(DEPTH):
+        span = 1 << depth
+        if chunk & span:
+            end = (chunk // (2 * span)) * (2 * span) + span - 1
+            ptr = states + (bh * N + end) * K * V
+            hist = tl.load(ptr + keys[:, None] * V + cols[None, :]).to(tl.bfloat16)
+            past = tl.load(prefix + ((bh // H) * T + (end + 1) * 64 - 1) * H + bh % H)
+            factor = tl.load(scale_ptr + 7 + depth, valid, 0.)
+            acc += tl.dot(query, hist) * (factor * tl.exp((gate - past).to(tl.float32)))[:, None]
+    tl.store(out + value_ptr, acc, valid[:, None])
 
-    accumulator = tl.zeros((BV,), dtype=tl.float32)
-    for key_tile in tl.static_range(NK):
-        partial_ptrs = (
-            partial
-            + ((((batch_index * T + token_index) * H + head_index) * NK + key_tile) * V)
-            + offsets_v
+
+def _tail_forward(q, k, v, g, scales, out):
+    batch, length, heads, width = v.shape
+    key_dim = q.shape[-1]
+    chunks = triton.cdiv(length, 64)
+    history_count = chunks - 1
+    prefix = torch.cumsum(g, dim=1, dtype=torch.float64)
+    states = q
+    if history_count:
+        states = torch.empty((batch, heads, history_count, key_dim, width),
+                             device=q.device, dtype=torch.float32)
+        _full_leaf_kernel[(history_count, batch * heads, (key_dim // 64) * (width // 64))](
+            k, v, prefix, states, length, heads, key_dim, width, history_count
         )
-        accumulator += tl.load(partial_ptrs).to(tl.float32)
-
-    output_ptrs = (
-        output + ((batch_index * T + token_index) * H + head_index) * V + offsets_v
+        # A node ending at j represents the largest completed dyadic interval ending there.
+        half = 1
+        while 2 * half <= history_count:
+            groups = history_count // (2 * half)
+            _merge_full_pairs_kernel[(groups, batch * heads, key_dim * width // 256)](
+                states, prefix, length, heads, key_dim * width, history_count, half
+            )
+            half *= 2
+    _tail_output_kernel[(chunks, batch * heads, width // 64)](
+        q, k, v, prefix, scales, _level_lut(q.device, 64), states, out,
+        length, heads, key_dim, width, scales.shape[-1], history_count, history_count.bit_length(),
     )
-    tl.store(output_ptrs, accumulator.to(output.dtype.element_ty))
+    return out
 
 
 def _validate_inputs(q, k, v, g, level_scales):
@@ -378,8 +453,8 @@ def _validate_inputs(q, k, v, g, level_scales):
         raise ValueError("v must have shape [B, T, H, V]")
     if g.shape != (batch, sequence, heads):
         raise ValueError("g must have shape [B, T, H]")
-    if sequence % CHUNK_SIZE != 0 or sequence & (sequence - 1):
-        raise ValueError("sequence must be a power of two and divisible by 64")
+    if sequence < 1:
+        raise ValueError("sequence length must be positive")
     if key_dim not in (64, 128, 256) or value_dim not in (64, 128, 256):
         raise ValueError("this kernel supports K/V in {64, 128, 256}")
     if level_scales.ndim != 4:
@@ -392,152 +467,84 @@ def _validate_inputs(q, k, v, g, level_scales):
     return batch, sequence, heads, key_dim, value_dim, levels
 
 
-def _prepare_triton_forward(
-    q,
-    k,
-    v,
-    g,
-    level_scales,
-    block_value=BLOCK_VALUE,
-    local_warps=4,
-    merge_warps=4,
-    inter_warps=4,
-    reduction_warps=4,
-    num_stages=2,
-):
-    batch, sequence, heads, key_dim, value_dim, levels = _validate_inputs(
-        q, k, v, g, level_scales
-    )
-    q = q.contiguous()
-    k = k.contiguous()
-    v = v.contiguous()
-    g = g.contiguous()
-    level_scales = level_scales.contiguous()
-    num_chunks = sequence // CHUNK_SIZE
-    num_levels = max(1, math.ceil(math.log2(num_chunks)))
-    num_key_tiles = key_dim // BLOCK_KEY
-    num_value_tiles = value_dim // block_value
-    num_tiles = num_key_tiles * num_value_tiles
-    local_g = _chunk_local_cumsum(g)
-    level_lut = _level_lut(q.device.index or 0)
-    partial_shape = (
-        batch,
-        sequence,
-        heads,
-        num_key_tiles,
-        value_dim,
-    )
-    local_output = torch.empty(partial_shape, device=v.device, dtype=v.dtype)
-    output_partial = torch.empty_like(local_output)
-    output = output_partial.squeeze(3) if num_key_tiles == 1 else torch.empty_like(v)
-    states = torch.empty(
-        num_levels,
-        batch,
-        num_chunks,
-        heads,
-        key_dim,
-        value_dim,
-        device=v.device,
-        dtype=torch.float32,
-    )
-    chunk_gates = torch.empty(
-        batch, num_chunks, heads, device=v.device, dtype=torch.float32
-    )
-
-    def run():
-        _local_fwd_kernel[(num_chunks, batch * heads, num_tiles)](
-            q,
-            k,
-            v,
-            local_g,
-            level_scales,
-            level_lut,
-            local_output,
-            states,
-            chunk_gates,
-            T=sequence,
-            H=heads,
-            K=key_dim,
-            V=value_dim,
-            L=levels,
-            NT=num_chunks,
-            BK=BLOCK_KEY,
-            BV=block_value,
-            NK=num_key_tiles,
-            NV=num_value_tiles,
-            num_warps=local_warps,
-            num_stages=num_stages,
-        )
-        for level in range(1, num_levels):
-            block = 1 << level
-            half = block >> 1
-            _merge_states_kernel[(num_chunks // block, batch * heads, num_tiles)](
-                states,
-                chunk_gates,
-                B=batch,
-                H=heads,
-                K=key_dim,
-                V=value_dim,
-                NT=num_chunks,
-                LEVEL=level,
-                HALF=half,
-                BLOCK=block,
-                BK=BLOCK_KEY,
-                BV=block_value,
-                NV=num_value_tiles,
-                num_warps=merge_warps,
-                num_stages=num_stages,
-            )
-        _inter_fwd_kernel[(num_chunks, batch * heads, num_tiles)](
-            q,
-            local_g,
-            level_scales,
-            local_output,
-            states,
-            chunk_gates,
-            output_partial,
-            B=batch,
-            T=sequence,
-            H=heads,
-            K=key_dim,
-            V=value_dim,
-            L=levels,
-            NT=num_chunks,
-            NUM_LEVELS=num_levels,
-            MAX_BLOCK=1 << (num_levels - 1),
-            BK=BLOCK_KEY,
-            BV=block_value,
-            NK=num_key_tiles,
-            NV=num_value_tiles,
-            num_warps=inter_warps,
-            num_stages=num_stages,
-        )
-        if num_key_tiles > 1:
-            _reduce_output_kernel[(sequence, batch * heads, num_value_tiles)](
-                output_partial,
-                output,
-                T=sequence,
-                H=heads,
-                V=value_dim,
-                NK=num_key_tiles,
-                BV=block_value,
-                num_warps=reduction_warps,
-            )
-
-    return run, output
-
-
 def chunk_log_linear_attn(q, k, v, g, level_scales):
-    """Run dense, forward-only Log-Linear Attention with Triton kernels."""
-    run, output = _prepare_triton_forward(q, k, v, g, level_scales)
-    run()
-    return output
+    """Compute causal Log-Linear Attention for BF16 inputs with one shared Q/K head."""
+    batch, sequence, heads, key_dim, value_dim, levels = _validate_inputs(q, k, v, g, level_scales)
+    q, k, v, g, level_scales = (x.contiguous() for x in (q, k, v, g, level_scales))
+    out = torch.empty_like(v)
+    if batch == 0 or heads == 0:
+        return out
+
+    # Check the short specialization before the general partial-chunk fallback.
+    if key_dim == value_dim == 64 and sequence < 2048:
+        return _short_forward(q, k, v, g, level_scales, out)
+
+    if sequence < 64 or sequence & (sequence - 1):
+        return _tail_forward(q, k, v, g, level_scales, out)
+
+    chunk = min(256, sequence)
+    count = sequence // chunk
+    tree_levels = count.bit_length() - 1
+    history = prefix = inter_weights = q
+    if tree_levels:
+        local_g = torch.empty_like(g)
+        scaled_v = torch.empty_like(v)
+        _gate_values_kernel[(batch * count, heads, value_dim // 64)](
+            v, g, scaled_v, local_g, heads, value_dim, chunk, 64
+        )
+        prefix = torch.empty((batch, heads, count + 1), device=q.device, dtype=torch.float64)
+        if count <= 4096:
+            _chunk_prefix_kernel[(batch * heads,)](local_g, prefix, count, heads, chunk)
+        else:
+            tails = local_g.view(batch, count, chunk, heads)[:, :, -1].transpose(1, 2)
+            prefix[..., 0].zero_()
+            torch.cumsum(tails, -1, dtype=torch.float64, out=prefix[..., 1:])
+        width = heads * value_dim
+        # K is shared by all value heads. One GEMM produces all leaf states as [K,H*V].
+        states = torch.bmm(
+            k.view(-1, chunk, key_dim).transpose(1, 2),
+            scaled_v.view(-1, chunk, width),
+            out_dtype=torch.float32,
+        )
+        del scaled_v
+        history = torch.empty((batch, count, heads, key_dim, value_dim),
+                              device=q.device, dtype=q.dtype)
+        step = 1
+        columns = triton.cdiv(key_dim * width, 256)
+        while step * 4 <= count:
+            groups = count // (4 * step)
+            roots = (torch.empty((batch * groups, key_dim, width), device=q.device,
+                                 dtype=torch.float32) if groups > 1 else states)
+            _fold_four_kernel[(columns, batch * groups)](
+                states, history, prefix, roots, count, heads, key_dim, value_dim, groups, step, 256
+            )
+            states = roots
+            del roots
+            step *= 4
+        if step < count:
+            _publish_left_kernel[(columns, batch)](states, history, count, heads, key_dim, value_dim, 256)
+        del states
+        inter_weights = torch.empty((batch, sequence, heads, tree_levels),
+                                    device=q.device, dtype=torch.float32)
+
+    else:
+        local_g = g.cumsum(1)
+
+    scores = torch.empty((batch, sequence, chunk), device=q.device, dtype=torch.float32)
+    weight_tiles = (chunk // 32) * (chunk // 64)
+    _qk_kernel[(weight_tiles, batch * count)](q, k, scores, key_dim, chunk)
+    weights = torch.empty((batch, heads, sequence, chunk), device=q.device, dtype=q.dtype)
+    _weight_kernel[(weight_tiles, batch * heads, count)](
+        scores, local_g, level_scales, _level_lut(q.device, chunk), weights, prefix,
+        inter_weights, sequence, heads, levels, chunk, count, tree_levels
+    )
+    rows = min(chunk, 128 if key_dim <= 128 else 64)
+    _output_kernel[(heads * (value_dim // 64), sequence // rows, batch)](
+        q, v, weights, history, inter_weights, out, sequence, heads, key_dim, value_dim,
+        chunk, count, tree_levels, rows, 64, num_warps=4
+    )
+    return out
 
 
 log_linear_attn = chunk_log_linear_attn
-
-
-__all__ = [
-    "log_linear_attn",
-    "chunk_log_linear_attn",
-]
+__all__ = ["log_linear_attn", "chunk_log_linear_attn"]
