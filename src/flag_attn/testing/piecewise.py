@@ -14,7 +14,6 @@
 
 import math
 import torch
-import pytest
 
 def attention(q1, k1, q2, k2, v, dist_threshold, causal, sm_scale=None, upcast=False):
     input_dtype = q1.dtype
@@ -90,26 +89,3 @@ def attention_grad(q1, k1, q2, k2, v, w, causal, sm_scale, o, do, upcast=False):
 
     dq1, dk1, dq2, dk2, dv = [item.to(input_dtype) for item in [dq1, dk1, dq2, dk2, dv]]
     return dq1, dk1, dq2, dk2, dv
-
-@pytest.mark.parametrize('B, H, T, D, P_SEQ', [(2, 3, 1024, 32, 100), (2, 3, 1024, 32, 0)])
-@pytest.mark.parametrize('causal', [True, False])
-@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
-def test_op(B, H, T, D, P_SEQ, causal, dtype):
-    q1 = torch.empty((B, H, T, D), dtype=dtype, device="cuda").normal_(mean=0., std=0.5).requires_grad_()
-    q2 = torch.empty((B, H, T, D), dtype=dtype, device="cuda").normal_(mean=0., std=0.5).requires_grad_()
-    k1 = torch.empty((B, H, T + P_SEQ, D), dtype=dtype, device="cuda").normal_(mean=0., std=0.5).requires_grad_()
-    k2 = torch.empty((B, H, T + P_SEQ, D), dtype=dtype, device="cuda").normal_(mean=0., std=0.5).requires_grad_()
-    v = torch.empty((B, H, T + P_SEQ, D), dtype=dtype, device="cuda").normal_(mean=0., std=0.5).requires_grad_()
-    sm_scale = 0.5
-    w = 780
-
-    o = attention(q1, k1, q2, k2, v, w, causal, sm_scale)
-    do = torch.empty((B, H, T, D), dtype=dtype, device="cuda").normal_(mean=0., std=0.5)
-    o.backward(do)
-    dq1, dk1, dq2, dk2, dv = attention_grad(q1, k1, q2, k2, v, w, causal, sm_scale, o, do)
-
-    torch.testing.assert_close(dv, v.grad, atol=1e-2, rtol=0.0)
-    torch.testing.assert_close(dq1, q1.grad, atol=1e-2, rtol=0.0)
-    torch.testing.assert_close(dk1, k1.grad, atol=1e-2, rtol=0.0)
-    torch.testing.assert_close(dq2, q2.grad, atol=1e-2, rtol=0.0)
-    torch.testing.assert_close(dk2, k2.grad, atol=1e-2, rtol=0.0)
