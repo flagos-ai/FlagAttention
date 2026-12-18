@@ -230,6 +230,10 @@ def parallel_wall_attn_decode(
     Returns ``(o, lse)`` with ``o.shape == [B, T_q, HQ, V]``.
     """
     C = cache_chunk_size
+    if any(x is not None and x.device != q.device for x in (v, p_curr, k_tilde, r_cache, g_scalar_cumsum, sink_bias)):
+        raise ValueError("Decode inputs must share a device")
+    if window_size is not None and window_size <= 0:
+        raise ValueError("Expected a positive window size")
     B, T_q, HQ, K = q.shape
     _, T_kv, H, V = v.shape
     if v.shape[0] != B or not 0 < T_q <= T_kv or C <= 0:
@@ -354,7 +358,7 @@ def build_wall_kv_cache(
     _, _, HQ, _ = g_cumsum.shape
     if g_cumsum.shape[:2] != (B, T) or g_cumsum.shape[-1] != K:
         raise ValueError(f"g_cumsum shape {g_cumsum.shape} incompatible with k {k.shape}")
-    if HQ % H != 0:
+    if not H or not HQ or HQ % H != 0:
         raise ValueError(f"HQ ({HQ}) must be divisible by H ({H})")
     G = HQ // H
     if chunk_size <= 0:

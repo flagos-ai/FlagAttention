@@ -51,6 +51,77 @@ from flag_attn.runtime.backend._mthreads.FLA.utils import input_guard
 RCP_LN2 = 1.4426950408889634
 
 
+def _forward_options():
+    try:
+        from triton.backends.mthreads.compiler import MUSAOptions
+    except ImportError:
+        return {}
+    if hasattr(MUSAOptions, "exp2_vector_width") and hasattr(MUSAOptions, "exp2_native"):
+        return {"exp2_vector_width": 2, "exp2_native": True}
+    return {}
+
+
+_FWD_OPTIONS = _forward_options()
+
+
+@triton.jit
+def _wall_segment_sums(G, Sums, T, D: tl.constexpr, NT, BT: tl.constexpr, BD: tl.constexpr):
+    b = tl.program_id(2).to(tl.int64)
+    segment = tl.program_id(1)
+    d = tl.program_id(0) * BD + tl.arange(0, BD)
+    t = segment * BT + tl.arange(0, BT)
+    offsets = (b * T + t[:, None]) * D + d[None, :]
+    x = tl.load(G + offsets, (t[:, None] < T) & (d[None, :] < D), 0.0).to(tl.float32)
+    tl.store(Sums + (b * NT + segment) * D + d, tl.sum(x, 0), d < D)
+
+
+@triton.jit
+def _wall_prefix_kernel(G, Sums, P, T, D: tl.constexpr, NT, BT: tl.constexpr, BD: tl.constexpr, NS: tl.constexpr):
+    b = tl.program_id(2).to(tl.int64)
+    segment = tl.program_id(1)
+    d = tl.program_id(0) * BD + tl.arange(0, BD)
+    t = segment * BT + tl.arange(0, BT)
+    offsets = (b * T + t[:, None]) * D + d[None, :]
+    mask = (t[:, None] < T) & (d[None, :] < D)
+    x = tl.load(G + offsets, mask, 0.0).to(tl.float32)
+    prefix = tl.cumsum(x, 0)
+    if Sums is not None:
+        # Add only preceding segments from this sequence.
+        s = tl.arange(0, NS)
+        partial = tl.load(Sums + (b * NT + s[:, None]) * D + d[None, :], (s[:, None] < segment) & (d[None, :] < D), 0.0)
+        prefix += tl.sum(partial, 0)[None, :]
+    elif NS > 1:
+        # Recompute small carries to avoid a separate launch and a scratch tensor.
+        carry = tl.zeros([BD], tl.float32)
+        for i in range(segment):
+            row = i * BT + tl.arange(0, BT)
+            prev = (b * T + row[:, None]) * D + d[None, :]
+            block = tl.load(G + prev, d[None, :] < D, 0.0)
+            carry += tl.sum(block.to(tl.float32), 0)
+        prefix += carry[None, :]
+    tl.store(P + offsets, prefix * 1.4426950408889634, mask)
+
+
+def _gate_prefix(g, cu_seqlens, *, inference=False):
+    b, t, h, k = g.shape
+    d = h * k
+    bt = 128
+    nt = triton.cdiv(t, bt)
+    # Bound the reduction over preceding segments and the grid's batch axis.
+    if cu_seqlens is not None or nt > 128 or b > 65535:
+        return chunk_global_cumsum(g, cu_seqlens=cu_seqlens, scale=RCP_LN2)
+    prefix = torch.empty_like(g, dtype=torch.float32)
+    sums = None
+    # Bound redundant reads to 16 preceding segments on average.
+    if nt > 1 and (not inference or nt - 1 > 32):
+        sums = g.new_empty((b, nt, d), dtype=torch.float32)
+        _wall_segment_sums[(triton.cdiv(d, 32), nt, b)](g, sums, t, d, nt, bt, 32, num_warps=4)
+    _wall_prefix_kernel[(triton.cdiv(d, 16), nt, b)](
+        g, sums, prefix, t, d, nt, bt, 16, triton.next_power_of_2(nt), num_warps=4
+    )
+    return prefix
+
+
 @triton.jit
 def _tile_indices(nv: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
@@ -78,14 +149,6 @@ def parallel_wall_attn_bwd_kernel_preprocess(
     tl.store(delta + i_v * N + i_n, b_delta)
 
 
-@triton.heuristics(
-    {
-        "USE_SINK_BIAS": lambda args: args["sink_bias"] is not None,
-        "USE_WINDOW": lambda args: args["W"] is not None,
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-        "USE_SCALAR_G": lambda args: args["g_scalar_cumsum"] is not None,
-    }
-)
 @triton.jit(do_not_specialize=["T"])
 def parallel_wall_attn_fwd_kernel(
     q,
@@ -104,20 +167,24 @@ def parallel_wall_attn_fwd_kernel(
     B: tl.constexpr,
     H: tl.constexpr,
     HQ: tl.constexpr,
-    G: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
-    BT: tl.constexpr,
-    BS: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    USE_SINK_BIAS: tl.constexpr,
-    USE_WINDOW: tl.constexpr,
-    IS_VARLEN: tl.constexpr,
-    USE_SCALAR_G: tl.constexpr,
 ):
-    i_v, i_t = _tile_indices(tl.cdiv(V, BV))
-    i_bh = tl.program_id(1).to(tl.int64)
+    USE_SINK_BIAS: tl.constexpr = sink_bias is not None
+    USE_SCALAR_G: tl.constexpr = g_scalar_cumsum is not None
+    USE_WINDOW: tl.constexpr = W is not None
+    IS_VARLEN: tl.constexpr = cu_seqlens is not None
+    G: tl.constexpr = HQ // H
+    BT: tl.constexpr = 32
+    BS: tl.constexpr = 32 if K <= 128 else 16
+    # Start long causal tiles first and interleave heads to limit the final wave.
+    pid = tl.program_id(0).to(tl.int64)
+    i_bh = pid % (B * HQ)
+    nv = tl.cdiv(V, BV)
+    i_v = (pid // (B * HQ)) % nv
+    i_t = tl.num_programs(0) // (B * HQ * nv) - 1 - pid // (B * HQ * nv)
     i_b, i_hq = i_bh // HQ, i_bh % HQ
     i_h = i_hq // G
 
@@ -137,7 +204,8 @@ def parallel_wall_attn_fwd_kernel(
     m_qk = m_q[:, None] & (o_d[None, :] < K)
     p_q = q + (bos * HQ + i_hq) * K + o_q[:, None] * (HQ * K) + o_d[None, :]
     p_o = o + (bos * HQ + i_hq) * V + o_q[:, None] * (HQ * V) + o_v[None, :]
-    p_lse = lse + bos * HQ + i_hq + o_q * HQ
+    if lse is not None:
+        p_lse = lse + bos * HQ + i_hq + o_q * HQ
 
     p_pq = g_cumsum + (bos * HQ + i_hq) * K + o_q[:, None] * (HQ * K) + o_d[None, :]
     o_r = i_t * BT + tl.arange(0, 1)
@@ -146,10 +214,9 @@ def parallel_wall_attn_fwd_kernel(
     b_q = tl.load(p_q, mask=m_qk, other=0.0)
     b_pq = tl.load(p_pq, mask=m_qk, other=0.0).to(tl.float32)
     b_R = tl.load(p_R, mask=(o_r[:, None] < T) & (o_d[None, :] < K), other=0.0).to(tl.float32)
-    # b_R is at i_t*BT; the same value is used in both off-diag and diag loops,
-    # since |b_pq - b_R| within a BT-chunk is bounded by BT*|g_max|*RCP_LN2.
-    # Off-diagonal: P_q - R <= 0 and R - P_k <= 0 -> exp2 <= 1 -> bf16 safe.
-    b_q_til = (b_q.to(tl.float32) * tl.exp2(b_pq - b_R)).to(b_q.dtype)
+    # Keep the FP32 query for the diagonal and cast once for earlier tiles.
+    q_scaled = b_q.to(tl.float32) * tl.exp2(b_pq - b_R)
+    b_q_til = q_scaled.to(b_q.dtype)
 
     b_o = tl.zeros([BT, BV], dtype=tl.float32)
     b_m = tl.full([BT], float("-inf"), dtype=tl.float32)
@@ -168,24 +235,24 @@ def parallel_wall_attn_fwd_kernel(
 
     b_R_t = tl.trans(b_R)
 
+    # Every key block strictly before the query tile is complete.
     for i_s in range(i_start, i_t * BT, BS):
         o_k = i_s + tl.arange(0, BS)
-        m_k = o_k < T
         p_k = k + (bos * H + i_h) * K + o_d[:, None] + o_k[None, :] * (H * K)
         p_v = v + (bos * H + i_h) * V + o_k[:, None] * (H * V) + o_v[None, :]
         p_pk = g_cumsum + (bos * HQ + i_hq) * K + o_d[:, None] + o_k[None, :] * (HQ * K)
 
-        b_k = tl.load(p_k, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0)
-        b_v = tl.load(p_v, mask=m_k[:, None] & (o_v[None, :] < V), other=0.0)
-        b_pk = tl.load(p_pk, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0).to(tl.float32)
+        b_k = tl.load(p_k, mask=(o_d[:, None] < K), other=0.0)
+        b_v = tl.load(p_v, mask=(o_v[None, :] < V), other=0.0)
+        b_pk = tl.load(p_pk, mask=(o_d[:, None] < K), other=0.0).to(tl.float32)
         b_k_til = (b_k.to(tl.float32) * tl.exp2(b_R_t - b_pk)).to(b_k.dtype)
         b_s = tl.dot(b_q_til, b_k_til) * scale * RCP_LN2
 
         if USE_SCALAR_G:
-            b_ck = tl.load(g_scalar_cumsum + (bos + o_k) * HQ + i_hq, mask=m_k, other=0).to(tl.float32)
+            b_ck = tl.load(g_scalar_cumsum + (bos + o_k) * HQ + i_hq).to(tl.float32)
             b_s += b_cq[:, None] - b_ck[None, :]
         if USE_WINDOW:
-            b_s = tl.where((o_q[:, None] - o_k[None, :] < W) & m_k[None, :], b_s, float("-inf"))
+            b_s = tl.where((o_q[:, None] - o_k[None, :] < W), b_s, float("-inf"))
 
         b_m, b_mp = tl.maximum(b_m, tl.max(b_s, 1)), b_m
         b_mw = tl.where(b_m == float("-inf"), 0.0, b_m)
@@ -193,34 +260,44 @@ def parallel_wall_attn_fwd_kernel(
         b_p = tl.exp2(b_s - b_mw[:, None])
         b_acc = b_acc * b_r + tl.sum(b_p, 1)
         b_o = b_o * b_r[:, None] + tl.dot(b_p.to(b_v.dtype), b_v)
-        b_mp = b_m
 
-    for i_s in range(i_t * BT, min((i_t + 1) * BT, T), BS):
+    for offset in tl.static_range(0, BT, BS):
+        i_s = i_t * BT + offset
         o_k = i_s + tl.arange(0, BS)
         m_k = o_k < T
         p_k = k + (bos * H + i_h) * K + o_d[:, None] + o_k[None, :] * (H * K)
         p_v = v + (bos * H + i_h) * V + o_k[:, None] * (H * V) + o_v[None, :]
         p_pk = g_cumsum + (bos * HQ + i_hq) * K + o_d[:, None] + o_k[None, :] * (HQ * K)
 
-        # Per-sub-block local reference to prevent exp2 overflow.
-        o_r = i_s + tl.arange(0, 1)
-        p_R_local = g_cumsum + (bos * HQ + i_hq) * K + o_r[:, None] * (HQ * K) + o_d[None, :]
-        b_R_local = tl.load(p_R_local, mask=(o_r[:, None] < T) & (o_d[None, :] < K), other=0.0).to(tl.float32)
-        b_R_local_bc = tl.broadcast_to(b_R_local, (BT, BK))
-        b_R_local_t = tl.trans(b_R_local)
+        if offset == 0:
+            b_R_local_t = b_R_t
+        else:
+            # Per-sub-block local reference to prevent exp2 overflow.
+            o_r = i_s + tl.arange(0, 1)
+            p_R_local = g_cumsum + (bos * HQ + i_hq) * K + o_r[:, None] * (HQ * K) + o_d[None, :]
+            b_R_local = tl.load(p_R_local, mask=(o_r[:, None] < T) & (o_d[None, :] < K), other=0.0).to(tl.float32)
+            b_R_local_bc = tl.broadcast_to(b_R_local, (BT, BK))
+            b_R_local_t = tl.trans(b_R_local)
 
         b_k = tl.load(p_k, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0)
         b_v = tl.load(p_v, mask=m_k[:, None] & (o_v[None, :] < V), other=0.0)
-        b_pk = tl.load(p_pk, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0).to(tl.float32)
+        if BT == BS:
+            # Query and key rows share the same per-query-head prefix.
+            b_pk = tl.trans(b_pq)
+        else:
+            b_pk = tl.load(p_pk, mask=(o_d[:, None] < K) & m_k[None, :], other=0.0).to(tl.float32)
 
         # k_til in local frame: exp2 bounded by BS positions <= 110 (fp32-safe with BK dot).
         b_exp_k = b_R_local_t - b_pk
         b_exp_k = tl.where(b_exp_k > 110.0, tl.zeros_like(b_exp_k) + 110.0, b_exp_k)
         b_k_til = b_k.to(tl.float32) * tl.exp2(b_exp_k)
 
-        # q_til in local frame; clamp exp for Q before sub-block (masked by causality).
-        b_exp_q = tl.minimum(b_pq - b_R_local_bc, tl.zeros([BT, BK], dtype=tl.float32))
-        b_q_til_local = b_q.to(tl.float32) * tl.exp2(b_exp_q)
+        if offset == 0:
+            b_q_til_local = q_scaled
+        else:
+            # q_til in local frame; clamp exp for Q before sub-block (masked by causality).
+            b_exp_q = tl.where(o_q[:, None] >= i_s, b_pq - b_R_local_bc, 0.0)
+            b_q_til_local = b_q.to(tl.float32) * tl.exp2(b_exp_q)
         b_s = tl.dot(b_q_til_local, b_k_til) * scale * RCP_LN2
 
         if USE_SCALAR_G:
@@ -238,17 +315,17 @@ def parallel_wall_attn_fwd_kernel(
         b_p = tl.exp2(b_s - b_mw[:, None])
         b_acc = b_acc * b_r + tl.sum(b_p, 1)
         b_o = b_o * b_r[:, None] + tl.dot(b_p.to(b_v.dtype), b_v)
-        b_mp = b_m
 
     if USE_SINK_BIAS:
         b_m = tl.where(b_m == float("-inf"), 0.0, b_m)
         b_acc += tl.exp2(b_sink_bias - b_m)
 
     b_o = b_o / b_acc[:, None]
-    b_m += tl.log2(b_acc)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_q[:, None] & (o_v[None, :] < V))
-    if i_v == 0:
-        tl.store(p_lse, b_m.to(p_lse.dtype.element_ty), mask=m_q)
+    if lse is not None:
+        if i_v == 0:
+            b_m += tl.log2(b_acc)
+            tl.store(p_lse, b_m.to(p_lse.dtype.element_ty), mask=m_q)
 
 
 @triton.heuristics(
@@ -400,7 +477,7 @@ def parallel_wall_attn_bwd_kernel_dq(
         b_k_til = b_k.to(tl.float32) * tl.exp2(b_exp_k)
 
         # q_til in local frame for computing scores.
-        b_q_til_local = b_q.to(tl.float32) * tl.exp2(b_pq - b_R_local_bc)
+        b_q_til_local = b_q.to(tl.float32) * tl.exp2(tl.where(o_q[:, None] >= i_s, b_pq - b_R_local_bc, 0.0))
         b_s = tl.dot(b_q_til_local, b_k_til) * scale * RCP_LN2
 
         if USE_SCALAR_G:
@@ -648,53 +725,42 @@ def parallel_wall_attn_fwd(
     g_scalar_cumsum: torch.Tensor | None = None,
     window_size: int | None = None,
     cu_seqlens: torch.LongTensor | None = None,
+    save_lse: bool = True,
 ):
-    if g_cumsum.dim() != 4 or g_cumsum.shape != (*q.shape[:-1], q.shape[-1]):
-        raise ValueError(f"`g_cumsum` must be [B, T, HQ, K] matching `q`; got {g_cumsum.shape} vs q {q.shape}")
-    if g_cumsum.stride(-1) != 1:
-        raise ValueError("`g_cumsum` must be contiguous in the last (K) dimension")
-    g_cumsum = g_cumsum.contiguous()
-
     B, T, H, K, V = *k.shape, v.shape[-1]
     HQ = q.shape[2]
-    G = HQ // H
     BK = max(16, triton.next_power_of_2(K))
     BV = min(64, max(16, triton.next_power_of_2(V)))
     NV = triton.cdiv(V, BV)
-    BT, BS = (64, 32) if BK <= 128 else (32, 16)
-    if cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    else:
-        chunk_indices = None
-    NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
-    o = torch.empty(B, T, HQ, V, dtype=v.dtype, device=q.device)
-    lse = torch.empty(B, T, HQ, dtype=torch.float, device=q.device)
-    parallel_wall_attn_fwd_kernel[(NV * NT, B * HQ)](
-        BT=BT,
-        BS=BS,
+    BT = 32
+    chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
+    NT = len(chunk_indices) if chunk_indices is not None else triton.cdiv(T, BT)
+    o = v.new_empty((B, T, HQ, V))
+    lse = q.new_empty((B, T, HQ), dtype=torch.float32) if save_lse else None
+    parallel_wall_attn_fwd_kernel[(NV * NT * B * HQ,)](
+        q,
+        k,
+        v,
+        o,
+        g_cumsum,
+        g_scalar_cumsum,
+        sink_bias,
+        lse,
+        scale,
+        cu_seqlens,
+        chunk_indices,
+        T,
+        window_size,
+        B,
+        H,
+        HQ,
+        K,
+        V,
+        BK,
+        BV,
         num_warps=4,
         num_stages=1,
-        q=q,
-        k=k,
-        v=v,
-        o=o,
-        g_cumsum=g_cumsum,
-        g_scalar_cumsum=g_scalar_cumsum,
-        sink_bias=sink_bias,
-        lse=lse,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        B=B,
-        T=T,
-        W=window_size,
-        H=H,
-        HQ=HQ,
-        G=G,
-        K=K,
-        V=V,
-        BK=BK,
-        BV=BV,
+        **_FWD_OPTIONS,
     )
     return o, lse
 
@@ -733,10 +799,6 @@ def parallel_wall_attn_bwd(
     window_size: int | None = None,
     cu_seqlens: torch.LongTensor | None = None,
 ):
-    if g_cumsum.dim() != 4 or g_cumsum.shape != (*q.shape[:-1], q.shape[-1]):
-        raise ValueError("`g_cumsum` must be [B, T, HQ, K] matching `q`")
-    g_cumsum = g_cumsum.contiguous()
-
     B, T, H, K, V = *k.shape, v.shape[-1]
     HQ = q.shape[2]
     G = HQ // H
@@ -744,11 +806,8 @@ def parallel_wall_attn_bwd(
     BV = min(64, max(triton.next_power_of_2(V), 16))
     NV = triton.cdiv(V, BV)
     BT, BS = (64, 32) if BK <= 64 else (32, 16)
-    if cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    else:
-        chunk_indices = None
-    NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
+    chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
+    NT = len(chunk_indices) if chunk_indices is not None else triton.cdiv(T, BT)
     grid = (NV * NT, B * HQ)
     extra = dict(BT=BT, BS=BS, num_warps=4, num_stages=1)
     delta = parallel_wall_attn_bwd_preprocess(o, do, BV)
@@ -836,7 +895,7 @@ def parallel_wall_attn_bwd(
         V=V,
         BK=BK,
         BV=BV,
-        DIAG_BF16=True,
+        DIAG_BF16=q.dtype == torch.bfloat16,
         **extra,
     )
     if NV > 1:
@@ -875,15 +934,7 @@ class WallParallelAttentionFunction(torch.autograd.Function):
     @input_guard
     @torch.amp.custom_fwd(device_type="musa")
     def forward(ctx, q, k, v, g, sink_bias, scale, window_size, cu_seqlens, g_scalar=None):
-        if q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or q.shape != g.shape:
-            raise ValueError("Expected [B,T,H,D] tensors with matching q and g")
-        if k.shape[:3] != v.shape[:3] or q.shape[:2] != k.shape[:2] or q.shape[-1] != k.shape[-1]:
-            raise ValueError("Incompatible query, key and value shapes")
-        if not v.shape[3] or not k.shape[2] or q.shape[2] % k.shape[2] or not 0 < k.shape[-1] <= 256:
-            raise ValueError("Expected HQ divisible by H and 1 <= K <= 256")
-        if cu_seqlens is not None and (cu_seqlens.ndim != 1 or cu_seqlens.dtype not in (torch.int32, torch.int64)):
-            raise ValueError("Expected an integer vector of cumulative lengths")
-        P = chunk_global_cumsum(g, cu_seqlens=cu_seqlens, scale=RCP_LN2)
+        P = _gate_prefix(g, cu_seqlens)
 
         if g_scalar is not None:
             c = chunk_global_cumsum(g_scalar, cu_seqlens=cu_seqlens, scale=RCP_LN2)
@@ -903,19 +954,17 @@ class WallParallelAttentionFunction(torch.autograd.Function):
             cu_seqlens=cu_seqlens,
         )
 
-        ctx.save_for_backward(q, k, v, o, P, lse, sink_bias_scaled, c if c is not None else torch.empty(0))
+        ctx.save_for_backward(q, k, v, o, P, lse, sink_bias_scaled, c)
         ctx.scale = scale
         ctx.window_size = window_size
         ctx.cu_seqlens = cu_seqlens
-        ctx.has_scalar_g = g_scalar is not None
         return o.to(q.dtype)
 
     @staticmethod
     @input_guard
     @torch.amp.custom_bwd(device_type="musa")
     def backward(ctx, do):
-        q, k, v, o, P, lse, sink_bias_scaled, c_or_empty = ctx.saved_tensors
-        c = c_or_empty if ctx.has_scalar_g else None
+        q, k, v, o, P, lse, sink_bias_scaled, c = ctx.saved_tensors
 
         dq, dk, dv, dP, dsink_bias, dc = parallel_wall_attn_bwd(
             q=q,
@@ -986,16 +1035,51 @@ def parallel_wall_attn(
     Returns:
         Attention output of shape ``[B, T, HQ, V]``.
     """
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or q.shape != g.shape:
+        raise ValueError("Expected [B,T,H,D] tensors with matching q and g")
+    if k.shape[:3] != v.shape[:3] or q.shape[:2] != k.shape[:2] or q.shape[-1] != k.shape[-1]:
+        raise ValueError("Incompatible query, key and value shapes")
+    if not v.shape[3] or not k.shape[2] or q.shape[2] % k.shape[2] or not 0 < k.shape[-1] <= 256:
+        raise ValueError("Expected HQ divisible by H and 1 <= K <= 256")
+    if cu_seqlens is not None and (
+        cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2 or cu_seqlens.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("Expected an integer vector of cumulative lengths")
+    if any(x is not None and x.device != q.device for x in (k, v, g, g_scalar, sink_bias, cu_seqlens)):
+        raise ValueError("Wall attention inputs must share a device")
+    if q.dtype != k.dtype:
+        raise ValueError("Query and key must have the same dtype")
     if window_size is not None and window_size <= 0:
         raise ValueError("Expected a positive window size")
-    if q.numel() == 0 and q.ndim == 4 and q.shape[-1] > 0:
-        return q.new_empty((*q.shape[:3], v.shape[-1])) + (q.sum() + k.sum() + v.sum() + g.sum()) * 0
     if scale is None:
-        scale = max(1, k.shape[-1]) ** -0.5
+        scale = k.shape[-1] ** -0.5
     if g_scalar is not None and g_scalar.shape != q.shape[:-1]:
         raise ValueError(f"`g_scalar` must be [B, T, HQ] matching q.shape[:-1]; got {g_scalar.shape}")
     if cu_seqlens is not None and q.shape[0] != 1:
         raise ValueError("`cu_seqlens` (varlen) requires batch size 1")
     if sink_bias is not None and sink_bias.shape != (q.shape[2],):
         raise ValueError(f"`sink_bias` must be [HQ]; got {sink_bias.shape}")
+    if q.numel() == 0:
+        zero = sum(x.sum() for x in (q, k, v, g, g_scalar, sink_bias) if x is not None) * 0
+        return q.new_empty((*q.shape[:3], v.shape[-1])) + zero.to(q.dtype)
+    if (
+        not torch.is_grad_enabled()
+        and cu_seqlens is None
+        and g_scalar is None
+        and sink_bias is None
+        and q.device.index == torch.musa.current_device()
+    ):
+        # Inference needs neither autograd context nor row log-normalizers.
+        prefix = _gate_prefix(g.contiguous(), None, inference=True)
+        output, _ = parallel_wall_attn_fwd(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            prefix,
+            None,
+            scale,
+            window_size=window_size,
+            save_lse=False,
+        )
+        return output.to(q.dtype)
     return WallParallelAttentionFunction.apply(q, k, v, g, sink_bias, scale, window_size, cu_seqlens, g_scalar)
