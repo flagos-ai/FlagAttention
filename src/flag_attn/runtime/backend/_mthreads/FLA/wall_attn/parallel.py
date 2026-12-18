@@ -85,24 +85,15 @@ def _wall_prefix_kernel(G, Sums, P, T, D: tl.constexpr, NT, BT: tl.constexpr, BD
     mask = (t[:, None] < T) & (d[None, :] < D)
     x = tl.load(G + offsets, mask, 0.0).to(tl.float32)
     prefix = tl.cumsum(x, 0)
-    if Sums is not None:
+    if NS > 1:
         # Add only preceding segments from this sequence.
         s = tl.arange(0, NS)
         partial = tl.load(Sums + (b * NT + s[:, None]) * D + d[None, :], (s[:, None] < segment) & (d[None, :] < D), 0.0)
         prefix += tl.sum(partial, 0)[None, :]
-    elif NS > 1:
-        # Recompute small carries to avoid a separate launch and a scratch tensor.
-        carry = tl.zeros([BD], tl.float32)
-        for i in range(segment):
-            row = i * BT + tl.arange(0, BT)
-            prev = (b * T + row[:, None]) * D + d[None, :]
-            block = tl.load(G + prev, d[None, :] < D, 0.0)
-            carry += tl.sum(block.to(tl.float32), 0)
-        prefix += carry[None, :]
     tl.store(P + offsets, prefix * 1.4426950408889634, mask)
 
 
-def _gate_prefix(g, cu_seqlens, *, inference=False):
+def _gate_prefix(g, cu_seqlens):
     b, t, h, k = g.shape
     d = h * k
     bt = 128
@@ -112,8 +103,7 @@ def _gate_prefix(g, cu_seqlens, *, inference=False):
         return chunk_global_cumsum(g, cu_seqlens=cu_seqlens, scale=RCP_LN2)
     prefix = torch.empty_like(g, dtype=torch.float32)
     sums = None
-    # Bound redundant reads to 16 preceding segments on average.
-    if nt > 1 and (not inference or nt - 1 > 32):
+    if nt > 1:
         sums = g.new_empty((b, nt, d), dtype=torch.float32)
         _wall_segment_sums[(triton.cdiv(d, 32), nt, b)](g, sums, t, d, nt, bt, 32, num_warps=4)
     _wall_prefix_kernel[(triton.cdiv(d, 16), nt, b)](
@@ -149,6 +139,14 @@ def parallel_wall_attn_bwd_kernel_preprocess(
     tl.store(delta + i_v * N + i_n, b_delta)
 
 
+@triton.heuristics(
+    {
+        "USE_SINK_BIAS": lambda args: args["sink_bias"] is not None,
+        "USE_WINDOW": lambda args: args["W"] is not None,
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+        "USE_SCALAR_G": lambda args: args["g_scalar_cumsum"] is not None,
+    }
+)
 @triton.jit(do_not_specialize=["T"])
 def parallel_wall_attn_fwd_kernel(
     q,
@@ -167,18 +165,18 @@ def parallel_wall_attn_fwd_kernel(
     B: tl.constexpr,
     H: tl.constexpr,
     HQ: tl.constexpr,
+    G: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
+    BT: tl.constexpr,
+    BS: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    USE_SINK_BIAS: tl.constexpr,
+    USE_WINDOW: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    USE_SCALAR_G: tl.constexpr,
 ):
-    USE_SINK_BIAS: tl.constexpr = sink_bias is not None
-    USE_SCALAR_G: tl.constexpr = g_scalar_cumsum is not None
-    USE_WINDOW: tl.constexpr = W is not None
-    IS_VARLEN: tl.constexpr = cu_seqlens is not None
-    G: tl.constexpr = HQ // H
-    BT: tl.constexpr = 32
-    BS: tl.constexpr = 32 if K <= 128 else 16
     # Start long causal tiles first and interleave heads to limit the final wave.
     pid = tl.program_id(0).to(tl.int64)
     i_bh = pid % (B * HQ)
@@ -204,8 +202,7 @@ def parallel_wall_attn_fwd_kernel(
     m_qk = m_q[:, None] & (o_d[None, :] < K)
     p_q = q + (bos * HQ + i_hq) * K + o_q[:, None] * (HQ * K) + o_d[None, :]
     p_o = o + (bos * HQ + i_hq) * V + o_q[:, None] * (HQ * V) + o_v[None, :]
-    if lse is not None:
-        p_lse = lse + bos * HQ + i_hq + o_q * HQ
+    p_lse = lse + bos * HQ + i_hq + o_q * HQ
 
     p_pq = g_cumsum + (bos * HQ + i_hq) * K + o_q[:, None] * (HQ * K) + o_d[None, :]
     o_r = i_t * BT + tl.arange(0, 1)
@@ -321,11 +318,10 @@ def parallel_wall_attn_fwd_kernel(
         b_acc += tl.exp2(b_sink_bias - b_m)
 
     b_o = b_o / b_acc[:, None]
+    b_m += tl.log2(b_acc)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_q[:, None] & (o_v[None, :] < V))
-    if lse is not None:
-        if i_v == 0:
-            b_m += tl.log2(b_acc)
-            tl.store(p_lse, b_m.to(p_lse.dtype.element_ty), mask=m_q)
+    if i_v == 0:
+        tl.store(p_lse, b_m.to(p_lse.dtype.element_ty), mask=m_q)
 
 
 @triton.heuristics(
@@ -725,42 +721,45 @@ def parallel_wall_attn_fwd(
     g_scalar_cumsum: torch.Tensor | None = None,
     window_size: int | None = None,
     cu_seqlens: torch.LongTensor | None = None,
-    save_lse: bool = True,
 ):
     B, T, H, K, V = *k.shape, v.shape[-1]
     HQ = q.shape[2]
+    G = HQ // H
     BK = max(16, triton.next_power_of_2(K))
     BV = min(64, max(16, triton.next_power_of_2(V)))
     NV = triton.cdiv(V, BV)
-    BT = 32
+    BT, BS = (32, 32) if BK <= 128 else (32, 16)
     chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     NT = len(chunk_indices) if chunk_indices is not None else triton.cdiv(T, BT)
-    o = v.new_empty((B, T, HQ, V))
-    lse = q.new_empty((B, T, HQ), dtype=torch.float32) if save_lse else None
+    o = torch.empty(B, T, HQ, V, dtype=v.dtype, device=q.device)
+    lse = torch.empty(B, T, HQ, dtype=torch.float, device=q.device)
     parallel_wall_attn_fwd_kernel[(NV * NT * B * HQ,)](
-        q,
-        k,
-        v,
-        o,
-        g_cumsum,
-        g_scalar_cumsum,
-        sink_bias,
-        lse,
-        scale,
-        cu_seqlens,
-        chunk_indices,
-        T,
-        window_size,
-        B,
-        H,
-        HQ,
-        K,
-        V,
-        BK,
-        BV,
+        BT=BT,
+        BS=BS,
         num_warps=4,
         num_stages=1,
         **_FWD_OPTIONS,
+        q=q,
+        k=k,
+        v=v,
+        o=o,
+        g_cumsum=g_cumsum,
+        g_scalar_cumsum=g_scalar_cumsum,
+        sink_bias=sink_bias,
+        lse=lse,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        B=B,
+        T=T,
+        W=window_size,
+        H=H,
+        HQ=HQ,
+        G=G,
+        K=K,
+        V=V,
+        BK=BK,
+        BV=BV,
     )
     return o, lse
 
@@ -1062,24 +1061,4 @@ def parallel_wall_attn(
     if q.numel() == 0:
         zero = sum(x.sum() for x in (q, k, v, g, g_scalar, sink_bias) if x is not None) * 0
         return q.new_empty((*q.shape[:3], v.shape[-1])) + zero.to(q.dtype)
-    if (
-        not torch.is_grad_enabled()
-        and cu_seqlens is None
-        and g_scalar is None
-        and sink_bias is None
-        and q.device.index == torch.musa.current_device()
-    ):
-        # Inference needs neither autograd context nor row log-normalizers.
-        prefix = _gate_prefix(g.contiguous(), None, inference=True)
-        output, _ = parallel_wall_attn_fwd(
-            q.contiguous(),
-            k.contiguous(),
-            v.contiguous(),
-            prefix,
-            None,
-            scale,
-            window_size=window_size,
-            save_lse=False,
-        )
-        return output.to(q.dtype)
     return WallParallelAttentionFunction.apply(q, k, v, g, sink_bias, scale, window_size, cu_seqlens, g_scalar)
