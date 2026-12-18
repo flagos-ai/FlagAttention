@@ -33,6 +33,12 @@ error = _Error()
 
 
 _OPERATOR_EXPORTS = {
+    "infllmv2_attention": (".infllmv2.operator", "infllmv2_attention"),
+    "infllmv2_decode": (".infllmv2.operator", "infllmv2_decode"),
+    "infllmv2_dense_packed": (".infllmv2.operator", "_dense_packed"),
+    "infllmv2_sparse_attention": (".infllmv2.forward", "sparse_attention"),
+    "infllmv2_stage1": (".infllmv2.forward", "stage1"),
+    "infllmv2_select_blocks": (".infllmv2.forward", "select_blocks"),
     "parallel_parallax": (".FLA.parallax.parallel", "parallel_parallax"),
     "parallax_decode": (".FLA.parallax.decode", "parallax_decode"),
     "parallax_attn_with_kvcache": (".FLA.parallax.decode", "parallax_attn_with_kvcache"),
