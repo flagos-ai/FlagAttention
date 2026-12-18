@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from benchmark import test_minimax_sparse_attention_benchmark as benchmark
+from benchmark import test_minimax_m3_sparse_attn as benchmark
 
 
 class _PlatformWithRocm:

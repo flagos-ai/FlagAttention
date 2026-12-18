@@ -5,6 +5,13 @@ import pytest
 import torch
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "op_timeout(seconds): specify timeout in seconds for this operator test",
+    )
+
+
 @pytest.fixture(scope="session", autouse=True)
 def full_precision_references():
     """Keep FP32 reference matmuls in FP32, including on TF32-default builds."""

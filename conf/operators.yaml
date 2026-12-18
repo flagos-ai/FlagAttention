@@ -99,7 +99,7 @@ ops:
       - alpha: 'unreleased'
     tests:
       - tests/flag_attn/test_gated_delta_rule.py
-    benchmark: benchmark/test_gated_delta_rule_benchmark.py
+    benchmark: benchmark/test_chunk_gated_delta_rule.py
   - id: chunk_gdn2
     description: Verify chunked GDN2 recurrence and state continuation through the public API.
     for:
@@ -281,7 +281,7 @@ ops:
       - tests/flag_attn/test_minimax_sparse_attention.py::test_decode_topk_k16_bf16
       - tests/flag_attn/test_minimax_sparse_attention.py::test_decode_topk_identity_out_and_score_out_bf16
       - tests/flag_attn/test_minimax_sparse_attention.py::test_decode_fp8
-    benchmark: benchmark/test_minimax_sparse_attention_benchmark.py
+    benchmark: benchmark/test_minimax_m3_sparse_attn.py
   - id: parallel_moba
     description: Run variable-length parallel MoBA attention.
     for:
