@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 
 from flag_attn.forgetting.launch import record_launch
-from flag_attn.forgetting.naive import get_fwd_config
+from flag_attn.forgetting.parallel import get_fwd_config
 
 
 def maybe_contiguous(x):
@@ -334,7 +334,8 @@ def _fwd_kernel(
         if BLOCK_M > 1:
             s = tl.dot(q, k, input_precision="ieee") * qk_scale
         else:
-            s = tl.sum((q.T * k).to(tl.float32), axis=0, keep_dims=True) * qk_scale
+            qk = q.T.to(tl.float32) * k.to(tl.float32)
+            s = tl.sum(qk, axis=0, keep_dims=True) * qk_scale
         decay_bias = log_lambda_out[:, None] - log_lambda_in[None, :]
         if PIPELINED:
             s = tl.fma(decay_bias, log2e, s)

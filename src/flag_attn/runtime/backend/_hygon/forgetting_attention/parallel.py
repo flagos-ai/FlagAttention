@@ -150,6 +150,10 @@ class ForgettingAttention(torch.autograd.Function):
             else:
                 BLOCK_N, num_stages, num_warps = get_decode_config(N)
                 BLOCK_M = 1
+            # ACP decisions follow the public 128-query grouping and key
+            # blocks independently of the smaller Hygon compute tiles.
+            ACP_BLOCK_M = 1 if M == 1 else 128
+            ACP_BLOCK_N = 16 if M == 1 else (64 if D <= 64 else 128)
 
             divisible_m = M % BLOCK_M == 0
             divisible_n = N % BLOCK_N == 0
@@ -206,6 +210,7 @@ class ForgettingAttention(torch.autograd.Function):
                         stride_threshold_z, stride_threshold_h,
                         B, H, M, N, P_SEQ,
                         BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+                        ACP_BLOCK_M=ACP_BLOCK_M, ACP_BLOCK_N=ACP_BLOCK_N,
                         DIVISIBLE_N=divisible_n,
                         SCALAR_THRESHOLD=scalar_threshold,
                         num_warps=search_num_warps,
@@ -221,6 +226,7 @@ class ForgettingAttention(torch.autograd.Function):
                         stride_threshold_z, stride_threshold_h,
                         B, H, M, N, P_SEQ,
                         BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+                        ACP_BLOCK_M=ACP_BLOCK_M, ACP_BLOCK_N=ACP_BLOCK_N,
                         DIVISIBLE_M=divisible_m, DIVISIBLE_N=divisible_n,
                         SCALAR_THRESHOLD=scalar_threshold,
                         num_warps=search_num_warps,
@@ -253,6 +259,7 @@ class ForgettingAttention(torch.autograd.Function):
                 *o.stride(),
                 B, H, M, N, P_SEQ, num_groups,
                 BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_DMODEL=padded_dim,
+                ACP_BLOCK_M=ACP_BLOCK_M, ACP_BLOCK_N=ACP_BLOCK_N,
                 D_HEAD=D, DIVISIBLE_D=(D == padded_dim),
                 IS_CAUSAL=causal, LARGER_M=larger_m, HAS_SEQ_START=has_seq_start,
                 IS_ADAPTIVE=adaptive_threshold is not None, SCALAR_THRESHOLD=scalar_threshold,
@@ -389,6 +396,7 @@ def _fwd_kernel(
     Z, H, M, N, P_SEQ,
     num_groups,
     BLOCK_M: tl.constexpr, BLOCK_DMODEL: tl.constexpr, BLOCK_N: tl.constexpr, D_HEAD: tl.constexpr,
+    ACP_BLOCK_M: tl.constexpr, ACP_BLOCK_N: tl.constexpr,
     IS_CAUSAL: tl.constexpr, LARGER_M: tl.constexpr, HAS_SEQ_START: tl.constexpr,
     IS_ADAPTIVE: tl.constexpr, FUSE_START_INDEX: tl.constexpr,
     FUSE_BINARY_START_INDEX: tl.constexpr,
@@ -462,17 +470,16 @@ def _fwd_kernel(
     if IS_ADAPTIVE:
         if FUSE_START_INDEX:
             threshold = _load_threshold(THRESHOLD, off_z, off_h, stride_threshold_z, stride_threshold_h, SCALAR_THRESHOLD)
+            anchor_m = (start_m * BLOCK_M // ACP_BLOCK_M) * ACP_BLOCK_M
             log_lambda_out_start = tl.load(
-                LOG_LAMBDA + (P_SEQ + start_m * BLOCK_M) * stride_log_lambda_n
+                LOG_LAMBDA + (P_SEQ + anchor_m) * stride_log_lambda_n
             )
             if FUSE_BINARY_START_INDEX:
                 left = tl.full((), 0, tl.int32)
-                right = tl.cdiv(N, BLOCK_N) - 1
+                right = tl.cdiv(N, ACP_BLOCK_N) - 1
                 while left < right:
                     mid = (left + right) // 2
-                    offset_n = mid * BLOCK_N + BLOCK_N - 1
-                    if not DIVISIBLE_N:
-                        offset_n = tl.minimum(N - 1, offset_n)
+                    offset_n = tl.minimum(N - 1, mid * ACP_BLOCK_N + ACP_BLOCK_N - 1)
                     log_lambda_in_start = tl.load(
                         LOG_LAMBDA + offset_n * stride_log_lambda_n
                     )
@@ -481,19 +488,15 @@ def _fwd_kernel(
                         left = mid + 1
                     else:
                         right = mid
-                start_index = left * BLOCK_N
+                start_index = left * ACP_BLOCK_N
             else:
                 start_index = 0
-                offset_n = start_index + BLOCK_N - 1
-                if not DIVISIBLE_N:
-                    offset_n = tl.minimum(N - 1, offset_n)
+                offset_n = tl.minimum(N - 1, start_index + ACP_BLOCK_N - 1)
                 log_lambda_in_start = tl.load(LOG_LAMBDA + offset_n * stride_log_lambda_n)
                 decay = log_lambda_out_start - log_lambda_in_start
                 while decay < threshold:
-                    start_index += BLOCK_N
-                    offset_n = start_index + BLOCK_N - 1
-                    if not DIVISIBLE_N:
-                        offset_n = tl.minimum(N - 1, offset_n)
+                    start_index += ACP_BLOCK_N
+                    offset_n = tl.minimum(N - 1, start_index + ACP_BLOCK_N - 1)
                     log_lambda_in_start = tl.load(LOG_LAMBDA + offset_n * stride_log_lambda_n)
                     decay = log_lambda_out_start - log_lambda_in_start
         else:
@@ -532,12 +535,15 @@ def _fwd_kernel(
         if BLOCK_M > 1:
             s = tl.dot(q, k, input_precision="ieee") * qk_scale
         else:
-            s = tl.sum((q.T * k).to(tl.float32), axis=0, keep_dims=True) * qk_scale
+            s = tl.sum(q.T.to(tl.float32) * k.to(tl.float32), axis=0, keep_dims=True) * qk_scale
         decay_bias = log_lambda_out[:, None] - log_lambda_in[None, :]
         s += decay_bias * log2e
 
         if not DIVISIBLE_N:
             s = tl.where(mask_n[None, :], s, float("-inf"))
+        if IS_ADAPTIVE and ACP_BLOCK_N < BLOCK_N:
+            # A finer ACP boundary can lie inside a compute tile.
+            s = tl.where(offs_n[None, :] >= start_index, s, float("-inf"))
         if IS_CAUSAL:
             causal_mask = (P_SEQ + offs_m[:, None]) >= offs_n[None, :]
             s = tl.where(causal_mask, s, float("-inf"))
@@ -602,6 +608,7 @@ def _find_start_index_kernel(
     Z, H, M, N, P_SEQ,
     SCALAR_THRESHOLD: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    ACP_BLOCK_M: tl.constexpr, ACP_BLOCK_N: tl.constexpr,
     DIVISIBLE_M: tl.constexpr, DIVISIBLE_N: tl.constexpr,
 ):
     off_h = tl.program_id(0)
@@ -611,7 +618,6 @@ def _find_start_index_kernel(
     START_INDEX += off_z * stride_start_index_z + off_h * stride_start_index_h
     start_index = 0
 
-    log_lambda_out_ptr = LOG_LAMBDA + P_SEQ * stride_log_lambda_n
     start_index_ptr = START_INDEX
 
 
@@ -619,26 +625,22 @@ def _find_start_index_kernel(
     for start_m in range(0, M, BLOCK_M):
         start_m = tl.multiple_of(start_m, BLOCK_M)
 
-        log_lambda_out = tl.load(log_lambda_out_ptr)
+        anchor_m = (start_m // ACP_BLOCK_M) * ACP_BLOCK_M
+        log_lambda_out = tl.load(LOG_LAMBDA + (P_SEQ + anchor_m) * stride_log_lambda_n)
 
-        offset_n = start_index + BLOCK_N - 1
-        if not DIVISIBLE_N:
-            offset_n = tl.minimum(N - 1, offset_n)
+        offset_n = tl.minimum(N - 1, start_index + ACP_BLOCK_N - 1)
         log_lambda_in = tl.load(LOG_LAMBDA + offset_n * stride_log_lambda_n)
         decay = log_lambda_out - log_lambda_in
 
         while decay < threshold:
-            start_index += BLOCK_N
+            start_index += ACP_BLOCK_N
 
-            offset_n = start_index + BLOCK_N - 1
-            if not DIVISIBLE_N:
-                offset_n = tl.minimum(N - 1, offset_n)
+            offset_n = tl.minimum(N - 1, start_index + ACP_BLOCK_N - 1)
             log_lambda_in = tl.load(LOG_LAMBDA + offset_n * stride_log_lambda_n)
             decay = log_lambda_out - log_lambda_in
 
         tl.store(start_index_ptr, start_index.to(START_INDEX.dtype.element_ty))
         start_index_ptr += stride_start_index_mb
-        log_lambda_out_ptr += stride_log_lambda_n * BLOCK_M
 
 
 @triton.jit
@@ -652,6 +654,7 @@ def _find_start_index_parallel_kernel(
     Z, H, M, N, P_SEQ,
     SCALAR_THRESHOLD: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    ACP_BLOCK_M: tl.constexpr, ACP_BLOCK_N: tl.constexpr,
     DIVISIBLE_N: tl.constexpr,
 ):
     # One CTA computes one query tile's first BLOCK_N-aligned threshold
@@ -664,19 +667,17 @@ def _find_start_index_parallel_kernel(
     LOG_LAMBDA += off_z * stride_log_lambda_z + off_h * stride_log_lambda_h
     START_INDEX += off_z * stride_start_index_z + off_h * stride_start_index_h
 
-    start_m = block_m * BLOCK_M
+    start_m = (block_m * BLOCK_M // ACP_BLOCK_M) * ACP_BLOCK_M
     log_lambda_out = tl.load(
         LOG_LAMBDA + (P_SEQ + start_m) * stride_log_lambda_n
     )
     threshold = _load_threshold(THRESHOLD, off_z, off_h, stride_threshold_z, stride_threshold_h, SCALAR_THRESHOLD)
 
     left = tl.full((), 0, tl.int32)
-    right = tl.cdiv(N, BLOCK_N) - 1
+    right = tl.cdiv(N, ACP_BLOCK_N) - 1
     while left < right:
         mid = (left + right) // 2
-        offset_n = mid * BLOCK_N + BLOCK_N - 1
-        if not DIVISIBLE_N:
-            offset_n = tl.minimum(N - 1, offset_n)
+        offset_n = tl.minimum(N - 1, mid * ACP_BLOCK_N + ACP_BLOCK_N - 1)
         log_lambda_in = tl.load(LOG_LAMBDA + offset_n * stride_log_lambda_n)
         decay = log_lambda_out - log_lambda_in
         if decay < threshold:
@@ -684,7 +685,7 @@ def _find_start_index_parallel_kernel(
         else:
             right = mid
 
-    start_index = left * BLOCK_N
+    start_index = left * ACP_BLOCK_N
     start_index_ptr = (
         START_INDEX + block_m * stride_start_index_mb
     )

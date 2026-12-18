@@ -35,6 +35,7 @@ def _fwd_kernel(
     Z, H, M, N, P_SEQ,
     num_groups,
     BLOCK_M: tl.constexpr, BLOCK_DMODEL: tl.constexpr, BLOCK_N: tl.constexpr, REAL_D: tl.constexpr,
+    ACP_BLOCK_M: tl.constexpr, ACP_BLOCK_N: tl.constexpr,
     IS_CAUSAL: tl.constexpr, LARGER_M: tl.constexpr, HAS_SEQ_START: tl.constexpr,
     HEAD_MINOR: tl.constexpr, IS_ADAPTIVE: tl.constexpr, Q_TILES: tl.constexpr, K_TILES: tl.constexpr,
     DIVISIBLE_M: tl.constexpr, DIVISIBLE_N: tl.constexpr,
@@ -98,17 +99,19 @@ def _fwd_kernel(
     if K_TILES:
         # The serial ACP cursor never rewinds: use the smallest anchor seen so far.
         query_tiles = tl.arange(0, Q_TILES)
+        anchor_group = start_m * BLOCK_M // ACP_BLOCK_M
         anchors = tl.load(
-            LOG_LAMBDA + (P_SEQ + query_tiles * BLOCK_M) * stride_log_lambda_n,
-            mask=query_tiles <= start_m, other=float("inf"),
+            LOG_LAMBDA + (P_SEQ + query_tiles * ACP_BLOCK_M) * stride_log_lambda_n,
+            mask=query_tiles <= anchor_group, other=float("inf"),
         )
         anchor = tl.min(tl.where(anchors == anchors, anchors, float("inf")), 0)
         key_tiles = tl.arange(0, K_TILES)
-        ends = tl.minimum((key_tiles + 1) * BLOCK_N, N) - 1
+        ends = tl.minimum((key_tiles + 1) * ACP_BLOCK_N, N) - 1
         end_values = tl.load(LOG_LAMBDA + ends * stride_log_lambda_n)
         skipped = anchor - end_values < threshold
         first = tl.min(tl.where(skipped, K_TILES, key_tiles), 0)
-        lo = tl.maximum(lo, first * BLOCK_N)
+        start_index = first * ACP_BLOCK_N
+        lo = tl.maximum(lo, start_index)
     elif IS_ADAPTIVE:
         START_INDEX += off_z * stride_start_index_z + off_h * stride_start_index_h + start_m * stride_start_index_mb
         start_index = tl.load(START_INDEX)
@@ -136,12 +139,14 @@ def _fwd_kernel(
         if BLOCK_M > 1:
             s = tl.dot(q, k, input_precision="ieee") * qk_scale
         else:
-            s = tl.sum((q.T * k).to(tl.float32), axis=0, keep_dims=True) * qk_scale
+            s = tl.sum(q.T.to(tl.float32) * k.to(tl.float32), axis=0, keep_dims=True) * qk_scale
         decay_bias = log_lambda_out[:, None] - log_lambda_in[None, :]
         s += decay_bias * log2e
 
         if not DIVISIBLE_N:
             s = tl.where(mask_n[None, :], s, float("-inf"))
+        if IS_ADAPTIVE and ACP_BLOCK_N < BLOCK_N:
+            s = tl.where(offs_n[None, :] >= start_index, s, float("-inf"))
         if IS_CAUSAL:
             causal_mask = (P_SEQ + offs_m[:, None]) >= offs_n[None, :]
             s = tl.where(causal_mask, s, float("-inf"))
@@ -187,6 +192,7 @@ def _find_start_index_kernel(
     stride_start_index_z, stride_start_index_h, stride_start_index_mb,
     Z, H, M, N, P_SEQ,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    ACP_BLOCK_M: tl.constexpr, ACP_BLOCK_N: tl.constexpr,
     DIVISIBLE_M: tl.constexpr, DIVISIBLE_N: tl.constexpr,
 ):
     off_h = tl.program_id(0)
@@ -196,33 +202,28 @@ def _find_start_index_kernel(
     START_INDEX += off_z * stride_start_index_z + off_h * stride_start_index_h
     start_index = 0
 
-    log_lambda_out_ptr = LOG_LAMBDA + P_SEQ * stride_log_lambda_n
     start_index_ptr = START_INDEX
 
     threshold = THRESHOLD
     for start_m in range(0, M, BLOCK_M):
         start_m = tl.multiple_of(start_m, BLOCK_M)
 
-        log_lambda_out = tl.load(log_lambda_out_ptr)
+        anchor_m = (start_m // ACP_BLOCK_M) * ACP_BLOCK_M
+        log_lambda_out = tl.load(LOG_LAMBDA + (P_SEQ + anchor_m) * stride_log_lambda_n)
 
-        offset_n = start_index + BLOCK_N - 1
-        if not DIVISIBLE_N:
-            offset_n = tl.minimum(N - 1, offset_n)
+        offset_n = tl.minimum(N - 1, start_index + ACP_BLOCK_N - 1)
         log_lambda_in = tl.load(LOG_LAMBDA + offset_n * stride_log_lambda_n)
         decay = log_lambda_out - log_lambda_in
 
         while decay < threshold:
-            start_index += BLOCK_N
+            start_index += ACP_BLOCK_N
 
-            offset_n = start_index + BLOCK_N - 1
-            if not DIVISIBLE_N:
-                offset_n = tl.minimum(N - 1, offset_n)
+            offset_n = tl.minimum(N - 1, start_index + ACP_BLOCK_N - 1)
             log_lambda_in = tl.load(LOG_LAMBDA + offset_n * stride_log_lambda_n)
             decay = log_lambda_out - log_lambda_in
 
         tl.store(start_index_ptr, start_index.to(START_INDEX.dtype.element_ty))
         start_index_ptr += stride_start_index_mb
-        log_lambda_out_ptr += stride_log_lambda_n * BLOCK_M
 
 
 def get_fwd_config(B, H, M, N, D, causal):
@@ -273,6 +274,8 @@ def parallel_forgetting_attn(
         raise NotImplementedError("adaptive_threshold must be None or a finite nonpositive scalar")
     block_d = triton.next_power_of_2(d)
     bm, bn, num_stages, num_warps = get_fwd_config(b, h, m, n, d, True)
+    acp_bm = 1 if m == 1 else 128
+    acp_bn = 16 if m == 1 else (64 if d <= 64 else 128)
     with torch.cuda.device(q.device):
         query_tiles = triton.cdiv(m, bm)
         key_tiles = triton.cdiv(n, bn)
@@ -287,6 +290,7 @@ def parallel_forgetting_attn(
             _find_start_index_kernel[(h, b)](
                 prefix, starts, float(adaptive_threshold), *prefix.stride(), *start_strides,
                 b, h, m, n, n - m, BLOCK_M=bm, BLOCK_N=bn,
+                ACP_BLOCK_M=acp_bm, ACP_BLOCK_N=acp_bn,
                 DIVISIBLE_M=m % bm == 0, DIVISIBLE_N=n % bn == 0, num_warps=1,
             )
         out = torch.empty((b, h, m, d), device=q.device, dtype=q.dtype)
@@ -297,10 +301,11 @@ def parallel_forgetting_attn(
             *q.stride(), *k.stride(), *v.stride(), *prefix.stride(), *start_strides, *out.stride(),
             b, h, m, n, n - m, h // hk,
             BLOCK_M=bm, BLOCK_N=bn, BLOCK_DMODEL=block_d, REAL_D=d,
+            ACP_BLOCK_M=acp_bm, ACP_BLOCK_N=acp_bn,
             IS_CAUSAL=True, LARGER_M=False, HAS_SEQ_START=False,
             HEAD_MINOR=head_minor, IS_ADAPTIVE=adaptive_threshold is not None,
-            Q_TILES=triton.next_power_of_2(query_tiles) if fused_acp else 0,
-            K_TILES=triton.next_power_of_2(key_tiles) if fused_acp else 0,
+            Q_TILES=triton.next_power_of_2(triton.cdiv(m, acp_bm)) if fused_acp else 0,
+            K_TILES=triton.next_power_of_2(triton.cdiv(n, acp_bn)) if fused_acp else 0,
             DIVISIBLE_M=m % bm == 0, DIVISIBLE_N=n % bn == 0,
             num_warps=num_warps, num_stages=num_stages,
         )

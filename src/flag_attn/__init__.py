@@ -42,7 +42,6 @@ _OPERATOR_EXPORTS = {
     "parallel_forgetting_attn": ("forgetting.parallel", "parallel_forgetting_attn", None),
     "prepare_forgetting_attention": ("forgetting.parallel", "prepare", None),
     "capture_forgetting_attention": ("forgetting.launch", "capture", None),
-    "naive_forgetting_attention": ("forgetting.naive", "forgetting_attention", None),
     "log_linear_attn": ("FLA.log_linear_attn.chunk_tle",),
     "diffkv_attention": ("diffkv.api",),
     "hy3_attention": ("hpc_ops_attention", "hy3_attention", None),
