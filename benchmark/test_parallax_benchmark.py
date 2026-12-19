@@ -696,7 +696,13 @@ def _run_phase_table(
     not test_backend.supports_operator("parallel_parallax"),
     reason=test_backend.skip_reason("parallel_parallax"),
 )
-def test_perf_parallel_parallax(record_property, monkeypatch) -> None:
+def test_perf_parallel_parallax(record_property, monkeypatch, pytestconfig) -> None:
+    # The NV baseline covers forward and decode only. Never compare a
+    # combined forward/backward measurement against a forward-only latency.
+    run_fwd_bwd = (
+        test_backend.runtime.device.vendor_name != "ascend"
+        and not pytestconfig.getoption("--base-data")
+    )
     if "TRITON_F32_DEFAULT" not in os.environ:
         monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     torch.manual_seed(42)
@@ -723,7 +729,7 @@ def test_perf_parallel_parallax(record_property, monkeypatch) -> None:
         print("timing = CUDA Event batch elapsed time / calls per sample; latency values are milliseconds")
     if FLA_IMPORT_ERROR is None:
         print("baseline = FLA; speedup = FLA latency / FlagAttention latency; >1 means FlagAttention is faster")
-    if test_backend.runtime.device.vendor_name != "ascend":
+    if run_fwd_bwd:
         print("fwd+bwd = forward + backward; all providers use their public API")
 
     _run_phase_table(
@@ -734,7 +740,7 @@ def test_perf_parallel_parallax(record_property, monkeypatch) -> None:
         record_property=record_property,
     )
 
-    if test_backend.runtime.device.vendor_name != "ascend":
+    if run_fwd_bwd:
         _run_phase_table(
             phase="fwd_bwd",
             title="[Forward + Backward]",
