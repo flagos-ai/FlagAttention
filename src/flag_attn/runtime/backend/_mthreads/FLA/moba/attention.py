@@ -406,6 +406,8 @@ def _triton_varlen_forward(
     max_seqlen_k,
     softmax_scale,
     causal,
+    *,
+    key_tile=None,
 ):
     total_q, num_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
@@ -416,6 +418,8 @@ def _triton_varlen_forward(
     out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
     lse = torch.empty((num_heads, total_q), device=q.device, dtype=torch.float32)
     block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim, q.device)
+    if key_tile is not None:
+        block_n = key_tile
     num_blocks = cdiv(max_seqlen_q, block_m)
     grid = (num_blocks * num_sequences * num_heads,)
     _varlen_attn_fwd_kernel[grid](
