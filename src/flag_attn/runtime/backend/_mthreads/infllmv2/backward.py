@@ -5,7 +5,7 @@
 import triton
 import triton.language as tl
 
-from .forward import _keep, _score_tile
+from .forward import _dropout_keep_mask, _score_tile
 
 
 @triton.jit
@@ -79,10 +79,10 @@ def _infllmv2_attn_bwd_kernel(
 # Each program owns its output tile. KV owners traverse query heads and
 # queries in fixed order, so no atomics are used for the extended API.
 @triton.jit
-def _varlen_bwd_kernel(
+def _infllmv2_varlen_bwd_kernel(
     Q, K, V, Mask, Slopes, Out, LSE, Grad, DQ, DK, DV, nq, nk, scale, cap, dropout, seed,
     H: tl.constexpr, HK: tl.constexpr, D: tl.constexpr, TD: tl.constexpr,
-    MASK_H: tl.constexpr, LEFT: tl.constexpr, RIGHT: tl.constexpr,
+    MASK_H: tl.constexpr, PACK_GROUP: tl.constexpr, LEFT: tl.constexpr, RIGHT: tl.constexpr,
     SOFTCAP: tl.constexpr, DROP: tl.constexpr, KV: tl.constexpr,
 ):
     owner = tl.program_id(1)
@@ -123,12 +123,12 @@ def _varlen_bwd_kernel(
         delta = tl.sum(grad.to(tl.float32) * y.to(tl.float32), 1)
         norm = tl.load(LSE + rows * H + h, rows < nq, float("inf"))
         z, derivative = _score_tile(q, k, rows, cols, h, nq, nk, Mask, Slopes, scale, cap,
-                                    H, MASK_H, LEFT, RIGHT, SOFTCAP)
+                                    H, MASK_H, PACK_GROUP, LEFT, RIGHT, SOFTCAP)
         p = tl.exp(z - norm[:, None])
         dp = tl.dot(grad, tl.trans(v))
         weights = p
         if DROP:
-            keep = _keep(seed, h, rows, cols, nq, nk, dropout)
+            keep = _dropout_keep_mask(seed, h, rows, cols, nq, nk, dropout)
             dp = tl.where(keep, dp / (1. - dropout), 0.)
             weights = tl.where(keep, p / (1. - dropout), 0.)
         ds = (p * (dp - delta[:, None]) * scale * derivative).to(q.dtype)
@@ -145,7 +145,7 @@ def _varlen_bwd_kernel(
 
 
 @triton.jit
-def _accumulate_page_kernel(Grad, PageGrad, size):
+def _infllmv2_accumulate_page_kernel(Grad, PageGrad, size):
     i = tl.program_id(0).to(tl.int64) * 256 + tl.arange(0, 256)
     old = tl.load(PageGrad + i, i < size, 0.)
     update = tl.load(Grad + i, i < size, 0.)
@@ -153,7 +153,7 @@ def _accumulate_page_kernel(Grad, PageGrad, size):
 
 
 @triton.jit
-def _cast_kv_gradients_kernel(DK, DV, GradK, GradV, count):
+def _infllmv2_cast_kv_gradients_kernel(DK, DV, GradK, GradV, count):
     offset = tl.program_id(0).to(tl.int64) * 256 + tl.arange(0, 256)
     active = offset < count
     tl.store(GradK + offset, tl.load(DK + offset, active, 0.), active)
