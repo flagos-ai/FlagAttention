@@ -53,6 +53,8 @@ _OPERATOR_EXPORTS = {
     "minimax_m3_index_decode": (".minimax_sparse_attention.index_topk", "minimax_m3_index_decode"),
     "minimax_m3_sparse_attn": (".minimax_sparse_attention.sparse_attn", "minimax_m3_sparse_attn"),
     "minimax_m3_sparse_attn_decode": (".minimax_sparse_attention.sparse_attn", "minimax_m3_sparse_attn_decode"),
+    "parallel_nsa": (".nsa", "parallel_nsa"),
+    "parallel_nsa_compression": (".nsa", "parallel_nsa_compression"),
 }
 
 
