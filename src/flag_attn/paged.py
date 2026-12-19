@@ -365,7 +365,7 @@ def _paged_attn_kernel(
 
 @triton.jit
 def _paged_attn_v2_reduce_kernel(
-    out_ptr,  # [num_seqs, NUM_KV_HEADS, QUERY_GROUP_SIZE, HEAD_SIZE]
+    out_ptr,  # [num_seqs, NUM_KV_HEADS * QUERY_GROUP_SIZE, HEAD_SIZE]
     m_i_ptr,  # [num_seqs, NUM_KV_HEADS, max_num_partitions, QUERY_GROUP_SIZE]
     l_i_ptr,  # [num_seqs, NUM_KV_HEADS, max_num_partitions, QUERY_GROUP_SIZE]
     tmp_out_ptr,  # [num_seqs, NUM_KV_HEADS, max_num_partitions, QUERY_GROUP_SIZE, HEAD_SIZE]
@@ -386,21 +386,21 @@ def _paged_attn_v2_reduce_kernel(
     context_len = tl.load(context_lens_ptr + seq_idx)
 
     num_partitions = tl.cdiv(context_len, PARTITION_SIZE)
-    group_head_offset = (
-        tl.arange(0, QUERY_GROUP_SIZE)[:, None] * HEAD_SIZE
-        + tl.arange(0, HEAD_SIZE)[None, :]
+    group = tl.arange(0, QUERY_GROUP_SIZE)[:, None]
+    channel = tl.arange(0, HEAD_SIZE)[None, :]
+    # Only the temporary buffer is guaranteed to be contiguous.
+    out_offset = (
+        seq_idx * stride_o0
+        + (kv_head_idx * QUERY_GROUP_SIZE + group) * stride_o1
+        + channel * stride_o2
     )
     if num_partitions == 1:
+        group_head_offset = group * HEAD_SIZE + channel
         tmp_out_offset = (
             seq_idx * NUM_KV_HEADS + kv_head_idx
         ) * max_num_partitions * QUERY_GROUP_SIZE * HEAD_SIZE + group_head_offset
         tmp_out = tl.load(tmp_out_ptr + tmp_out_offset)
 
-        out_offset = (
-            seq_idx * stride_o0
-            + kv_head_idx * QUERY_GROUP_SIZE * stride_o1
-            + group_head_offset * stride_o2
-        )
         tl.store(out_ptr + out_offset, tmp_out)
         return
 
@@ -441,9 +441,4 @@ def _paged_attn_v2_reduce_kernel(
     # out: [QUERY_GROUP_SIZE, HEAD_SIZE]
     out = tl.sum((tmp_out * r).to(tl.float32), axis=0)
 
-    out_offset = (
-        seq_idx * stride_o0
-        + kv_head_idx * QUERY_GROUP_SIZE * stride_o1
-        + group_head_offset * stride_o2
-    )
     tl.store(out_ptr + out_offset, out)
