@@ -19,6 +19,7 @@ import inspect
 import textwrap
 
 import torch
+import triton
 
 
 OP_NAME = "minimax_m3_sparse_attn"
@@ -39,7 +40,8 @@ PREFILL_SHAPES = (
     (1, 1024, 4096, 1, 8), (1, 4096, 4096, 1, 8),
     (1, 128, 16384, 1, 8), (1, 512, 16384, 1, 8),
     (1, 1024, 16384, 1, 8), (1, 4096, 16384, 1, 8),
-    (1, 8192, 16384, 1, 8), (1, 128, 65536, 1, 8),
+    (1, 8192, 16384, 1, 8), (1, 12288, 16384, 1, 8),
+    (1, 128, 131072, 1, 8), (1, 128, 65536, 1, 8),
     (1, 1024, 65536, 1, 8), (4, 128, 4096, 1, 8),
     (4, 512, 4096, 1, 8), (4, 1024, 4096, 1, 8),
     (8, 128, 4096, 1, 8), (8, 512, 4096, 1, 8),
@@ -107,6 +109,11 @@ def native():
         )
     except (ImportError, OSError, TypeError, ValueError, RuntimeError, SyntaxError):
         return None
+
+    # Preserve vLLM's Top-K tile candidates (BLOCK_SIZE_K must exceed BLOCK_SIZE_T).
+    autotuning = getattr(getattr(triton, "knobs", None), "autotuning", None)
+    if hasattr(autotuning, "adjust_block_size"):
+        autotuning.adjust_block_size = False
 
     def vllm_msa(*, phase, q, idx_q, kv_cache, index_kv_cache,
                  block_table, cu_q, seq_lens, prefix_lens, sm_scale,

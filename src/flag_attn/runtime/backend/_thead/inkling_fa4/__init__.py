@@ -14,7 +14,7 @@
 
 """T-Head Inkling FA4 paged relative attention."""
 
-from .relative_attention import (
+from .inkling_fa4_rel_attention import (
     get_backend,
     inkling_fa4_rel_attention,
     inkling_fa4_rel_attention_triton,

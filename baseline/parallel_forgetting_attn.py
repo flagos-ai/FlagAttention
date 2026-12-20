@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Official ACP forward baseline for the default Forgetting Attention cases."""
+"""External author ACP forward baseline for Forgetting Attention."""
 
 import torch
 import torch.nn.functional as F
@@ -35,8 +35,11 @@ CASES = (
 
 
 def native():
+    # The author implementation uses torch.cuda and CUDA Triton kernels.
+    if not torch.cuda.is_available():
+        return None
     try:
-        from flag_attn.forgetting.naive import forgetting_attention
+        from forgetting_transformer import forgetting_attention
     except (ImportError, OSError):
         return None
 

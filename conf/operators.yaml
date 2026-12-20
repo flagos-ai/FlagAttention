@@ -26,8 +26,8 @@ ops:
     stages:
       - alpha: 'unreleased'
     tests:
-      - tests/flag_attn/test_gated_delta_rule.py
-    benchmark: benchmark/test_gated_delta_rule_benchmark.py
+      - tests/flag_attn/test_fused_recurrent_packed_decode.py
+    benchmark: benchmark/test_fused_recurrent_packed_decode_benchmark.py
   - id: fused_recurrent_gated_delta_rule_fwd
     description: TLE scalar GDN inference recurrence with indexed state snapshots on NVIDIA GPUs.
     for:
@@ -41,8 +41,8 @@ ops:
     stages:
       - alpha: 'unreleased'
     tests:
-      - tests/flag_attn/test_gated_delta_rule.py
-    benchmark: benchmark/test_gated_delta_rule_benchmark.py
+      - tests/flag_attn/test_fused_recurrent_gated_delta_rule.py
+    benchmark: benchmark/test_fused_recurrent_gated_delta_rule_benchmark.py
   - id: parallel_wall_attn
     description: Run Wall-Attention correctness and performance tests on the selected backend.
     for:
@@ -85,7 +85,6 @@ ops:
       - benchmark/test_hpc_ops_prefill_fp8_perf.py
       - benchmark/test_hpc_ops_decode_bf16_perf.py
       - benchmark/test_hpc_ops_decode_fp8_perf.py
-      - benchmark/test_hpc_ops_decode_hygon_perf.py
   - id: chunk_gated_delta_rule
     description: Run the forward path for chunked gated delta rule attention.
     for:
@@ -100,9 +99,9 @@ ops:
       - alpha: 'unreleased'
     tests:
       - tests/flag_attn/test_gated_delta_rule.py
-    benchmark: benchmark/test_gated_delta_rule_benchmark.py
+    benchmark: benchmark/test_chunk_gated_delta_rule.py
   - id: chunk_gdn2
-    description: Compare native and TLE chunked GDN2 implementations and resource controls.
+    description: Verify chunked GDN2 recurrence and state continuation through the public API.
     for:
       - chunk_gdn2
     labels:
@@ -115,7 +114,7 @@ ops:
       - alpha: 'unreleased'
     tests:
       - tests/flag_attn/test_gdn2.py
-    benchmark: benchmark/test_gdn2_benchmark.py
+    benchmark: benchmark/test_gdn2.py
   - id: chunk_gla
     description: Run fixed-length, state-v-first, and variable-length chunked gated linear attention.
     for:
@@ -250,7 +249,7 @@ ops:
     stages:
       - alpha: 'unreleased'
     tests:
-      - tests/flag_attn/test_relative_attention.py
+      - tests/flag_attn/test_inkling_fa4.py
     benchmark: benchmark/test_inkling_fa4_benchmark.py
   - id: minimax_m3_sparse_attn
     description: Run MiniMax M3 sparse attention prefill, decode, and top-k selection.
@@ -282,7 +281,7 @@ ops:
       - tests/flag_attn/test_minimax_sparse_attention.py::test_decode_topk_k16_bf16
       - tests/flag_attn/test_minimax_sparse_attention.py::test_decode_topk_identity_out_and_score_out_bf16
       - tests/flag_attn/test_minimax_sparse_attention.py::test_decode_fp8
-    benchmark: benchmark/test_minimax_sparse_attention_benchmark.py
+    benchmark: benchmark/test_minimax_m3_sparse_attn.py
   - id: parallel_moba
     description: Run variable-length parallel MoBA attention.
     for:
@@ -499,3 +498,19 @@ ops:
       - tests/flag_attn/test_infllmv2_attention.py::test_decode_varlen_matches_reference
       - tests/flag_attn/test_infllmv2_attention.py::test_invalid_decode_batch_is_rejected
     benchmark: benchmark/test_infllmv2_attention_benchmark.py
+  - id: chunk_gka
+    description: Run chunked and recurrent Gated KalmaNet (GKA) prefill, backward, and decode.
+    for:
+      - chunk_gka
+      - fused_recurrent_gka
+    labels:
+      - fused
+      - FLA
+      - NoCPU
+    kind:
+      - Attention
+    stages:
+      - alpha: 'unreleased'
+    tests:
+      - tests/flag_attn/test_gka.py
+    benchmark: benchmark/test_gka_benchmark.py

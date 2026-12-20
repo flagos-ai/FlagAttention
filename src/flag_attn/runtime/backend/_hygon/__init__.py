@@ -33,13 +33,37 @@ error = _Error()
 
 
 _OPERATOR_EXPORTS = {
+    "hy3_attention": (".hpc_ops_attention", "attention_prefill"),
+    "hy3_attention_prepare": (".hpc_ops_attention", "hy3_attention_prepare"),
+    "hy3_attention_decode_bf16_dynamic": (".hpc_ops_attention", "attention_decode_dynamic"),
+    "hy3_attention_decode_fp8_qk_dynamic": (".hpc_ops_attention", "attention_decode_dynamic"),
+    "hy3_attention_decode_fp8_kv_dynamic": (".hpc_ops_attention", "attention_decode_dynamic"),
+    "infllmv2_attention": (".infllmv2.operator", "infllmv2_attention"),
+    "infllmv2_decode": (".infllmv2.operator", "infllmv2_decode"),
+    "infllmv2_dense_packed": (".infllmv2.operator", "_dense_packed"),
+    "infllmv2_sparse_attention": (".infllmv2.forward", "sparse_attention"),
+    "infllmv2_stage1": (".infllmv2.forward", "stage1"),
+    "infllmv2_select_blocks": (".infllmv2.forward", "select_blocks"),
+    "parallel_parallax": (".FLA.parallax.parallel", "parallel_parallax"),
+    "parallax_decode": (".FLA.parallax.decode", "parallax_decode"),
+    "parallax_attn_with_kvcache": (".FLA.parallax.decode", "parallax_attn_with_kvcache"),
+    "chunk_gdn2": (".FLA.gdn2", "chunk_gdn2"),
     "sage_attention": (".sageattention.attn_qk_int8_per_block", "forward"),
     "sage_attention_forward": (".sageattention.attn_qk_int8_per_block", "forward"),
     "SPARSE_BLOCK_SIZE": (".msa.index_topk", "SPARSE_BLOCK_SIZE"),
+    "chunk_kda_fwd_infer": (".FLA.kda.chunk_kda", "chunk_kda_fwd_infer"),
+    "parallel_nsa": (".FLA.nsa.parallel_nsa", "parallel_nsa"),
+    "parallel_moba": (".FLA.moba.parallel", "parallel_moba"),
+    "parallel_nsa_compression": (".FLA.nsa.parallel_nsa_compression", "parallel_nsa_compression"),
     "chunk_kda_fwd_infer": (".FLA.kda.chunk", "chunk_kda_fwd_infer"),
     "parallel_nsa": (".FLA.nsa.parallel", "parallel_nsa"),
     "parallel_nsa_compression": (".FLA.nsa.compression", "parallel_nsa_compression"),
+    "chunk_gated_delta_rule": (".FLA.gated_delta_rule.api", "chunk_gated_delta_rule"),
     "chunk_gla": (".FLA.gla", "chunk_gla"),
+    "chunk_log_linear_attn": (".FLA.log_linear_attn", "chunk_log_linear_attn"),
+    "log_linear_attn": (".FLA.log_linear_attn", "log_linear_attn"),
+    "forgetting_attention_fwd_config": (".forgetting_attention.parallel", "get_fwd_config"),
+    "parallel_forgetting_attn": (".forgetting_attention", "parallel_forgetting_attn"),
     "fused_attnres": (".FLA.attnres", "fused_attnres"),
     "minimax_m3_index_decode": (".msa", "minimax_m3_index_decode"),
     "minimax_m3_index_decode_score": (".msa", "minimax_m3_index_decode_score"),
@@ -51,9 +75,7 @@ _OPERATOR_EXPORTS = {
     # reaches the prefill path on its own.
     "_minimax_m3_sparse_attn_prefill": (".msa", "minimax_m3_sparse_attn"),
     "minimax_m3_sparse_attn_decode": (".msa", "minimax_m3_sparse_attn_decode"),
-    "hy3_attention_decode_bf16_dynamic": (".hpc_ops_attention", "attention_decode_bf16_dynamic"),
-    "hy3_attention_decode_fp8_qk_dynamic": (".hpc_ops_attention", "attention_decode_fp8_qk_dynamic"),
-    "hy3_attention_decode_fp8_kv_dynamic": (".hpc_ops_attention", "attention_decode_fp8_kv_dynamic"),
+    "diffkv_attention": (".diffkv.api", "diffkv_attention"),
 }
 
 

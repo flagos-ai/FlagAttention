@@ -1,534 +1,135 @@
-"""Forgetting Attention / ACP with optional V7.6 TLE acceleration on SM90.
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 
-Q is contiguous BF16/FP16 [B, M, Hq, D], K/V [B, N, Hkv, D], and
-log_fgate contiguous FP32 [B, N, Hq]. Inputs must be finite; gates and the
-scalar pruning threshold must be nonpositive. Require 0 < M <= N,
-Hq % Hkv == 0 and D in {16, 32, 60, 64, 100, 128}.
+"""Forgetting Attention dispatch and portable Triton implementation."""
 
-Use torch.inference_mode(), head_first=False and seq_start=None.
-The TLE path requires a compatible Triton 3.6 / FlagTree compiler. M > 1 uses
-explicit TMA + WGMMA; M = 1 uses TMA + vector reductions to preserve
-reference rounding. No backward, CUDA Graph or cached attention output.
-
-The Torch 2.10 prefix specialization matches its accumulation tree.
-Other Torch versions retain torch.cumsum and require fresh validation.
-Compiled-launch reuse depends on Triton runtime interfaces; revalidate
-after compiler upgrades. Without compatible TLE, use the ordinary Triton path.
-"""
-import importlib
 import math
-from collections import OrderedDict
-from contextlib import contextmanager
-from contextvars import ContextVar
-from functools import lru_cache
+from collections import defaultdict
+from typing import Literal, Optional, Union
 
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from einops import rearrange
 
-from flag_attn.utils import has_triton_tle, is_sm90_device
-
-TLE_AVAILABLE = has_triton_tle(
-    3, 6, 0,
-    required_api=(
-        "gpu.types.BlockEncoding", "gpu.alloc", "gpu.alloc_barrier",
-        "gpu.alloc_barriers", "gpu.copy", "gpu.barrier_wait", "gpu.wgmma",
-        "gpu.wgmma_wait", "gpu.local_ptr", "gpu.set_layout",
-    ),
-)
+from flag_attn.runtime import device as runtime_device, torch_device_fn
+from flag_attn.runtime.backend import resolve_operator
+from .launch import capture, cdiv, pow2, record_launch
 
 
-if TLE_AVAILABLE:
-    try:
-        import triton.experimental.tle.language as tle
-        from triton import knobs
-        from triton.runtime import jit as runtime_jit
-        from triton.tools.tensor_descriptor import TensorDescriptor
-        from triton.experimental.tle.language.gpu.types import BlockEncoding as BlockedLayout
-    except ImportError:
-        tle = None
-        TLE_AVAILABLE = False
-else:
-    tle = None
+def _generic_fwd_config(B, H, M, N, D, causal):
+    assert causal
+    # Fixed ACP tile grouping preserves the pruning and accumulation contract.
+    return (128, 64, 3, 8) if D <= 64 else (128, 128, 2, 8)
 
-# Compiled launch reuse (code and launch metadata, never caller tensors)
 
-_trace=ContextVar('v76_launch_trace',default=None)
-@contextmanager
-def capture():
-    records=[]
-    token=_trace.set(records)
-    try:
-        yield records
-    finally:
-        _trace.reset(token)
-def cdiv(x,y):return (x+y-1)//y
-def pow2(x):return 1<<(x-1).bit_length()
-class LaunchCache:
-    def __init__(self,fn,limit=256):
-        self.fn=fn
-        self.limit=limit
-        self.plans=OrderedDict()
-        self.hits=0
-        self.misses=0
-        self.dist_context=getattr(runtime_jit,'DistributedRtContext',None)
-    def __call__(self,key,grid,args,kwargs,fast=True):
-        fn=self.fn
-        # Preserve ordinary JIT behavior for debug/instrumented/hooked/distributed use.
-        allowed=(fast and not fn.pre_run_hooks and not knobs.runtime.debug
-                 and not knobs.compilation.instrumentation_mode)
-        if self.dist_context is not None and self.dist_context().is_lite_mode:
-            allowed=False
-        plan=self.plans.get(key) if allowed else None
-        if plan is None:
-            compiled=fn[grid](*args,**kwargs)
-            self.misses+=1
-            if allowed:
-                tail=tuple(kwargs[n] for n in fn.arg_names[len(args):])
-                assert all(isinstance(x,(int,float,bool,str)) for x in tail)
-                canonical=tuple(grid)+(1,)*(3-len(grid))
-                # Runner retains code/grid metadata only, not this call's arguments.
-                self.plans[key]=(compiled,compiled[canonical],tail)
-                if len(self.plans)>self.limit:
-                    self.plans.popitem(last=False)
-        else:
-            compiled,runner,tail=plan
-            runner(*args,*tail)
-            self.hits+=1
-        records=_trace.get()
-        if records is not None:
-            records.append((fn,compiled,grid,dict(kwargs),plan is not None))
-        return compiled
+def get_fwd_config(B, H, M, N, D, causal):
+    return resolve_operator("forgetting_attention_fwd_config", __name__, "_generic_fwd_config")(
+        B, H, M, N, D, causal
+    )
 
-# Scalar threshold allocation cache
 
-@lru_cache(maxsize=128)
-def _get_cached_scalar_adaptive_threshold(
-    device_index: int,
-    B: int,
-    H: int,
-    value: float,
+@triton.jit
+def _general_starts(
+    P, T, S, M: tl.constexpr, N: tl.constexpr, H: tl.constexpr, BN: tl.constexpr, QM: tl.constexpr, NK: tl.constexpr
 ):
-    """Create one reusable broadcast threshold view.
+    h, b, group = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    r = group * 16 + tl.arange(0, 16)
+    j = tl.arange(0, NK)
+    pp = P + (b * H + h) * N
+    a = tl.load(pp + N - M + r * QM, r < tl.cdiv(M, QM), other=0)
+    end = tl.minimum(j * BN + BN - 1, N - 1)
+    e = tl.load(pp + end, j < tl.cdiv(N, BN), other=0)
+    threshold = tl.load(T)
+    old = (j[None, :] < tl.cdiv(N, BN)) & ((a[:, None] - e[None, :]) < threshold)
+    starts = tl.sum(old.to(tl.int32), 1) * BN
+    tl.store(S + (b * H + h) * tl.cdiv(M, QM) + r, starts, r < tl.cdiv(M, QM))
 
-    v5.7a: cached scalar adaptive threshold.
 
-    The returned tensor has shape (B, H), dtype FP32 and zero
-    strides, matching torch.as_tensor(value).broadcast_to((B, H)).
-    """
-    scalar = torch.tensor(
-        value,
-        dtype=torch.float32,
-        device=torch.device("cuda", device_index),
-    )
-
-    return torch.broadcast_to(
-        scalar,
-        (B, H),
-    )
-
-# Exact prefix scan and ACP boundary kernels
-
-@triton.jit
-def _add(a,b):
-    return tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;",constraints="=f,f,f",
-        args=[a,b],dtype=tl.float32,is_pure=True,pack=1)
-
-@triton.jit
-def _exact_prepare(X,L,S,THR, XB:tl.constexpr,XH:tl.constexpr,XT:tl.constexpr,
-                   TB:tl.constexpr,TH:tl.constexpr,H:tl.constexpr,N:tl.constexpr,
-                   C:tl.constexpr,LOGC:tl.constexpr,NQ:tl.constexpr,NK:tl.constexpr):
-    h=tl.program_id(0)
-    b=tl.program_id(1)
-    i=tl.arange(0,C)
-    qi=tl.arange(0,NQ)
-    ki=tl.arange(0,NK)
-    anchor=tl.full((NQ,),0,tl.float32)
-    ends=tl.full((NK,),0,tl.float32)
-    carry=tl.full((),0,tl.float32)
-    for chunk in range(tl.cdiv(N,C)):
-        t=chunk*C+i
-        x=tl.load(X+b*XB+h*XH+t*XT,t<N,other=0)
-        x=tl.where(i==0,_add(x,carry),x)
-        for m in tl.static_range(LOGC):
-            src=(i//(2<<m))*(2<<m)+(1<<m)-1
-            left=tl.gather(x,src,axis=0)
-            x=tl.where((i&(1<<m))!=0,_add(x,left),x)
-        tl.store(L+(b*H+h)*N+t,x,t<N)
-        carry=tl.sum(tl.where(i==C-1,x,0),0)
-        av=tl.gather(x,(qi*128)%C,axis=0)
-        ev=tl.gather(x,(ki*64+63)%C,axis=0)
-        anchor=tl.where(qi*128//C==chunk,av,anchor)
-        ends=tl.where((ki*64+63)//C==chunk,ev,ends)
-    threshold=tl.load(THR+b*TB+h*TH)
-    old=(ki[None,:]<N//64)&((anchor[:,None]-ends[None,:])<threshold)
-    starts=tl.sum(old.to(tl.int32),1)*64
-    tl.store(S+(b*H+h)*(N//128)+qi,starts,qi<N//128)
-
-@triton.jit
-def _h100_exact_prepare(X,L,S,THR, XB:tl.constexpr,XH:tl.constexpr,XT:tl.constexpr,
-                   TB:tl.constexpr,TH:tl.constexpr,H:tl.constexpr,N:tl.constexpr,
-                   C:tl.constexpr,LOGC:tl.constexpr,NQ:tl.constexpr,NK:tl.constexpr,M:tl.constexpr,
-                   BN:tl.constexpr,QM:tl.constexpr):
-    h=tl.program_id(0)
-    b=tl.program_id(1)
-    i=tl.arange(0,C)
-    qi=tl.arange(0,NQ)
-    ki=tl.arange(0,NK)
-    anchor=tl.full((NQ,),0,tl.float32)
-    ends=tl.full((NK,),0,tl.float32)
-    carry=tl.full((),0,tl.float32)
-    pos_q=N-M+qi*QM
-    pos_k=tl.minimum(ki*BN+BN-1,N-1)
-    for chunk in range(tl.cdiv(N,C)):
-        t=chunk*C+i
-        x=tl.load(X+b*XB+h*XH+t*XT,t<N,other=0)
-        x=tl.where(i==0,_add(x,carry),x)
-        for m in tl.static_range(LOGC):
-            src=(i//(2<<m))*(2<<m)+(1<<m)-1
-            left=tl.gather(x,src,axis=0)
-            x=tl.where((i&(1<<m))!=0,_add(x,left),x)
-        tl.store(L+(b*H+h)*N+t,x,t<N)
-        carry=tl.sum(tl.where(i==C-1,x,0),0)
-        av=tl.gather(x,pos_q%C,axis=0)
-        ev=tl.gather(x,pos_k%C,axis=0)
-        anchor=tl.where(pos_q//C==chunk,av,anchor)
-        ends=tl.where(pos_k//C==chunk,ev,ends)
-    threshold=tl.load(THR+b*TB+h*TH)
-    old=(ki[None,:]<tl.cdiv(N,BN))&((anchor[:,None]-ends[None,:])<threshold)
-    starts=tl.sum(old.to(tl.int32),1)*BN
-    tl.store(S+(b*H+h)*tl.cdiv(M,QM)+qi,starts,qi<tl.cdiv(M,QM))
-
-@triton.jit
-def _general_starts(P, T, S, M:tl.constexpr,N:tl.constexpr,H:tl.constexpr,
-                    BN:tl.constexpr,QM:tl.constexpr,NK:tl.constexpr):
-    h,b,group=tl.program_id(0),tl.program_id(1),tl.program_id(2)
-    r=group*16+tl.arange(0,16)
-    j=tl.arange(0,NK)
-    pp=P+(b*H+h)*N
-    a=tl.load(pp+N-M+r*QM,r<tl.cdiv(M,QM),other=0)
-    end=tl.minimum(j*BN+BN-1,N-1)
-    e=tl.load(pp+end,j<tl.cdiv(N,BN),other=0)
-    threshold=tl.load(T)
-    old=(j[None,:]<tl.cdiv(N,BN))&((a[:,None]-e[None,:])<threshold)
-    starts=tl.sum(old.to(tl.int32),1)*BN
-    tl.store(S+(b*H+h)*tl.cdiv(M,QM)+r,starts,r<tl.cdiv(M,QM))
-
-# Multi-query TMA + WGMMA attention
-
-if TLE_AVAILABLE:
-    @triton.jit
-    def _tle_h100_kernel(QDESC,KDESC,VDESC,LOG_LAMBDA,START_INDEX,O,sm_scale,SLOTS:tl.constexpr,
-                            M:tl.constexpr,N:tl.constexpr,H:tl.constexpr,HK:tl.constexpr,D:tl.constexpr,BN:tl.constexpr,
-                            BM:tl.constexpr,STATIC:tl.constexpr):
-        BLOCK_M:tl.constexpr=BM
-        BLOCK_N:tl.constexpr=BN
-        BLOCK_DMODEL:tl.constexpr=D
-        stride_log_lambda_z:tl.constexpr=H*N
-        stride_log_lambda_h:tl.constexpr=N
-        stride_start_index_z:tl.constexpr=H*tl.cdiv(M,128)
-        stride_start_index_h:tl.constexpr=tl.cdiv(M,128)
-        stride_start_index_mb:tl.constexpr=1
-        stride_oz:tl.constexpr=M*H*D
-        stride_oh:tl.constexpr=D
-        stride_om:tl.constexpr=H*D
-        stride_ok:tl.constexpr=1
-        # General packed causal inference. ACP remains grouped by 128 Q.
-        dtype = O.dtype.element_ty
-        h = tl.program_id(0)
-        hk = h // (H // HK)
-        b = tl.program_id(1)
-        mblock = tl.program_id(2)
-        log2e: tl.constexpr = 1.4426950408889634
-        qk_scale = sm_scale * log2e
-        qbuf = tle.gpu.alloc([BLOCK_M, BLOCK_DMODEL], dtype)
-        kbuf = tle.gpu.alloc([SLOTS, BLOCK_N, BLOCK_DMODEL], dtype)
-        vbuf = tle.gpu.alloc([SLOTS, BLOCK_N, BLOCK_DMODEL], dtype)
-        qbar = tle.gpu.alloc_barrier(expect_bytes=BLOCK_M * BLOCK_DMODEL * 2)
-        kbars = tle.gpu.alloc_barriers(SLOTS, expect_bytes=BLOCK_N * BLOCK_DMODEL * 2)
-        vbars = tle.gpu.alloc_barriers(SLOTS, expect_bytes=BLOCK_N * BLOCK_DMODEL * 2)
-
-        tle.gpu.copy(QDESC, qbuf, [BLOCK_M, BLOCK_DMODEL],
-                     [b * M + mblock * BLOCK_M, h * BLOCK_DMODEL], barrier=qbar)
-        lo = tl.load(START_INDEX + b * stride_start_index_z + h * stride_start_index_h
-                     + (mblock * BLOCK_M // 128) * stride_start_index_mb)
-        lo = (lo // BLOCK_N) * BLOCK_N
-        hi = tl.minimum(N, N - M + (mblock + 1) * BLOCK_M)
-        if lo < hi:
-            tle.gpu.copy(KDESC, kbuf.slot(0), [BLOCK_N, BLOCK_DMODEL],
-                         [b * N + lo, hk * BLOCK_DMODEL], barrier=kbars[0])
-            tle.gpu.copy(VDESC, vbuf.slot(0), [BLOCK_N, BLOCK_DMODEL],
-                         [b * N + lo, hk * BLOCK_DMODEL], barrier=vbars[0])
-
-        rm = mblock * BLOCK_M + tl.arange(0, BLOCK_M)
-        rn = tl.arange(0, BLOCK_N)
-        rd = tl.arange(0, BLOCK_DMODEL)
-        prefix = LOG_LAMBDA + b * stride_log_lambda_z + h * stride_log_lambda_h
-        if STATIC and M % BM == 0:
-            gq = tl.load(prefix + N - M + rm, cache_modifier=".cg")
-        else:
-            gq = tl.load(prefix + N - M + rm, rm < M, other=0, cache_modifier=".cg")
-        m_i = tl.full([BLOCK_M], -float("inf"), tl.float32)
-        l_i = tl.zeros([BLOCK_M], tl.float32)
-        acc = tl.zeros([BLOCK_M, BLOCK_DMODEL], tl.float32)
-        diagonal_start = ((N - M + mblock * BLOCK_M + 1) // BLOCK_N) * BLOCK_N
-        tle.gpu.barrier_wait(qbar, phaseIdx=0)
-
-        for start_n in range(lo, hi, BLOCK_N):
-            it = (start_n - lo) // BLOCK_N
-            slot = it % SLOTS
-            phase = it // SLOTS
-            next_n = start_n + BLOCK_N
-            tle.gpu.barrier_wait(kbars[slot], phaseIdx=phase)
-            qk_async = tle.gpu.wgmma(qbuf, kbuf.slot(slot), trans_b=True, input_precision="ieee")
-            # The next slot was released by the previous iteration's PV wait.
-            if SLOTS == 2:
-                if next_n < hi:
-                    nxt = (it + 1) % SLOTS
-                    tle.gpu.copy(KDESC, kbuf.slot(nxt), [BLOCK_N, BLOCK_DMODEL],
-                                 [b * N + next_n, hk * BLOCK_DMODEL], barrier=kbars[nxt])
-                    tle.gpu.copy(VDESC, vbuf.slot(nxt), [BLOCK_N, BLOCK_DMODEL],
-                                 [b * N + next_n, hk * BLOCK_DMODEL], barrier=vbars[nxt])
-            if STATIC and N % BN == 0:
-                gk = tl.load(prefix + start_n + rn, cache_modifier=".cg")
-            else:
-                gk = tl.load(prefix + start_n + rn, start_n + rn < N, other=0, cache_modifier=".cg")
-            s = tle.gpu.wgmma_wait(0, qk_async) * qk_scale
-            decay_bias = gq[:, None] - gk[None, :]
-            # Upstream PTX fuses the decay product, not the QK scaling product.
-            s = tl.fma(decay_bias, log2e, s)
-            if not STATIC or N % BN != 0:
-                s = tl.where((start_n + rn)[None, :] < N, s, -float("inf"))
-            if start_n >= diagonal_start:
-                s = tl.where((N - M + rm[:, None]) >= (start_n + rn)[None, :], s, -float("inf"))
-            m_new = tl.maximum(m_i, tl.max(s, 1))
-            alpha = tl.math.exp2(m_i - m_new)
-            p = tl.math.exp2(s - m_new[:, None])
-            p_sum = tl.sum(p, 1)
-            tle.gpu.barrier_wait(vbars[slot], phaseIdx=phase)
-            # Match upstream TTGIR: rescaled old acc is the WGMMA accumulator.
-            acc *= alpha[:, None]
-            pv_async = tle.gpu.wgmma(p.to(dtype), vbuf.slot(slot), acc=acc, input_precision="ieee")
-            l_i = l_i * alpha + p_sum
-            m_i = m_new
-            acc = tle.gpu.wgmma_wait(0, pv_async)
-            if SLOTS == 1:
-                if next_n < hi:
-                    tle.gpu.copy(KDESC, kbuf.slot(0), [BLOCK_N, BLOCK_DMODEL],
-                                 [b * N + next_n, hk * BLOCK_DMODEL], barrier=kbars[0])
-                    tle.gpu.copy(VDESC, vbuf.slot(0), [BLOCK_N, BLOCK_DMODEL],
-                                 [b * N + next_n, hk * BLOCK_DMODEL], barrier=vbars[0])
-
-        acc = acc * (1.0 / l_i[:, None])
-        op = O + b * stride_oz + h * stride_oh + rm[:, None] * stride_om + rd[None, :] * stride_ok
-        if STATIC and M % BM == 0:
-            tl.store(op, acc.to(dtype), cache_modifier=".cg")
-        else:
-            tl.store(op, acc.to(dtype), rm[:, None] < M, cache_modifier=".cg")
-
-    # Single-query TMA + vector attention
-
-    PV_LAYOUT=tl.constexpr(BlockedLayout([1,8],[4,8],[4,1],[1,0]))
-
-    @triton.jit
-    def _tle_decode_kernel(QDESC,KDESC,VDESC,PREFIX,STARTS,O,sm_scale,
-                           M:tl.constexpr,N:tl.constexpr,H:tl.constexpr,HK:tl.constexpr,D:tl.constexpr,
-                           BN:tl.constexpr,SLOTS:tl.constexpr):
-        dtype=O.dtype.element_ty
-        h,b=tl.program_id(0),tl.program_id(1)
-        hk=h//(H//HK)
-        ks=tle.gpu.alloc([SLOTS,BN,D],dtype)
-        vs=tle.gpu.alloc([SLOTS,BN,D],dtype)
-        kb=tle.gpu.alloc_barriers(SLOTS,expect_bytes=BN*D*2)
-        vb=tle.gpu.alloc_barriers(SLOTS,expect_bytes=BN*D*2)
-        lo=tl.load(STARTS+b*H+h)
-        tle.gpu.copy(KDESC,ks.slot(0),[BN,D],[b*N+lo,hk*D],barrier=kb[0])
-        tle.gpu.copy(VDESC,vs.slot(0),[BN,D],[b*N+lo,hk*D],barrier=vb[0])
-        # Distinct range expression prevents TLE hint conflicts when BN == D.
-        rn_pair=tl.reshape(tl.arange(0,2*BN),(BN,2))
-        rn=tl.sum(rn_pair,1)//4
-        rd=tl.arange(0,D)
-        pp=PREFIX+(b*H+h)*N
-        gq=tl.load(pp+N-1)
-        # Keep a rank-2 parent layout for the decode reductions.
-        mi=tl.full((1,),-float("inf"),tl.float32)
-        li=tl.zeros((1,),tl.float32)
-        acc=tl.zeros([D],tl.float32)
-        log2e:tl.constexpr=1.4426950408889634
-        scale=sm_scale*log2e
-        q=tl.load(QDESC+(b*H+h)*D+rd)
-        for start in range(lo,N,BN):
-            it=(start-lo)//BN
-            slot=it%SLOTS
-            phase=it//SLOTS
-            tle.gpu.barrier_wait(kb[slot],phaseIdx=phase)
-            k=tl.load(tl.max_contiguous(tl.multiple_of(tle.gpu.local_ptr(ks.slot(slot)),[1,8]),[1,8]))
-            if start+BN<N:
-                nxt=(it+1)%SLOTS
-                tle.gpu.copy(KDESC,ks.slot(nxt),[BN,D],[b*N+start+BN,hk*D],barrier=kb[nxt])
-                tle.gpu.copy(VDESC,vs.slot(nxt),[BN,D],[b*N+start+BN,hk*D],barrier=vb[nxt])
-            product=tle.gpu.set_layout((q[None,:]*k).to(dtype).to(tl.float32),PV_LAYOUT)
-            score=tl.sum(product,1)[:,None]*scale
-            # A nonzero masked filler avoids CSE with the D-wide zero accumulator.
-            # Invalid logits are replaced by -inf below, so this filler is unobservable.
-            gk=tl.load(pp+start+rn,start+rn<N,other=-10000)[:,None]
-            score=tl.fma(gq-gk,log2e,score)
-            score=tl.where((start+rn<N)[:,None],score,-float("inf"))
-            mnew=tl.maximum(mi,tl.max(score,0))
-            alpha=tl.exp2(mi-mnew)
-            p=tl.exp2(score-mnew[None,:])
-            psum=tl.sum(p,0)
-            tle.gpu.barrier_wait(vb[slot],phaseIdx=phase)
-            v=tl.load(tl.max_contiguous(tl.multiple_of(tle.gpu.local_ptr(vs.slot(slot)),[1,8]),[1,8]))
-            product_v=tle.gpu.set_layout(p*v,PV_LAYOUT)
-            acc=acc*alpha+tl.sum(product_v,0)
-            li=li*alpha+psum
-            mi=mnew
-        tl.store(O+(b*H+h)*D+rd,(acc*(1.0/li)).to(dtype))
-
-# Prefix and boundary launchers
-
-if TLE_AVAILABLE:
-    general=LaunchCache(_h100_exact_prepare)
-    anchor=LaunchCache(_exact_prepare)
-    starts_launch=LaunchCache(_general_starts)
-def exact(gate,threshold,m,bn,qm,anchor_mode=False,fast=True):
-    b,h,n=gate.shape
-    ln=(n-1).bit_length()
-    lr=(b*h-1).bit_length()
-    lx=min(9,max(4,(9+ln-lr)//2))
-    chunk=2*(1<<lx)
-    prefix=torch.empty((b,h,n),device=gate.device,dtype=torch.float32)
-    starts=torch.empty((b,h,cdiv(m,qm)),device=gate.device,dtype=torch.int32)
-    args=(gate,prefix,starts,threshold,*gate.stride(),*threshold.stride(),
-          h,n,chunk,chunk.bit_length()-1,pow2(cdiv(m,qm)),pow2(cdiv(n,bn)))
-    if not anchor_mode:
-        args+= (m,bn,qm)
-    # Every pointer except gate is an aligned fresh allocation or validated scalar buffer.
-    key=(gate.device.index,b,gate.data_ptr()%16,args[4:])
-    (anchor if anchor_mode else general)(key,(h,b),args,dict(num_warps=4),fast)
-    return prefix,starts
-def starts(prefix,threshold,M,N,H,BN,QM,fast=True):
-    B=prefix.shape[0]
-    NQ=cdiv(M,QM)
-    out=torch.empty((B,H,NQ),device=prefix.device,dtype=torch.int32)
-    args=(prefix,threshold,out,M,N,H,BN,QM,pow2(cdiv(N,BN)))
-    starts_launch((prefix.device.index,B,args[3:]),(H,B,cdiv(NQ,16)),args,dict(num_warps=4),fast)
+def starts(prefix, threshold, M, N, H, BN, QM, fast=True):
+    B = prefix.shape[0]
+    NQ = cdiv(M, QM)
+    out = torch.empty((B, H, NQ), device=prefix.device, dtype=torch.int32)
+    grid = (H, B, cdiv(NQ, 16))
+    kwargs = dict(num_warps=4)
+    with torch_device_fn.device(prefix.device):
+        compiled = _general_starts[grid](prefix, threshold, out, M, N, H, BN, QM, pow2(cdiv(N, BN)), **kwargs)
+    record_launch(_general_starts, compiled, grid, kwargs)
     return out
+
 
 prepare_starts = starts
 
-# Input contract, resource selection and public entry
 
-def prepare(q,k,v,gate,head_first,seq_start,sm_scale,adaptive_threshold,prep_mode,fast):
+def exact(gate, threshold, m, bn, qm, anchor_mode=False, fast=True):
+    prefix = torch.cumsum(gate, dim=-1, dtype=torch.float32)
+    return prefix, starts(prefix, threshold, m, gate.shape[-1], gate.shape[1], bn, qm, fast)
+
+
+def _generic_prepare(q, k, v, gate, head_first, seq_start, sm_scale, adaptive_threshold, prep_mode, fast):
     if head_first or seq_start is not None or not torch.is_inference_mode_enabled():
-        raise NotImplementedError("general profile supports BTHD inference without seq_start")
-    B,M,H,D=q.shape
-    if k.ndim!=4 or v.shape!=k.shape:
-        raise ValueError("K/V shape mismatch")
-    N,HK=k.shape[1:3]
-    if D not in (16,32,60,64,100,128) or k.shape!=(B,N,HK,D) or HK<=0 or H%HK:
-        raise NotImplementedError("require supported D and Q heads divisible by KV heads")
-    if not (0<M<=N and B>0 and H>0):
-        raise ValueError("require 0 < M <= N and positive batch/heads")
-    if not (q.dtype in (torch.bfloat16,torch.float16) and q.is_cuda and
-            all(t.dtype==q.dtype and t.device==q.device and t.is_contiguous()
-                and t.data_ptr()%16==0 for t in (q,k,v))):
-        raise NotImplementedError("require contiguous, 16-byte-aligned CUDA BF16/FP16 inputs")
-    if gate.shape!=(B,N,H) or gate.dtype!=torch.float32 or gate.device!=q.device or not gate.is_contiguous():
-        raise NotImplementedError("gate must be contiguous FP32 BNH")
-    if not isinstance(adaptive_threshold,(int,float)) or not math.isfinite(adaptive_threshold) or adaptive_threshold>0:
-        raise NotImplementedError("require a finite nonpositive scalar ACP threshold")
-    if torch.cuda.get_device_capability(q.device)!=(9,0):
-        raise NotImplementedError("Hopper SM90 required")
-    scale=1/math.sqrt(D) if sm_scale is None else sm_scale
-    if not isinstance(scale,(int,float)) or not math.isfinite(scale):
-        raise ValueError("scale must be a finite scalar")
-    BN=min(128,max(16,pow2(N))) if M==1 else (64 if D<=64 else 128)
-    QM=1 if M==1 else 128
-    threshold=_get_cached_scalar_adaptive_threshold(q.device.index,B,H,float(adaptive_threshold))
-    if prep_mode and B*H>1 and torch.__version__.startswith('2.10.'):
-        prefix,starts=exact(gate.transpose(1,2),threshold,M,BN,QM,fast=fast)
-    elif (B,M,N,H,D)==(4,4096,4096,32,64) and torch.__version__.startswith('2.10.'):
-        prefix,starts=exact(gate.transpose(1,2),threshold,M,BN,QM,anchor_mode=True,fast=fast)
-    else:
-        # The original Torch accumulation tree is part of the bitwise contract.
-        prefix=torch.cumsum(gate.transpose(1,2),dim=-1,dtype=torch.float32)
-        starts=prepare_starts(prefix,threshold,M,N,H,BN,QM,fast)
-    out=torch.empty((*q.shape[:-1],pow2(D)),device=q.device,dtype=q.dtype)
-    return prefix,starts,out,scale,BN
+        raise NotImplementedError("preparation supports BTHD inference without seq_start")
+    _validate(q, k, v, gate, head_first, sm_scale, adaptive_threshold)
+    if not isinstance(adaptive_threshold, (int, float)):
+        raise NotImplementedError("preparation requires a nonpositive scalar ACP threshold")
+    B, M, H, D = q.shape
+    N = k.shape[1]
+    BN = min(128, max(16, pow2(N))) if M == 1 else (64 if D <= 64 else 128)
+    QM = 1 if M == 1 else 128
+    threshold = torch.tensor(float(adaptive_threshold), dtype=torch.float32, device=q.device)
+    prefix, begin = exact(gate.transpose(1, 2), threshold, M, BN, QM, fast=fast)
+    out = torch.empty((*q.shape[:-1], pow2(D)), device=q.device, dtype=q.dtype)
+    scale = 1.0 / math.sqrt(D) if sm_scale is None else sm_scale
+    return prefix, begin, out, scale, BN
 
-@lru_cache(maxsize=16)
-def shared_layout(layout_type,D):
-    return () if layout_type is None else (layout_type(
-        swizzle_byte_width=min(128,D*2),element_bitwidth=16,rank=2,transposed=False),)
 
-@lru_cache(maxsize=512)
-def h100_config(B,M,N,H,HK,D):
-    # ACP grouping / reduction BN are fixed; only independent resource choices vary.
-    prep=0 if (B,M,N,H,D)==(4,4096,4096,32,64) else 1
-    return (64,1 if D>64 else 2,prep,True,0)
-
-def make_entry(kind,kernel,decode,Descriptor,layout_type=None,config_override=None,fast=True):
-    main_launch=LaunchCache(kernel)
-    decode_launch=LaunchCache(decode)
-    def forgetting_attention(q,k,v,log_fgate,*,head_first=False,seq_start=None,
-                             sm_scale=None,adaptive_threshold=None):
-        with torch.cuda.device(q.device):
-            B,M,H,realD=q.shape
-            N,HK=k.shape[1:3]
-            cfg=h100_config(B,M,N,H,HK,realD) if config_override is None else config_override
-            BM,SLOTS,PREP,STATIC,MMA_N=cfg
-            if M==1:
-                BM=1
-                SLOTS=2
-            prefix,starts,out,scale,BN=prepare(q,k,v,log_fgate,head_first,seq_start,
-                                              sm_scale,adaptive_threshold,PREP,fast)
-            D=pow2(realD)
-            if D!=realD:
-                q,k,v=(F.pad(x,(0,D-realD)) for x in (q,k,v))
-            layout=shared_layout(layout_type,D)
-            qd=q if M==1 else Descriptor(q,[B*M,H*D],[H*D,1],[BM,D],*layout)
-            kd=Descriptor(k,[B*N,HK*D],[HK*D,1],[BN,D],*layout)
-            vd=Descriptor(v,[B*N,HK*D],[HK*D,1],[BN,D],*layout)
-            kwargs={} if M==1 else dict(BM=BM,STATIC=STATIC)
-            key=(q.device.index,q.dtype,B,M,N,H,HK,D,BM,SLOTS,STATIC,MMA_N,type(scale),float(scale))
-            args=(qd,kd,vd,prefix,starts,out,scale)
-            kwargs.update(SLOTS=SLOTS,M=M,N=N,H=H,HK=HK,D=D,BN=BN,num_warps=4,num_stages=1)
-            (decode_launch if M==1 else main_launch)(key,(H,B,cdiv(M,BM)),args,kwargs,fast)
-            return out if D==realD else out[...,:realD].contiguous()
-    return forgetting_attention
-
-def entry_for(config=None, fast=True):
-    return make_entry(
-        "tle", _tle_h100_kernel, _tle_decode_kernel,
-        TensorDescriptor, None, config, fast,
+def prepare(q, k, v, gate, head_first, seq_start, sm_scale, adaptive_threshold, prep_mode, fast):
+    return resolve_operator("prepare_forgetting_attention", __name__, "_generic_prepare")(
+        q, k, v, gate, head_first, seq_start, sm_scale, adaptive_threshold, prep_mode, fast
     )
 
 
-_tle_forgetting_attention = entry_for() if TLE_AVAILABLE else None
-
-
-def parallel_forgetting_attn(
-    q, k, v, log_fgate, *, head_first=False, seq_start=None,
-    sm_scale=None, adaptive_threshold=None,
-):
-    """Use compatible TLE on SM90; otherwise use the ordinary Triton kernel.
-
-    The fallback adapts grouped heads and dimensions 60/100 without changing
-    attention scaling or pruning. Runtime errors from a selected kernel propagate.
-    """
-    if (
-        q.is_cuda
-        and is_sm90_device(q.device)
-        and TLE_AVAILABLE
+def _validate(q, k, v, gate, head_first, sm_scale, adaptive_threshold):
+    if q.ndim != 4 or k.ndim != 4 or v.shape != k.shape:
+        raise ValueError("q/k/v must be rank four and K/V shapes must match")
+    if q.device.type == "cpu" or q.dtype not in (torch.float16, torch.bfloat16):
+        raise NotImplementedError("require accelerator BF16/FP16 inputs")
+    if any(t.device != q.device or t.dtype != q.dtype for t in (k, v)):
+        raise ValueError("q/k/v must have the same dtype and device")
+    head_axis, seq_axis = (1, 2) if head_first else (2, 1)
+    B, H, M = q.shape[0], q.shape[head_axis], q.shape[seq_axis]
+    N = k.shape[seq_axis]
+    D, HK = q.shape[-1], k.shape[head_axis]
+    if D not in (16, 32, 60, 64, 100, 128) or k.shape[-1] != D:
+        raise ValueError("require matching supported q/k/v head dimensions")
+    if HK <= 0 or H % HK:
+        raise ValueError("query heads must be a positive multiple of key/value heads")
+    if B <= 0 or H <= 0 or k.shape[0] != B or not 0 < M <= N:
+        raise ValueError("require 0 < M <= N and matching positive batch/head sizes")
+    expected_gate = (B, H, N) if head_first else (B, N, H)
+    if gate.shape != expected_gate or gate.dtype != torch.float32 or gate.device != q.device:
+        raise ValueError("gate must have the matching FP32 shape and device")
+    if sm_scale is not None and (not isinstance(sm_scale, (int, float)) or not math.isfinite(sm_scale)):
+        raise ValueError("scale must be a finite scalar")
+    if isinstance(adaptive_threshold, (int, float)) and (
+        not math.isfinite(adaptive_threshold) or adaptive_threshold > 0
     ):
-        return _tle_forgetting_attention(
-            q, k, v, log_fgate, head_first=head_first, seq_start=seq_start,
-            sm_scale=sm_scale, adaptive_threshold=adaptive_threshold,
-        )
+        raise ValueError("require a finite nonpositive scalar ACP threshold")
 
+
+def _generic_parallel_forgetting_attn(
+    q,
+    k,
+    v,
+    log_fgate,
+    *,
+    head_first=False,
+    seq_start=None,
+    sm_scale=None,
+    adaptive_threshold=None,
+):
+    _validate(q, k, v, log_fgate, head_first, sm_scale, adaptive_threshold)
     dimension = q.shape[-1]
     if dimension not in (16, 32, 60, 64, 100, 128):
         raise ValueError("head dimension must be one of 16, 32, 60, 64, 100, 128")
@@ -546,13 +147,470 @@ def parallel_forgetting_attn(
     groups = heads // kv_heads
     if groups != 1:
         k, v = (t.repeat_interleave(groups, dim=head_axis) for t in (k, v))
-    entry = importlib.import_module(".naive", __package__).forgetting_attention
-    with torch.cuda.device(q.device):
-        output = entry(
-            q, k, v, log_fgate, head_first=head_first, seq_start=seq_start,
-            sm_scale=scale, adaptive_threshold=adaptive_threshold,
+    with torch_device_fn.device(q.device):
+        output = _generic_forgetting_attention(
+            q,
+            k,
+            v,
+            log_fgate,
+            head_first=head_first,
+            seq_start=seq_start,
+            sm_scale=scale,
+            adaptive_threshold=adaptive_threshold,
         )
     return output if dimension == padded else output[..., :dimension].contiguous()
 
 
+def parallel_forgetting_attn(
+    q,
+    k,
+    v,
+    log_fgate,
+    *,
+    head_first=False,
+    seq_start=None,
+    sm_scale=None,
+    adaptive_threshold=None,
+):
+    """Run causal Forgetting Attention through the selected runtime backend."""
+    return resolve_operator("parallel_forgetting_attn", __name__, "_generic_parallel_forgetting_attn")(
+        q,
+        k,
+        v,
+        log_fgate,
+        head_first=head_first,
+        seq_start=seq_start,
+        sm_scale=sm_scale,
+        adaptive_threshold=adaptive_threshold,
+    )
+
+
 forgetting_attention = parallel_forgetting_attn
+
+
+def maybe_contiguous(x):
+    return x.contiguous() if x.stride(-1) != 1 else x
+
+class ForgettingAttention(torch.autograd.Function):
+    events = defaultdict(lambda: {
+        "fwd_start_event": torch_device_fn.Event(enable_timing=True),
+        "fwd_end_event": torch_device_fn.Event(enable_timing=True),
+        "bwd_start_event": torch_device_fn.Event(enable_timing=True),
+        "bwd_end_event": torch_device_fn.Event(enable_timing=True),
+
+        "fwd_find_index_start_event": torch_device_fn.Event(enable_timing=True),
+        "fwd_find_index_end_event": torch_device_fn.Event(enable_timing=True),
+        "bwd_find_index_kv_start_event": torch_device_fn.Event(enable_timing=True),
+        "bwd_find_index_kv_end_event": torch_device_fn.Event(enable_timing=True),
+        "bwd_find_index_q_start_event": torch_device_fn.Event(enable_timing=True),
+        "bwd_find_index_q_end_event": torch_device_fn.Event(enable_timing=True),
+    })
+    info = defaultdict(lambda: {
+        "fwd_time": 0.0,
+        "fwd_count": 0,
+        "bwd_time": 0.0,
+        "bwd_count": 0,
+
+        "fwd_find_index_time": 0.0,
+        "fwd_find_index_count": 0,
+        "bwd_find_index_kv_time": 0.0,
+        "bwd_find_index_kv_count": 0,
+        "bwd_find_index_q_time": 0.0,
+        "bwd_find_index_q_count": 0,
+    })
+
+    @staticmethod
+    def forward(ctx, q, k, v, log_fgate, seq_start, causal, sm_scale, adaptive_threshold, return_log_normalizer, return_start_index, record_time_key, record_attention_time, record_find_index_time):
+        if record_attention_time:
+            ForgettingAttention.events[record_time_key]["fwd_start_event"].record()
+
+
+        assert causal, "Only causal attention is supported"
+        Dq, Dk, Dv = q.shape[-1], k.shape[-1], v.shape[-1]
+        assert Dq == Dk == Dv, "feature size of q, k, v should be equal"
+        assert Dk in {16, 32, 64, 128}, "We only support head dims in {16, 32, 64, 128}"
+
+
+        B, H, M, D = q.shape
+        N = k.shape[2]
+        assert log_fgate.shape == (B, H, N)
+        assert log_fgate.dtype == torch.float32, "log_fgate must be in torch.float32. It is best to do this cast before logsigmoid, e.g., torch.nn.functional.logsigmoid(fgate_logit.float())."
+        if sm_scale is None:
+            sm_scale = 1. / math.sqrt(D)
+
+        if adaptive_threshold is not None:
+            if isinstance(adaptive_threshold, str):
+                assert adaptive_threshold == "auto", f'adaptive_threshold must be either the string "auto", a float, or a Tensor, but got {adaptive_threshold}.'
+                max_q_norm = torch.linalg.vector_norm(q, dim=-1).max(dim=-1).values
+                max_k_norm = torch.linalg.vector_norm(k, dim=-1).max(dim=-1).values
+                assert max_q_norm.size() == max_k_norm.size() == (B, H)
+
+                logit_upper_bound = max_q_norm * max_k_norm * sm_scale
+                tolerance = -10
+                # The bound covers every key, including a cached prefix.
+                adaptive_threshold = -(2 * logit_upper_bound + math.log(N)) + tolerance
+
+            adaptive_threshold = torch.as_tensor(adaptive_threshold, dtype=torch.float, device=q.device)
+            try:
+                adaptive_threshold = torch.broadcast_to(adaptive_threshold, (B, H))
+            except RuntimeError:
+                raise RuntimeError(f'adaptive_threshold must be either the string "auto" or broadcastable to (batch_size, num_heads) = ({B}, {H}), but got {adaptive_threshold.size()}.')
+            assert adaptive_threshold.size() == (B, H)
+
+        if seq_start is not None:
+            has_seq_start = True
+            assert seq_start.shape == (B,)
+        else:
+            has_seq_start = False
+            seq_start = torch.zeros((B,), device=q.device, dtype=torch.long)
+        log_fgate = log_fgate.float()
+        if has_seq_start:
+            log_fgate = log_fgate.clone()
+            # Exclude left padding before the prefix sum to avoid rounding drift.
+            mask_index = (torch.arange(N, device=q.device)[None, None, :] < seq_start[:, None, None])
+            mask_index = torch.broadcast_to(mask_index, log_fgate.size())
+            log_fgate[mask_index] = 0.0
+
+        log_lambda = torch.cumsum(log_fgate, dim=-1, dtype=log_fgate.dtype).float()
+
+        Hk, Hv = k.shape[1], v.shape[1]
+        assert Hk == Hv, "num of heads in k and v should be equal"
+        assert H == Hk, "groupped query attention has not been tested. You can uncomment this if you know what you are doing."
+        assert H % Hk == 0, "number of heads in q must be a multiple of that in k & v"
+        num_groups = H // Hk
+
+        P_SEQ = N - M
+        larger_m = M > N
+        assert (not larger_m), "The key/value tensors must be longer than the query tensor"
+
+
+        q, k, v = maybe_contiguous(q), maybe_contiguous(k), maybe_contiguous(v)
+
+        with torch_device_fn.device(q.device):
+
+            if M > 1:
+                config = get_fwd_config(B, H, M, N, D, causal)
+                BLOCK_M, BLOCK_N, num_stages, num_warps = config
+            else:
+                BLOCK_N = (16 if runtime_device.vendor_name == "ascend"
+                           else min(128, max(16, triton.next_power_of_2(N))))
+                num_stages, num_warps = 1, 4
+                BLOCK_M = 1
+
+            # Ascend needs a smaller compute tile to fit in UB. ACP still
+            # makes one pruning decision per 128-query group.
+            ACP_BLOCK_M = 128 if runtime_device.vendor_name == "ascend" and M > 1 else BLOCK_M
+            launch_options = {"enable_auto_blockify": False} if runtime_device.vendor_name == "ascend" else {}
+
+            divisible_m = M % BLOCK_M == 0
+            divisible_n = N % BLOCK_N == 0
+
+
+            start_index = torch.empty((B, H, triton.cdiv(M, ACP_BLOCK_M)), dtype=torch.long, device=q.device)
+            if adaptive_threshold is not None:
+                grid = (H, B)
+                if record_find_index_time:
+                    ForgettingAttention.events[record_time_key]["fwd_find_index_start_event"].record()
+                _find_start_index_kernel[grid](
+                    log_lambda,
+                    start_index,
+                    adaptive_threshold,
+                    log_lambda.stride(0), log_lambda.stride(1), log_lambda.stride(2),
+                    start_index.stride(0), start_index.stride(1), start_index.stride(2),
+                    adaptive_threshold.stride(0), adaptive_threshold.stride(1),
+                    B, H, M, N, P_SEQ,
+                    BLOCK_M=ACP_BLOCK_M, BLOCK_N=BLOCK_N,
+                    DIVISIBLE_M=M % ACP_BLOCK_M == 0, DIVISIBLE_N=divisible_n,
+                    num_warps=1, **launch_options
+                )
+                if record_find_index_time:
+                    ForgettingAttention.events[record_time_key]["fwd_find_index_end_event"].record()
+                    torch_device_fn.synchronize()
+                    elapsed = ForgettingAttention.events[record_time_key]["fwd_find_index_start_event"].elapsed_time(ForgettingAttention.events[record_time_key]["fwd_find_index_end_event"])
+                    ForgettingAttention.info[record_time_key]["fwd_find_index_time"] += elapsed
+                    ForgettingAttention.info[record_time_key]["fwd_find_index_count"] += 1
+
+            def grid(META):
+                return (triton.cdiv(M, META["BLOCK_M"]), H, B)
+            o = torch.empty_like(q)
+            L = torch.empty((B, H, M), device=q.device, dtype=torch.float32)
+            compiled = _fwd_kernel[grid](
+                q, k, v, log_lambda, seq_start, start_index, sm_scale,
+                L, o,
+                q.stride(0), q.stride(1), q.stride(2), q.stride(3),
+                k.stride(0), k.stride(1), k.stride(2), k.stride(3),
+                v.stride(0), v.stride(1), v.stride(2), v.stride(3),
+                log_lambda.stride(0), log_lambda.stride(1), log_lambda.stride(2),
+                start_index.stride(0), start_index.stride(1), start_index.stride(2),
+                o.stride(0), o.stride(1), o.stride(2), o.stride(3),
+                B, H, M, N, P_SEQ, num_groups,
+                BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_DMODEL=D,
+                ACP_BLOCK_M=ACP_BLOCK_M,
+                IS_CAUSAL=causal, LARGER_M=larger_m, HAS_SEQ_START=has_seq_start,
+                IS_ADAPTIVE=adaptive_threshold is not None,
+                DIVISIBLE_M=divisible_m, DIVISIBLE_N=divisible_n,
+                num_warps=num_warps, num_stages=num_stages, **launch_options
+            )
+
+            record_launch(_fwd_kernel, compiled, (triton.cdiv(M, BLOCK_M), H, B),
+                          dict(BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, num_warps=num_warps, num_stages=num_stages))
+
+        ctx.save_for_backward(q, k, v, o, L, log_lambda, seq_start, adaptive_threshold)
+        ctx.sm_scale = sm_scale
+        ctx.causal = causal
+        ctx.has_seq_start = has_seq_start
+        ctx.record_time_key = record_time_key
+        ctx.record_attention_time = record_attention_time
+        ctx.record_find_index_time = record_find_index_time
+
+        has_extra_return = return_log_normalizer or return_start_index
+
+        if record_attention_time:
+            ForgettingAttention.events[record_time_key]["fwd_end_event"].record()
+            torch_device_fn.synchronize()
+            elapsed = ForgettingAttention.events[record_time_key]["fwd_start_event"].elapsed_time(ForgettingAttention.events[record_time_key]["fwd_end_event"])
+            ForgettingAttention.info[record_time_key]["fwd_time"] += elapsed
+            ForgettingAttention.info[record_time_key]["fwd_count"] += 1
+        if has_extra_return:
+            outs = (
+                o,
+                L if return_log_normalizer else None,
+                start_index if return_start_index else None
+            )
+            return outs
+        return o
+
+    @staticmethod
+    def backward(ctx, *args):
+        raise NotImplementedError("This bundled ACP reference is forward-only")
+
+def _generic_forgetting_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    log_fgate: torch.Tensor,
+    *,
+    head_first: bool = False,
+    seq_start: Optional[torch.Tensor] = None,
+    sm_scale: Optional[float] = None,
+    adaptive_threshold: Optional[Union[Literal["auto"], float, torch.Tensor]] = None,
+):
+    """Run the portable Triton forward path in BHTD layout.
+
+    The caller pads head dimensions and expands grouped KV heads. This function
+    converts BTHD inputs when needed and passes seq_start and ACP settings to
+    the kernel.
+    """
+    for name, entry in dict(q=q, k=k, v=v).items():
+        assert entry.dtype in [torch.float16, torch.bfloat16], f"Only torch.float16 or torch.bfloat16 are supported for q/k/v, but got {entry.dtype} for {name}."
+    if not head_first:
+        q, k, v = [rearrange(item, "b t h d -> b h t d") for item in (q, k, v)]
+        log_fgate = rearrange(log_fgate, "b t h -> b h t")
+    out = ForgettingAttention.apply(q, k, v, log_fgate, seq_start, True, sm_scale, adaptive_threshold, False, False, None, False, False)
+    if not head_first:
+        out = rearrange(out, "b h t d -> b t h d")
+    return out
+
+@triton.jit
+def _fwd_kernel(
+    Q, K, V, LOG_LAMBDA, SEQ_START, START_INDEX, sm_scale,
+    L, O,
+    stride_qz, stride_qh, stride_qm, stride_qk,
+    stride_kz, stride_kh, stride_kn, stride_kk,
+    stride_vz, stride_vh, stride_vn, stride_vk,
+    stride_log_lambda_z, stride_log_lambda_h, stride_log_lambda_n,
+    stride_start_index_z, stride_start_index_h, stride_start_index_mb,
+    stride_oz, stride_oh, stride_om, stride_ok,
+    Z, H, M, N, P_SEQ,
+    num_groups,
+    BLOCK_M: tl.constexpr, BLOCK_DMODEL: tl.constexpr, BLOCK_N: tl.constexpr,
+    ACP_BLOCK_M: tl.constexpr,
+    IS_CAUSAL: tl.constexpr, LARGER_M: tl.constexpr, HAS_SEQ_START: tl.constexpr,
+    IS_ADAPTIVE: tl.constexpr,
+    DIVISIBLE_M: tl.constexpr, DIVISIBLE_N: tl.constexpr,
+):
+    input_dtype = Q.dtype.element_ty
+    start_m = tl.program_id(0)
+    off_h = tl.program_id(1)
+    off_z = tl.program_id(2)
+
+    log2e: tl.constexpr = 1.4426950408889634
+    loge2: tl.constexpr = 0.6931471805599453
+    qk_scale = sm_scale * log2e
+
+    off_hk = off_h // num_groups
+    Q += off_z * stride_qz + off_h * stride_qh
+    K += off_z * stride_kz + off_hk * stride_kh
+    V += off_z * stride_vz + off_hk * stride_vh
+    LOG_LAMBDA += off_z * stride_log_lambda_z + off_h * stride_log_lambda_h
+    O += off_z * stride_oz + off_h * stride_oh
+    L += (off_z * H + off_h) * M # l's shape is (B, H, M)
+
+    offs_m_base = tl.arange(0, BLOCK_M)
+    offs_m = start_m * BLOCK_M + offs_m_base
+    offs_n_base = tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_DMODEL)
+
+
+    q_ptrs = Q + (offs_m[:, None] * stride_qm + offs_k[None, :] * stride_qk) # (BLOCK_M, BLOCK_DMODEL)
+    log_lambda_out_ptrs = LOG_LAMBDA + (P_SEQ + offs_m) * stride_log_lambda_n
+    o_ptrs = O + (offs_m[:, None] * stride_om + offs_k[None, :] * stride_ok) # (BLOCK_M, BLOCK_DMODEL)
+    l_ptrs = L + offs_m
+
+    m_i = tl.full([BLOCK_M], value=-float("inf"), dtype=tl.float32)
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_M, BLOCK_DMODEL], dtype=tl.float32)
+
+    if DIVISIBLE_M:
+        q = tl.load(q_ptrs)
+        log_lambda_out = tl.load(log_lambda_out_ptrs)
+    else:
+        mask_m = offs_m < M
+        q = tl.load(q_ptrs, mask=mask_m[:, None])
+        log_lambda_out = tl.load(log_lambda_out_ptrs, mask=mask_m)
+
+    # Clamp the causal key bound to N, including the final partial query tile.
+    if IS_CAUSAL:
+        hi = tl.minimum(N, P_SEQ + (start_m + 1) * BLOCK_M)
+        if LARGER_M:
+            hi = tl.maximum(0, hi)
+    else:
+        hi = N
+
+    offs_n_init = offs_n_base
+
+    if HAS_SEQ_START:
+        SEQ_START += off_z
+        seq_start = tl.load(SEQ_START)
+        lo = tl.minimum(seq_start, hi)
+    else:
+        lo = 0
+        seq_start = 0
+
+    if IS_ADAPTIVE:
+        # Map each compute tile to its ACP query group.
+        START_INDEX += (off_z * stride_start_index_z + off_h * stride_start_index_h
+                        + (start_m * BLOCK_M // ACP_BLOCK_M) * stride_start_index_mb)
+        start_index = tl.load(START_INDEX)
+        lo = tl.maximum(start_index, lo)
+    lo = (lo // BLOCK_N) * BLOCK_N
+    offs_n_init += lo
+
+    k_ptrs = K + (offs_k[:, None] * stride_kk + offs_n_init[None, :] * stride_kn) # (BLOCK_DMODEL, BLOCK_N)
+    v_ptrs = V + (offs_n_init[:, None] * stride_vn + offs_k[None, :] * stride_vk) # (BLOCK_N, BLOCK_DMODEL)
+    log_lambda_in_ptrs = LOG_LAMBDA + (offs_n_init * stride_log_lambda_n) # (BLOCK_N, BLOCK_DMODEL)
+    for start_n in range(lo, hi, BLOCK_N):
+        start_n = tl.multiple_of(start_n, BLOCK_N)
+        offs_n = start_n + offs_n_base
+
+        if DIVISIBLE_N:
+            k = tl.load(k_ptrs)
+            v = tl.load(v_ptrs)
+            log_lambda_in = tl.load(log_lambda_in_ptrs)
+        else:
+            mask_n = offs_n < N
+            k = tl.load(k_ptrs, mask=mask_n[None, :])
+            v = tl.load(v_ptrs, mask=mask_n[:, None])
+            log_lambda_in = tl.load(log_lambda_in_ptrs, mask=mask_n)
+
+        if BLOCK_M > 1:
+            s = tl.dot(q, k, input_precision="ieee") * qk_scale
+        else:
+            s = tl.sum((q.T * k).to(tl.float32), axis=0, keep_dims=True) * qk_scale
+        decay_bias = log_lambda_out[:, None] - log_lambda_in[None, :]
+        s += decay_bias * log2e
+
+        if not DIVISIBLE_N:
+            s = tl.where(mask_n[None, :], s, float("-inf"))
+        if IS_CAUSAL:
+            causal_mask = (P_SEQ + offs_m[:, None]) >= offs_n[None, :]
+            s = tl.where(causal_mask, s, float("-inf"))
+        if HAS_SEQ_START:
+            s = tl.where(offs_n[None, :] >= seq_start, s, float("-inf"))
+
+
+        m_i_new = tl.maximum(m_i, tl.max(s, 1))
+        alpha = tl.math.exp2((m_i - m_i_new))
+        p = tl.math.exp2(s - m_i_new[:, None])
+
+        p_sum = tl.sum(p, 1)
+
+
+        acc *= alpha[:, None]
+        if BLOCK_M > 1:
+            acc += tl.dot(p.to(input_dtype), v, input_precision="ieee")
+        else:
+            acc += tl.sum(p.T * v, axis=0, keep_dims=True)
+
+        l_i = l_i * alpha + p_sum
+        m_i = m_i_new
+        k_ptrs += BLOCK_N * stride_kn
+        v_ptrs += BLOCK_N * stride_vn
+        log_lambda_in_ptrs += BLOCK_N * stride_log_lambda_n
+
+    if IS_CAUSAL and (LARGER_M or HAS_SEQ_START):
+        is_empty_line = (offs_m + P_SEQ) < seq_start
+        acc = tl.where(is_empty_line[:, None], 0.0, acc * (1.0 / l_i[:, None]))
+        l = tl.where(is_empty_line, float("-inf"), m_i * loge2 + tl.log(l_i))
+    else:
+        acc = acc * (1.0 / l_i[:, None])
+        l = m_i * loge2 + tl.log(l_i) # log(normalizer)
+
+
+    if DIVISIBLE_M:
+        tl.store(l_ptrs, l)
+        tl.store(o_ptrs, acc.to(input_dtype))
+    else:
+        tl.store(l_ptrs, l, mask=mask_m)
+        tl.store(o_ptrs, acc.to(input_dtype), mask=mask_m[:, None])
+
+@triton.jit
+def _find_start_index_kernel(
+    LOG_LAMBDA,
+    START_INDEX,
+    THRESHOLD,
+    stride_log_lambda_z, stride_log_lambda_h, stride_log_lambda_n,
+    stride_start_index_z, stride_start_index_h, stride_start_index_mb,
+    stride_threshold_z, stride_threshold_h,
+    Z, H, M, N, P_SEQ,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    DIVISIBLE_M: tl.constexpr, DIVISIBLE_N: tl.constexpr,
+):
+    off_h = tl.program_id(0)
+    off_z = tl.program_id(1)
+
+    LOG_LAMBDA += off_z * stride_log_lambda_z + off_h * stride_log_lambda_h
+    START_INDEX += off_z * stride_start_index_z + off_h * stride_start_index_h
+    THRESHOLD += off_z * stride_threshold_z + off_h * stride_threshold_h
+    start_index = 0
+
+    log_lambda_out_ptr = LOG_LAMBDA + P_SEQ * stride_log_lambda_n
+    start_index_ptr = START_INDEX
+
+
+
+    threshold = tl.load(THRESHOLD)
+    for start_m in range(0, M, BLOCK_M):
+        start_m = tl.multiple_of(start_m, BLOCK_M)
+
+        log_lambda_out = tl.load(log_lambda_out_ptr)
+
+        offset_n = start_index + BLOCK_N - 1
+        if not DIVISIBLE_N:
+            offset_n = tl.minimum(N - 1, offset_n)
+        log_lambda_in = tl.load(LOG_LAMBDA + offset_n * stride_log_lambda_n)
+        decay = log_lambda_out - log_lambda_in
+
+        while decay < threshold:
+            start_index += BLOCK_N
+
+            offset_n = start_index + BLOCK_N - 1
+            if not DIVISIBLE_N:
+                offset_n = tl.minimum(N - 1, offset_n)
+            log_lambda_in = tl.load(LOG_LAMBDA + offset_n * stride_log_lambda_n)
+            decay = log_lambda_out - log_lambda_in
+
+
+        tl.store(start_index_ptr, start_index.to(START_INDEX.dtype.element_ty))
+        start_index_ptr += stride_start_index_mb
+        log_lambda_out_ptr += stride_log_lambda_n * BLOCK_M

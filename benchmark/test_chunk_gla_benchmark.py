@@ -30,6 +30,7 @@ DEFAULT_WARMUP = 10
 DEFAULT_REP = 20
 
 _fla_chunk_gla = None
+#Temporarily disable FLA comparison due to benchmark timeouts on Ascend.
 if test_backend.is_nvidia():
     try:
         from fla.ops.gla import chunk_gla as _fla_chunk_gla
