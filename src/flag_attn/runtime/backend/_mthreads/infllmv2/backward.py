@@ -5,7 +5,7 @@
 import triton
 import triton.language as tl
 
-from .forward import _dropout_keep_mask, _score_tile
+from .forward import _compute_attention_scores, _dropout_keep_mask
 
 
 @triton.jit
@@ -74,8 +74,6 @@ def _infllmv2_attn_bwd_kernel(
     tl.store(DQ + q_offsets, acc, valid)
 
 
-
-
 # Each program owns its output tile. KV owners traverse query heads and
 # queries in fixed order, so no atomics are used for the extended API.
 @triton.jit
@@ -122,8 +120,10 @@ def _infllmv2_varlen_bwd_kernel(
         y = tl.load(Out + qi, qm, 0.)
         delta = tl.sum(grad.to(tl.float32) * y.to(tl.float32), 1)
         norm = tl.load(LSE + rows * H + h, rows < nq, float("inf"))
-        z, derivative = _score_tile(q, k, rows, cols, h, nq, nk, Mask, Slopes, scale, cap,
-                                    H, MASK_H, PACK_GROUP, LEFT, RIGHT, SOFTCAP)
+        z, derivative = _compute_attention_scores(
+            q, k, rows, cols, h, nq, nk, Mask, Slopes, scale, cap,
+            H, MASK_H, PACK_GROUP, LEFT, RIGHT, SOFTCAP,
+        )
         p = tl.exp(z - norm[:, None])
         dp = tl.dot(grad, tl.trans(v))
         weights = p

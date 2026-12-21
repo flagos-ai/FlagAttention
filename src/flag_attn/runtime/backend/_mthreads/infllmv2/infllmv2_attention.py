@@ -4,6 +4,7 @@
 
 from itertools import pairwise
 from operator import index
+from typing import TYPE_CHECKING
 
 import torch
 import triton
@@ -30,6 +31,9 @@ from .forward import (
     topk_to_uint64,
     uint64_to_bool,
 )
+
+if TYPE_CHECKING:
+    from flag_attn.infllmv2.operator import InfLLMV2Config
 
 # Measured dispatch thresholds in row programs per compute unit on MTT S5000.
 _SPARSE_ROWS_PER_UNIT = 10
@@ -168,9 +172,17 @@ __all__ = [
 
 
 def infllmv2_attention(
-    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, *, config=None,
-    softmax_scale=None,
-):
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    *,
+    config: "InfLLMV2Config | None" = None,
+    softmax_scale: float | None = None,
+) -> torch.Tensor:
     """Run packed attention with each Q sequence aligned to its KV suffix."""
     from flag_attn.infllmv2.operator import InfLLMV2Config, _validate_packed_inputs
 
@@ -215,8 +227,15 @@ def infllmv2_attention(
 
 
 def infllmv2_decode(
-    q, k_cache, v_cache, cu_seqlens_k, max_seqlen_k, *, config=None, softmax_scale=None,
-):
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_k: int,
+    *,
+    config: "InfLLMV2Config | None" = None,
+    softmax_scale: float | None = None,
+) -> torch.Tensor:
     """Decode one query per sequence, with the current token already in KV."""
     batch_size = cu_seqlens_k.numel() - 1
     if q.ndim != 3 or q.size(0) != batch_size:
@@ -348,7 +367,7 @@ def _validate_extended_inputs(q, k, v, table, slopes, ids=None):
         raise ValueError("Invalid grouped attention dimensions")
 
 
-def _attention_parameters(q, k, mask_heads, scale, cap, dropout, causal, window, pack_group=1):
+def _build_attention_parameters(q, k, mask_heads, scale, cap, dropout, causal, window, pack_group=1):
     heads, dim = q.shape[-2:]
     if not 0 <= dropout < 1:
         raise ValueError("Invalid dropout probability")
@@ -391,7 +410,7 @@ class _VarlenAttention(torch.autograd.Function):
                 raise ValueError("Sequence exceeds declared maximum")
             selected = None if ids is None else ids[:, start:end]
             mask, count = _pack_topk_mask(selected, end - start, q.size(1), len(keys))
-            params = _attention_parameters(q, k, count, scale, cap, dropout, causal, window, group)
+            params = _build_attention_parameters(q, k, count, scale, cap, dropout, causal, window, group)
             configs.append(params)
             _run_sequence_attention(
                 q[start:end], keys, values, out[start:end], stats[start:end], mask,
@@ -446,11 +465,24 @@ class _VarlenAttention(torch.autograd.Function):
 
 
 def infllmv2_attn_varlen_func(
-    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
-    dropout_p=0.0, softmax_scale=None, causal=False, window_size=(-1, -1),
-    softcap=0.0, alibi_slopes=None, deterministic=False, return_attn_probs=False,
-    block_table=None, topk_idx=None,
-):
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    dropout_p: float = 0.0,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    window_size: tuple[int, int] = (-1, -1),
+    softcap: float = 0.0,
+    alibi_slopes: torch.Tensor | None = None,
+    deterministic: bool = False,
+    return_attn_probs: bool = False,
+    block_table: torch.Tensor | None = None,
+    topk_idx: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Both values of deterministic use fixed-order, per-owner backward reductions."""
     del deterministic
     _validate_extended_inputs(q, k, v, block_table, alibi_slopes, topk_idx)
@@ -478,11 +510,24 @@ def infllmv2_attn_varlen_func(
 
 
 def infllmv2_attn_stage1(
-    q, k, v, cu_seqlens_q, cu_seqlens_k, cu_seqlens_v, max_seqlen_q, max_seqlen_k,
-    dropout_p=0.0, softmax_scale=None, causal=False, window_size=(-1, -1),
-    softcap=0.0, alibi_slopes=None, deterministic=False, return_attn_probs=True,
-    block_table=None,
-):
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    cu_seqlens_v: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    dropout_p: float = 0.0,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    window_size: tuple[int, int] = (-1, -1),
+    softcap: float = 0.0,
+    alibi_slopes: torch.Tensor | None = None,
+    deterministic: bool = False,
+    return_attn_probs: bool = True,
+    block_table: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Compute fine-key scores using the coarse-key log partition.
 
     Like the OpenBMB CUDA wrapper, Stage 1 always returns scores for TopK,
@@ -547,12 +592,27 @@ def _apply_rotary_embedding(x, cos, sin, start, interleaved, advance):
 
 @torch.no_grad()
 def infllmv2_attn_with_kvcache(
-    q, k_cache, v_cache, k=None, v=None, rotary_cos=None, rotary_sin=None,
-    cache_seqlens=None, cache_batch_idx=None, cache_leftpad=None, block_table=None,
-    softmax_scale=None, causal=False, window_size=(-1, -1), softcap=0.0,
-    rotary_interleaved=True, alibi_slopes=None, num_splits=0,
-    return_softmax_lse=False, topk_idx=None,
-):
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k: torch.Tensor | None = None,
+    v: torch.Tensor | None = None,
+    rotary_cos: torch.Tensor | None = None,
+    rotary_sin: torch.Tensor | None = None,
+    cache_seqlens: torch.Tensor | int | None = None,
+    cache_batch_idx: torch.Tensor | None = None,
+    cache_leftpad: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    window_size: tuple[int, int] = (-1, -1),
+    softcap: float = 0.0,
+    rotary_interleaved: bool = True,
+    alibi_slopes: torch.Tensor | None = None,
+    num_splits: int = 0,
+    return_softmax_lse: bool = False,
+    topk_idx: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Append optional K/V in place. Cache lengths are owned by the caller."""
     if (k is None) != (v is None) or (rotary_cos is None) != (rotary_sin is None):
         raise ValueError("Pass K/V and rotary cos/sin in pairs")
@@ -609,8 +669,6 @@ def infllmv2_attn_with_kvcache(
         cache_seqlens = capacity
     lengths = ([cache_seqlens] * batch if isinstance(cache_seqlens, int)
                else cache_seqlens.tolist())
-    if not len(slots) == len(left) == len(lengths) == batch:
-        raise ValueError("Expected one cache index and length per request")
     scale = dim ** -0.5 if softmax_scale is None else float(softmax_scale)
     softcap = float(softcap)
     append = 0 if k is None else k.size(1)
@@ -644,7 +702,7 @@ def infllmv2_attn_with_kvcache(
             if topk_idx is not None:
                 ids = topk_idx[b] if topk_idx.ndim == 4 else topk_idx[:, b * nq:(b + 1) * nq]
             mask, count = _pack_topk_mask(ids, nq, heads, end - left[b])
-            params = _attention_parameters(query, k_cache, count, scale, softcap, 0., causal, window_size)
+            params = _build_attention_parameters(query, k_cache, count, scale, softcap, 0., causal, window_size)
             plans.append((query.contiguous(), keys, table, mask, params, _get_alibi_slopes(alibi_slopes, b)))
 
         result = q.new_empty(q.shape)

@@ -2,10 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """MUSA InfLLM-V2 routing, attention, mask and cache kernels."""
 
+from typing import TYPE_CHECKING
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra.musa import libdevice
+
+if TYPE_CHECKING:
+    from flag_attn.infllmv2.operator import InfLLMV2Config
+
+# The low bits encode the reversed block ID for stable tie-breaking.
+_BLOCK_ID_BITS = tl.constexpr(16)
+_MAX_BLOCK_COUNT = tl.constexpr(1 << _BLOCK_ID_BITS.value)
+_BLOCK_ID_MASK = tl.constexpr(_MAX_BLOCK_COUNT.value - 1)
+_BF16_POS_INF = tl.constexpr(0x7F80)
+_FORCED_BLOCK_PRIORITY = tl.constexpr(0x7FFF)
 
 
 @triton.jit
@@ -146,10 +158,10 @@ def _infllmv2_stage1_kernel(
 @triton.jit
 def _store_topk_blocks(Out, keys, rank, TOPK: tl.constexpr, WIDTH: tl.constexpr):
     best = tl.topk(keys, WIDTH)
-    selected = 65535 - (best & 65535).to(tl.int32)
+    selected = _BLOCK_ID_MASK - (best & _BLOCK_ID_MASK).to(tl.int32)
     if WIDTH != TOPK:
         # Discard lower scores before restoring the winners to KV order.
-        selected = tl.where(rank < TOPK, selected, 65536)
+        selected = tl.where(rank < TOPK, selected, _MAX_BLOCK_COUNT)
     tl.store(Out + rank, tl.sort(selected), rank < TOPK)
 
 
@@ -167,26 +179,35 @@ def _infllmv2_select_blocks_kernel(
     visible = tl.minimum(blocks, tl.cdiv(length - (end - row) + 1, BLOCK_SIZE))
     index = head.to(tl.int64) * rows + row
     out = Out + index * TOPK
-    width: tl.constexpr = triton.next_power_of_2(TOPK)
-    rank = tl.arange(0, width)
+    selection_width: tl.constexpr = triton.next_power_of_2(TOPK)
+    rank = tl.arange(0, selection_width)
     if visible <= TOPK:
         tl.store(out + rank, tl.where(rank < visible, rank, -1), rank < TOPK)
         return
-    # Pre-pooled scores can be signed FP32. Preserve all bits and prefer smaller IDs on ties.
+    # Pre-pooled scores can be signed FP32. Canonicalize both zeros before ordering by sign.
     block = tl.arange(0, BLOCKS_PER_ROW)
     score = tl.load(Scores + index * blocks + block, block < visible, 0.).to(tl.float32)
     score = tl.where(score == score, score, -float("inf"))
     bits = score.to(tl.uint32, bitcast=True)
-    ordered = bits ^ tl.where(bits >> 31 != 0, 0xFFFFFFFF, 0x80000000).to(tl.uint32)
-    key = (ordered.to(tl.int64) << 16) | (65535 - block).to(tl.int64)
-    _store_topk_blocks(out, tl.where(block < visible, key, 0), rank, TOPK, width)
+    bits = tl.where(score == 0., 0, bits).to(tl.uint32)
+    sortable_bits = bits ^ tl.where(bits >> 31 != 0, 0xFFFFFFFF, 0x80000000).to(tl.uint32)
+    key = (sortable_bits.to(tl.int64) << _BLOCK_ID_BITS) | (_BLOCK_ID_MASK - block).to(tl.int64)
+    _store_topk_blocks(out, tl.where(block < visible, key, 0), rank, TOPK, selection_width)
 
 
-def select_blocks(block_score, cu_seqlens_q, topk, block_size=64, cu_seqlens_k=None, *, _allow_tle=True):
+def select_blocks(
+    block_score: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    topk: int,
+    block_size: int = 64,
+    cu_seqlens_k: torch.Tensor | None = None,
+    *,
+    _allow_tle: bool = True,
+) -> torch.Tensor:
     """Select from pre-pooled [KV heads, tokens, blocks] scores."""
     from flag_attn.infllmv2.forward import select_blocks as standard_select_blocks
 
-    if topk <= 0 or topk & (topk - 1) == 0:
+    if topk <= 0 or (topk & (topk - 1)) == 0:
         return standard_select_blocks(
             block_score, cu_seqlens_q, topk, block_size, cu_seqlens_k, _allow_tle=_allow_tle,
         )
@@ -195,8 +216,8 @@ def select_blocks(block_score, cu_seqlens_q, topk, block_size=64, cu_seqlens_k=N
     if not all(t.is_contiguous() for t in (block_score, cu_seqlens_q, cu_seqlens_k)):
         raise ValueError("InfLLM-V2 Triton kernels require contiguous tensors")
     heads, rows, blocks = block_score.shape
-    if block_size <= 0 or max(blocks, topk) > 65536:
-        raise ValueError("Expected positive block size and at most 65536 blocks")
+    if block_size <= 0 or max(blocks, topk) > _MAX_BLOCK_COUNT.value:
+        raise ValueError(f"Expected positive block size and at most {_MAX_BLOCK_COUNT.value} blocks")
     out = block_score.new_empty((heads, rows, topk), dtype=torch.int32)
     if rows and heads:
         max_q = int(cu_seqlens_q.diff().max().item())
@@ -250,8 +271,8 @@ def _infllmv2_pool_topk_kernel(
     bits = value.to(Scores.dtype.element_ty).to(tl.uint16, bitcast=True).to(tl.uint32)
     # Reserve a priority above +inf for mandatory blocks. Otherwise a
     # saturated remote score could displace the suffix consumed by Stage 2.
-    bits = tl.where(forced, 0x7FFF, tl.minimum(bits, 0x7F80)).to(tl.uint32)
-    key = (bits << 16) | (65535 - block).to(tl.uint32)
+    bits = tl.where(forced, _FORCED_BLOCK_PRIORITY, tl.minimum(bits, _BF16_POS_INF)).to(tl.uint32)
+    key = (bits << _BLOCK_ID_BITS) | (_BLOCK_ID_MASK - block).to(tl.uint32)
     keys = tl.where(block <= last_block, key, 0).to(tl.uint32)
     _store_topk_blocks(out, keys, rank, TOPK, selection_width)
 
@@ -261,14 +282,21 @@ _PAIRED_ROWS_PER_UNIT = 32
 
 
 def select_kv_blocks(
-    q, k, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, config, softmax_scale,
-):
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    config: "InfLLMV2Config | None",
+    softmax_scale: float,
+) -> torch.Tensor:
     k1_size, k1_stride = config.k1_kernel_size, config.k1_stride
     k2_size, k2_stride = config.k2_kernel_size, config.k2_stride
     block_size, topk = config.block_size, config.topk
     blocks_per_row = triton.next_power_of_2(max(topk, triton.cdiv(max_seqlen_k, block_size)))
-    if blocks_per_row > 65536 or topk <= 0:
-        raise ValueError("Expected positive topk and at most 65536 blocks")
+    if blocks_per_row > _MAX_BLOCK_COUNT.value or topk <= 0:
+        raise ValueError(f"Expected positive topk and at most {_MAX_BLOCK_COUNT.value} blocks")
     fine_k = _compress_keys(k, cu_seqlens_k, max_seqlen_k, k1_size, k1_stride)
     coarse_k = _compress_keys(k, cu_seqlens_k, max_seqlen_k, k2_size, k2_stride)
     total_q, num_q_heads, head_dim = q.shape
@@ -389,8 +417,6 @@ def _infllmv2_attn_fwd_kernel(
         tl.store(LSE + head, row_max * 0.6931471805599453 + tl.log(row_sum), g < GROUP_SIZE)
 
 
-
-
 @triton.jit
 def _infllmv2_shared_window_fwd_kernel(
     Q, K, V, Out, WindowLog2SumExp, prefix_len, softmax_scale, NUM_KV_HEADS: tl.constexpr,
@@ -505,7 +531,7 @@ def _infllmv2_packed_window_fwd_kernel(
 
 
 @triton.jit
-def _or_bits(a, b):
+def _bitwise_or_reduce(a, b):
     return a | b
 
 
@@ -521,7 +547,7 @@ def _infllmv2_pack_mask_kernel(X, Out, width, words, TOPK: tl.constexpr, TILE: t
         col = word * 64 + i
         enabled = tl.load(X + row * width + col, col < width, 0) != 0
     bits = enabled.to(tl.int64) << (col & 63).to(tl.int64)
-    tl.store(Out + pid, tl.reduce(bits, 0, _or_bits))
+    tl.store(Out + pid, tl.reduce(bits, 0, _bitwise_or_reduce))
 
 
 @triton.jit
@@ -545,11 +571,16 @@ def _pack_block_mask(x, length, topk):
     return out, length
 
 
-def blockmask_to_uint64(blockmask):
+def blockmask_to_uint64(blockmask: torch.Tensor) -> tuple[torch.Tensor, int]:
     return _pack_block_mask(blockmask, blockmask.size(-1), False)
 
 
-def topk_to_uint64(topk_idx, max_seqlen_k, block_size, memory_buffer=None):
+def topk_to_uint64(
+    topk_idx: torch.Tensor,
+    max_seqlen_k: int,
+    block_size: int,
+    memory_buffer: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, int]:
     if topk_idx.dtype != torch.int32 or block_size <= 0:
         raise ValueError("Expected int32 indices and positive block size")
     # OpenBMB accepts this argument but always allocates independent storage.
@@ -559,7 +590,7 @@ def topk_to_uint64(topk_idx, max_seqlen_k, block_size, memory_buffer=None):
     return _pack_block_mask(topk_idx, triton.cdiv(max_seqlen_k, block_size), True)
 
 
-def uint64_to_bool(uint64_array, last_dim_size):
+def uint64_to_bool(uint64_array: torch.Tensor, last_dim_size: int) -> torch.Tensor:
     if not 0 <= last_dim_size <= 64 * uint64_array.size(-1):
         raise ValueError("Invalid mask length")
     out = uint64_array.new_empty((*uint64_array.shape[:-1], last_dim_size), dtype=torch.bool)
@@ -608,7 +639,14 @@ def _max_pool_block_scores(input, bounds, blocks, local, initial, block_size, st
     return out
 
 
-def max_pooling_1d(input, cache_len, local_blocks, init_blocks, block_size=64, stride=16):
+def max_pooling_1d(
+    input: torch.Tensor,
+    cache_len: int,
+    local_blocks: int,
+    init_blocks: int,
+    block_size: int = 64,
+    stride: int = 16,
+) -> torch.Tensor:
     blocks = triton.cdiv(input.size(1) + cache_len, block_size)
     return _max_pool_block_scores(
         input, [(0, input.size(1), input.size(2), cache_len)], blocks,
@@ -617,9 +655,17 @@ def max_pooling_1d(input, cache_len, local_blocks, init_blocks, block_size=64, s
 
 
 def max_pooling_1d_varlen(
-    input, cu_seqlens_q, cu_seqlens_k, cache_lens, max_seqlen_q, max_seqlen_k,
-    local_blocks, init_blocks, block_size=64, stride=16,
-):
+    input: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    cache_lens: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    local_blocks: int,
+    init_blocks: int,
+    block_size: int = 64,
+    stride: int = 16,
+) -> torch.Tensor:
     if any(x.dtype != torch.int32 for x in (cu_seqlens_q, cu_seqlens_k, cache_lens)):
         raise TypeError("Pooling lengths must be int32")
     query_offsets = cu_seqlens_q.tolist()
@@ -651,9 +697,11 @@ def _in_attention_window(distance, LEFT: tl.constexpr, RIGHT: tl.constexpr):
 
 
 @triton.jit
-def _score_tile(q, k, rows, cols, h, nq, nk, Mask, Slopes, scale, cap,
-                H: tl.constexpr, MASK_H: tl.constexpr, PACK_GROUP: tl.constexpr, LEFT: tl.constexpr,
-                RIGHT: tl.constexpr, SOFTCAP: tl.constexpr):
+def _compute_attention_scores(
+    q, k, rows, cols, h, nq, nk, Mask, Slopes, scale, cap,
+    H: tl.constexpr, MASK_H: tl.constexpr, PACK_GROUP: tl.constexpr,
+    LEFT: tl.constexpr, RIGHT: tl.constexpr, SOFTCAP: tl.constexpr,
+):
     distance = rows[:, None] + (nk - nq) - cols[None, :]
     valid = (rows[:, None] < nq) & (cols[None, :] < nk) & _in_attention_window(distance, LEFT, RIGHT)
     if MASK_H:
@@ -710,8 +758,10 @@ def _infllmv2_varlen_fwd_kernel(
         kv = (cols[:, None] * HK + h // (H // HK)) * D + d[None, :]
         active = (cols[:, None] < nk) & (d[None, :] < D)
         k = tl.load(K + kv, active, 0.)
-        z, _ = _score_tile(q, k, rows, cols, h, nq, nk, Mask, Slopes, scale, cap,
-                           H, MASK_H, PACK_GROUP, LEFT, RIGHT, SOFTCAP)
+        z, _ = _compute_attention_scores(
+            q, k, rows, cols, h, nq, nk, Mask, Slopes, scale, cap,
+            H, MASK_H, PACK_GROUP, LEFT, RIGHT, SOFTCAP,
+        )
         if DROP:
             keep = _dropout_keep_mask(seed, h, rows, cols, nq, nk, dropout)
         if EXPORT:
