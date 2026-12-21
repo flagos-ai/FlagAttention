@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import copy
+from functools import partial
 
 import torch
 import triton
@@ -84,7 +85,13 @@ def _copy_autotune_configs(configs):
     return copy.deepcopy(list(configs))
 
 
-def parallax_prune_configs(configs, named_args, **kwargs):
+# (BS, warps, stages) shortlisted for fixed-length BW1000 training.
+_FWD_TILES = {64: ((32, 2, 2), (32, 4, 2)), 128: ((32, 4, 1), (32, 4, 2))}
+_DQR_FUSED_TILES = {64: ((16, 2, 1), (32, 4, 1))}
+_DKV_GROUPED_TILES = {64: ((32, 4, 1), (32, 4, 2))}
+
+
+def parallax_prune_configs(configs, named_args, *, training_tiles=None, **kwargs):
     """Keep the matching head tile and preserve one fixed varlen config."""
     head_dim = _autotune_arg(named_args, kwargs, "K")
     if head_dim is None:
@@ -99,6 +106,21 @@ def parallax_prune_configs(configs, named_args, **kwargs):
 
     cu_seqlens = _autotune_arg(named_args, kwargs, "cu_seqlens")
     if cu_seqlens is None:
+        if _autotune_arg(named_args, kwargs, "STORE_AUX"):
+            training_tiles = _FWD_TILES
+        if training_tiles and expected_bk in training_tiles:
+            q = _autotune_arg(named_args, kwargs, "q")
+            if (
+                q is not None
+                and q.dtype in (torch.float16, torch.bfloat16)
+                and triton.runtime.driver.active.get_current_target().arch == "gfx936"
+            ):
+                tiles = training_tiles[expected_bk]
+                shortlist = [
+                    cfg for cfg in valid
+                    if (cfg.kwargs["BS"], cfg.num_warps, cfg.num_stages) in tiles
+                ]
+                return _copy_autotune_configs(shortlist or valid)
         return _copy_autotune_configs(valid)
 
     block_t = _autotune_arg(named_args, kwargs, "BT")
@@ -344,7 +366,7 @@ def parallel_parallax_fwd_kernel_short_multi(
 
 @triton.autotune(
     configs=PARALLAX_FWD_CONFIGS,
-    key=["T", "K", "G", "WINDOW_SIZE_LEFT", "IS_VARLEN"],
+    key=["T", "K", "G", "WINDOW_SIZE_LEFT", "IS_VARLEN", "STORE_AUX"],
     prune_configs_by={"early_config_prune": parallax_prune_configs},
 )
 @triton.heuristics(
@@ -1227,7 +1249,9 @@ def _parallel_parallax_bwd_kernel_dqr(
     configs=PARALLAX_DQR_CONFIGS,
     key=["T", "K", "G", "WINDOW_SIZE_LEFT", "IS_VARLEN"],
     reset_to_zero=["grad_q", "grad_r"],
-    prune_configs_by={"early_config_prune": parallax_prune_configs},
+    prune_configs_by={
+        "early_config_prune": partial(parallax_prune_configs, training_tiles=_DQR_FUSED_TILES),
+    },
 )
 @triton.heuristics(
     {
@@ -1610,7 +1634,9 @@ def parallel_parallax_bwd_kernel_dkv(
 @triton.autotune(
     configs=PARALLAX_DKV_CONFIGS,
     key=["T", "K", "G", "WINDOW_SIZE_LEFT", "IS_VARLEN"],
-    prune_configs_by={"early_config_prune": parallax_prune_configs},
+    prune_configs_by={
+        "early_config_prune": partial(parallax_prune_configs, training_tiles=_DKV_GROUPED_TILES),
+    },
 )
 @triton.heuristics(
     {
