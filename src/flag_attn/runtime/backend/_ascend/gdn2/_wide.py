@@ -1,3 +1,6 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """TLE-Raw fallback for the dense one-, two- and four-panel layouts on 910B.
 
 The public entry selects the Struct kernels for all other layouts. Both stages
@@ -12,15 +15,28 @@ from triton.experimental.tle.language import raw as tle_raw
 from triton.experimental.tle.raw import dialect
 
 
-_GROUPS = 20
 _TILE = 64
 
 
+@lru_cache(maxsize=8)
+def _groups(device):
+    # wide.cpp targets C220 and pairs one Cube with two Vector cores.
+    props = torch.npu.get_device_properties(device)
+    if not getattr(props, "name", "").startswith("Ascend910B"):
+        return 0
+    cubes = getattr(props, "cube_core_num", 0)
+    vectors = getattr(props, "vector_core_num", 0)
+    return cubes if cubes > 0 and vectors == 2 * cubes else 0
+
+
 def supports(q, v, scale):
+    groups = _groups(q.device)
+    if not groups:
+        return False
     b, t, heads, k = q.shape
     width = v.shape[-1]
     # Amortize the host gate check and two launches on narrow inputs.
-    if k == _TILE and b * t * heads < 16 * _GROUPS * _TILE:
+    if k == _TILE and b * t * heads < 16 * groups * _TILE:
         return False
     # L1 holds three inverse tiles, four K panels, 24 V panels and I.
     return (
@@ -124,9 +140,10 @@ def prepare(q, k, v, g, erase, gain):
     last = q.new_empty((b * t // _TILE, heads, keys), dtype=torch.float32)
     # Score inputs and inverse scratch share at least six tiles per slot.
     tiles = max(6, 3 * (keys // _TILE)) + keys // _TILE + width // _TILE
-    work = q.new_empty((_GROUPS, 2, tiles, _TILE**2), dtype=torch.float32)
+    groups = _groups(q.device)
+    work = q.new_empty((groups, 2, tiles, _TILE**2), dtype=torch.float32)
     op = _gdn2_prep_bf16 if q.dtype == torch.bfloat16 else _gdn2_prep_fp16
-    op[(_GROUPS,)](q, k, v, g, erase, gain, ww, kg, u, aq, last, _masks(q.device, keys),
+    op[(groups,)](q, k, v, g, erase, gain, ww, kg, u, aq, last, _masks(q.device, keys),
                    work, b, t, heads, width, keys, num_warps=2)
     return ww, u, qg, kg, aq, None, last
 
@@ -138,7 +155,8 @@ def scan(ww, kg, u, aq, last, initial):
     end = torch.empty_like(initial)
     # Per slot, in FP32 tile units: 2 state operand, 1 projection,
     # 1 residual, 1 short residual, 1 score, 4 state update.
-    work = kg.new_empty((_GROUPS, 2, 10 * _TILE**2), dtype=torch.float32)
+    groups = _groups(kg.device)
+    work = kg.new_empty((groups, 2, 10 * _TILE**2), dtype=torch.float32)
     op = _gdn2_scan_bf16 if kg.dtype == torch.bfloat16 else _gdn2_scan_fp16
-    op[(_GROUPS,)](ww, kg, u, aq, last, initial, end, out, work, b, t, heads, width, keys, num_warps=2)
+    op[(groups,)](ww, kg, u, aq, last, initial, end, out, work, b, t, heads, width, keys, num_warps=2)
     return out, end

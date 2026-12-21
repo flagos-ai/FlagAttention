@@ -9,11 +9,10 @@
 #
 # Notes:
 # - Inference forward only; no autograd backward.
-# - C32 assembles 16-token inverses. C64 squares the strictly lower triangular part five times.
+# - C32 and C64 invert the unit lower triangular matrix by repeated squaring in FP32.
 # - GDN-2 differs from KDA by using vector erase b[..., K] and vector write
 #   w_gate[..., V].  The erase vector is folded into Akk and w_wy; the write
 #   vector is folded into u_wy.
-#flashKDA的triton实现，改成了GDN-2的版本，主要是把erase gate和write gate都做了融合，减少了内存访问和计算量。
 from __future__ import annotations
 
 
@@ -42,39 +41,6 @@ RCP_LN2 = 1.4426950408889634
 # =============================================================================
 # K1: fused intra-chunk kernel, parallel over (chunk, batch*head)
 # =============================================================================
-
-
-@triton.jit
-def _inverse_diagonal16(block):
-    rows = tl.arange(0, 16)
-    lower = tl.where(rows[:, None] > rows[None, :], block, 0).to(tl.float16)
-    inverse = (rows[:, None] == rows[None, :]).to(tl.float16) - lower
-    power = tl.dot(lower, lower, out_dtype=tl.float16)
-    inverse += tl.dot(inverse, power, out_dtype=tl.float16)
-    power = tl.dot(power, power, out_dtype=tl.float16)
-    inverse += tl.dot(inverse, power, out_dtype=tl.float16)
-    power = tl.dot(power, power, out_dtype=tl.float16)
-    inverse += tl.dot(inverse, power, out_dtype=tl.float16)
-    return inverse.to(tl.float32)
-
-
-@triton.jit
-def _inverse_blocks(lower, BT: tl.constexpr):
-    # Block forward substitution for (I+lower) @ inverse = I.
-    inv = tl.zeros([BT, BT], dtype=tl.float32)
-    for row in tl.static_range(BT // 16):
-        d = tle.dsa.extract_slice(lower, [row * 16, row * 16], [16, 16], [1, 1])
-        diag = _inverse_diagonal16(d)
-        inv = tle.dsa.insert_slice(inv, diag, [row * 16, row * 16], [16, 16], [1, 1])
-        for col in tl.static_range(row):
-            accum = tl.zeros([16, 16], dtype=tl.float32)
-            for inner in tl.static_range(col, row):
-                a = tle.dsa.extract_slice(lower, [row*16, inner*16], [16,16], [1,1])
-                b = tle.dsa.extract_slice(inv, [inner*16, col*16], [16,16], [1,1])
-                accum += tl.dot(a, b)
-            block = -tl.dot(diag, accum)
-            inv = tle.dsa.insert_slice(inv, block, [row*16, col*16], [16,16], [1,1])
-    return inv
 
 
 @triton.jit
@@ -307,21 +273,19 @@ def _chunk_gdn2_fwd_intra_infer_kernel(
                     k_exp = b_k_blk * exp2(g_last[None,:] - b_g_blk)
                     p_kg = tl.make_block_ptr(kg, (T, K), (H*K, 1), (i_t*BT, i_k*BK), (BT,BK), (1,0))
                     tl.store(p_kg, k_exp.to(kg.dtype.element_ty), boundary_check=(0,1))
-                q_safe = tl.where(m_c[:, None], b_q_blk, 0.0)
-                k_safe = tl.where(m_c[:, None], b_k_blk, 0.0)
                 if BT == 64 and MIDPOINT:
                     g_first = tl.load(g + i_t*BT*H*K + k_offsets, mask=k_offsets<K, other=0.).to(tl.float32)*g_scale
                     ref = (g_first + g_last) * 0.5
                     row_decay = exp2(b_g_blk - ref[None,:])
-                    right = tl.trans(k_safe * exp2(ref[None,:] - b_g_blk))
-                    ql = q_safe * row_decay
-                    el = k_safe * b_erase_blk * row_decay
+                    right = tl.trans(b_k_blk * exp2(ref[None,:] - b_g_blk))
+                    ql = b_q_blk * row_decay
+                    el = b_k_blk * b_erase_blk * row_decay
                     lhs = tl.full([128,BK],0.,tl.float32)
                     lhs = tle.dsa.insert_slice(lhs, ql, [0,0], [64,BK], [1,1])
                     lhs = tle.dsa.insert_slice(lhs, el, [64,0], [64,BK], [1,1])
                     scores = tl.dot(lhs, right, acc=scores, out_dtype=tl.float32)
                 else:
-                    q_score, k_score = _chunk_score_terms(q_safe, k_safe, b_erase_blk, b_g_blk, BT, BK)
+                    q_score, k_score = _chunk_score_terms(b_q_blk, b_k_blk, b_erase_blk, b_g_blk, BT, BK)
                     b_Aqk += q_score
                     b_Akk += k_score
 
@@ -425,8 +389,7 @@ def _chunk_gdn2_fwd_intra_infer_kernel(
                     k_exp = b_k_blk * exp2(g_last[None,:] - b_g_blk)
                     p_kg = tl.make_block_ptr(kg, (T, K), (H*K, 1), (i_t*BT, i_k*BK), (BT,BK), (1,0))
                     tl.store(p_kg, k_exp.to(kg.dtype.element_ty), boundary_check=(0,1))
-                q_safe = tl.where(m_c[:, None], b_q_blk, 0.0)
-                k_safe = tl.where(m_c[:, None], b_k_blk, 0.0)
+                # Q and K loads already zero-pad tail rows. Re-masking them exceeds UB on C64.
                 if BT == 64:
                     if K <= BK:
                         use_full = (tl.min(g_last,0) > -180.) & (log_max <= 0.)
@@ -436,21 +399,21 @@ def _chunk_gdn2_fwd_intra_infer_kernel(
                         g_first = tl.load(g + i_t*BT*H*K + k_offsets, mask=k_offsets<K, other=0.).to(tl.float32)*g_scale
                         ref = (g_first + g_last) * 0.5
                         row_decay = exp2(b_g_blk - ref[None,:])
-                        right = tl.trans(k_safe * exp2(ref[None,:] - b_g_blk))
-                        ql = q_safe * row_decay
-                        el = k_safe * b_erase_blk * row_decay
+                        right = tl.trans(b_k_blk * exp2(ref[None,:] - b_g_blk))
+                        ql = b_q_blk * row_decay
+                        el = b_k_blk * b_erase_blk * row_decay
                         lhs = tl.full([128,BK],0.,tl.float32)
                         lhs = tle.dsa.insert_slice(lhs, ql, [0,0], [64,BK], [1,1])
                         lhs = tle.dsa.insert_slice(lhs, el, [64,0], [64,BK], [1,1])
                         scores = tl.dot(lhs, right, acc=scores, out_dtype=tl.float32)
                     else:
-                        sq, sk = _chunk_score_terms(q_safe, k_safe, b_erase_blk, b_g_blk, BT, BK)
+                        sq, sk = _chunk_score_terms(b_q_blk, b_k_blk, b_erase_blk, b_g_blk, BT, BK)
                         tmp = tl.full([128,64],0.,tl.float32)
                         tmp = tle.dsa.insert_slice(tmp,sq,[0,0],[64,64],[1,1])
                         tmp = tle.dsa.insert_slice(tmp,sk,[64,0],[64,64],[1,1])
                         scores = scores + tmp
                 else:
-                    q_score, k_score = _chunk_score_terms(q_safe, k_safe, b_erase_blk, b_g_blk, BT, BK)
+                    q_score, k_score = _chunk_score_terms(b_q_blk, b_k_blk, b_erase_blk, b_g_blk, BT, BK)
                     b_Aqk += q_score
                     b_Akk += k_score
 
@@ -486,15 +449,12 @@ def _chunk_gdn2_fwd_intra_infer_kernel(
     tl.store(p_Aqk, b_Aqk.to(Aqk.dtype.element_ty), boundary_check=(0, 1))
 
     if BT > 16:
-        if BT == 64:
-            # L is strictly lower. Build powers 2,4,8,16,32 in order.
-            power = b_Akk
-            b_Ai = tl.where(m_I, 1.0, -b_Akk)
-            for step in tl.static_range(5):
-                power = tl.dot(power, power, out_dtype=tl.float32)
-                b_Ai = b_Ai + tl.dot(b_Ai, power, out_dtype=tl.float32)
-        else:
-            b_Ai = _inverse_blocks(b_Akk, BT)
+        # Strictly lower L satisfies L**BT = 0. Stop after the BT/2 power.
+        power = b_Akk
+        b_Ai = tl.where(m_I, 1.0, -b_Akk)
+        for step in tl.static_range(5 if BT == 64 else 4):
+            power = tl.dot(power, power, out_dtype=tl.float32)
+            b_Ai = b_Ai + tl.dot(b_Ai, power, out_dtype=tl.float32)
     else:
         # Phase 2: 16x16 Neumann-series inverse, same structural trick as FlashKDA.
         b_L = b_Akk.to(tl.float16)
@@ -1391,17 +1351,16 @@ def _one_channel(q,k,v,g,b,w,h,o,ht,scale,T:tl.constexpr,H:tl.constexpr,V:tl.con
     tl.store(ht+nh*V+cols,s,mask=mask)
 
 
-def _eligible_64(q, k, v, g, b, w, initial_state, scale):
+def _eligible_dense(q, k, v, g, b, w, initial_state):
     return (
-        min(*q.shape, v.shape[-1]) > 0
+        q.device.type == "npu"
+        and min(*q.shape, v.shape[-1]) > 0
         and q.dtype in (torch.bfloat16, torch.float16)
-        and all(x.dtype == q.dtype and x.is_contiguous() and x.device == q.device for x in (q, k, v, g, b, w))
+        and all(x.dtype == q.dtype and x.device == q.device for x in (q, k, v, g, b, w))
         and initial_state is not None
         and initial_state.dtype == torch.float32
         and initial_state.device == q.device
         and initial_state.shape == (q.shape[0], q.shape[2], q.shape[-1], v.shape[-1])
-        and initial_state.is_contiguous()
-        and triton.runtime.driver.active.get_current_target().arch == 'Ascend910B4-1'
     )
 
 
@@ -1450,12 +1409,18 @@ def chunk_gdn2_fwd_infer(
         pass
     if chunk_size not in (16, 32, 64):
         raise ValueError(f"Flash-style GDN-2 fused inference requires chunk_size in (16, 32, 64), got {chunk_size}.")
+
+    # The kernels address inputs and state with contiguous strides.
+    q, k, v, g, b, w = (x.contiguous() for x in (q, k, v, g, b, w))
+    if initial_state is not None:
+        initial_state = initial_state.contiguous()
+
     if chunk_size == 64 and not (
         cu_seqlens is None and chunk_indices is None
         and not use_qk_l2norm_in_kernel and not use_gate_in_kernel
         and not state_v_first and not return_intermediate_states
         and output_final_state
-        and _eligible_64(q, k, v, g, b, w, initial_state, scale)
+        and _eligible_dense(q, k, v, g, b, w, initial_state)
     ):
         chunk_size = 16
     if chunk_size == 32 and not (
@@ -1463,7 +1428,7 @@ def chunk_gdn2_fwd_infer(
         and not (use_qk_l2norm_in_kernel or use_gate_in_kernel or state_v_first or return_intermediate_states)
         and q.dtype == torch.bfloat16 and q.shape[-1] == 256 and q.shape[1] % 32 == 0
         and v.shape[-1] % 128 == 0 and scale in (None, 0.0625)
-        and _eligible_64(q, k, v, g, b, w, initial_state, scale)
+        and _eligible_dense(q, k, v, g, b, w, initial_state)
     ):
         raise NotImplementedError(
             "C32 requires dense BF16, whole 32-token and 128-value panels, K=256, "

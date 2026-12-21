@@ -1,3 +1,6 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // TLE-Raw device functions for Ascend 910B. The launch and ABI are owned by
 // @dialect(name="cann") in _wide.py. There is one AIC and two AIVs per group.
 // Scores, the inverse accumulator, U, residual and state use FP32.
@@ -15,7 +18,6 @@ struct Tensor {
     wait_flag(PIPE_##x, PIPE_##y, EVENT_ID0);             \
 } while (false)
 
-constexpr int groups = 20;
 constexpr int tile = 4096;   // Elements per square tile.
 constexpr int scan_stride = 10 * tile;  // FP32 elements per slot.
 
@@ -31,7 +33,7 @@ constexpr int scan_stride = 10 * tile;  // FP32 elements per slot.
 #define SCAN_CALL W, Kg, U, Aq, G, Start, End, Out, Work, B, T, H, V
 
 // Split a short tail into single panels only when it fits in one wave.
-LOCAL int paired_jobs(int B, int H, int V) {
+LOCAL int paired_jobs(int B, int H, int V, int groups) {
     const int pairs = B * H * (V / 128);
     const int tail = pairs % groups;
     return tail * 2 <= groups ? pairs - tail : pairs;
@@ -121,6 +123,7 @@ template <int K, typename D>
 LOCAL void prepare(PREP_ARGS(D)) {
     constexpr int key_panels = K / 64;
     constexpr int factors = K == 64 ? 6 : 3 * key_panels;
+    const int groups = get_block_num();
     const int block = get_block_idx();
     const int panels = V / 64;
     const int count = (B * (T / 64) * H + groups - 1 - block) / groups;
@@ -242,8 +245,9 @@ LOCAL void fetch(__cbuf__ D *l1, Tensor<D> *W, Tensor<D> *Kg, Task job, int H, i
 
 template <int K, typename D>
 LOCAL void scan(SCAN_ARGS(D)) {
+    const int groups = get_block_num();
     const int block = get_block_idx();
-    const int paired = paired_jobs(B, H, V);
+    const int paired = paired_jobs(B, H, V, groups);
     auto l1 = (__cbuf__ D *)0;
     auto fp = (__cbuf__ float *)(32 * tile * 2);
     auto cc = (__cc__ float *)0;
@@ -332,6 +336,7 @@ template <int K, typename D>
 LOCAL void prepare(PREP_ARGS(D)) {
     constexpr int key_panels = K / 64;
     constexpr int factors = K == 64 ? 6 : 3 * key_panels;
+    const int groups = get_block_num();
     const int block = get_block_idx(), sub = get_subblockid();
     const int panels = V / 64;
     const int count = (B * (T / 64) * H + groups - 1 - block) / groups;
@@ -463,8 +468,9 @@ template <int K, typename D>
 LOCAL void scan(SCAN_ARGS(D)) {
     constexpr int rows = K / 2;
     constexpr int elements = rows * 64;
+    const int groups = get_block_num();
     const int block = get_block_idx(), sub = get_subblockid();
-    const int paired = paired_jobs(B, H, V);
+    const int paired = paired_jobs(B, H, V, groups);
     set_vector_mask(-1ul, -1ul);
     for (int task = block; task < B * H * (V / 64) - paired; task += groups) {
         Task job = locate(task, paired, B, H, V, T);
