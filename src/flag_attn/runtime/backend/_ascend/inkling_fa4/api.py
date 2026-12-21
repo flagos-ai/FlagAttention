@@ -11,6 +11,7 @@ use the same shifted positions.
 import torch
 import triton
 
+from . import tle_dispatch
 from .relative_attention import _combine_splits_kernel, _rel_attn_paged_kernel
 
 # Short queries use fewer rows and wider KV tiles; longer queries use 64x64
@@ -22,7 +23,7 @@ _SMALL_Q_BLOCK_N = 128
 _SMALL_Q = 64
 _NUM_WARPS = 4
 _COMBINE_ROWS = 16
-_MAX_HEAD_DIM = 256
+_MAX_HEAD_DIM = 512
 _MAX_SPLITS = 32  # Automatic scheduling limit.
 # Target grid size for automatic split-KV scheduling.
 _TARGET_PROGRAMS = 128
@@ -31,7 +32,12 @@ _TARGET_PROGRAMS = 128
 def _plan(batch, num_heads, head_dim_q, head_dim_v, block_size,
           rel_extent, max_seqlen_q, num_splits, causal, window_left, window_right,
           kv_upper, contiguous_features):
-    if max(head_dim_q, head_dim_v) > 128:
+    if not contiguous_features or max(head_dim_q, head_dim_v) > 256:
+        # Use the existing row-wise vector reductions for strided features
+        # and wide heads. Avoid both strided Cube loads and oversized UB tiles.
+        width = triton.next_power_of_2(max(head_dim_q, head_dim_v))
+        block_m, block_n = 1, min(32, 1024 // width)
+    elif max(head_dim_q, head_dim_v) > 128:
         # Bound the UB working set for wide QK or value heads.
         block_m, block_n = _SMALL_Q_BLOCK_M, _BLOCK_N
     elif max_seqlen_q == 1 and contiguous_features:
@@ -43,7 +49,7 @@ def _plan(batch, num_heads, head_dim_q, head_dim_v, block_size,
     num_q_blocks = triton.cdiv(max_seqlen_q, block_m)
     base_programs = num_q_blocks * batch * num_heads
     splits = _choose_splits(num_splits, base_programs, kv_upper, block_n, max_seqlen_q)
-    if (block_m == 1 and block_size == 16 and head_dim_q == head_dim_v == 128
+    if (contiguous_features and block_m == 1 and block_size == 16 and head_dim_q == head_dim_v == 128
             and triton.cdiv(kv_upper, splits) >= 256):
         block_n = 64
     split_kv = splits > 1
@@ -166,6 +172,22 @@ def _check(q, key_cache, value_cache, block_table, cache_seqlens, cu_seqlens_q,
             )
 
 
+def tle_available() -> tuple[bool, str]:
+    """Report whether the Ascend implementation can offer its TLE path."""
+    if tle_dispatch._MODE not in ("auto", "python"):
+        return False, "Inkling TLE disabled by FLAG_ATTN_INKLING_TLE"
+    try:
+        import triton.experimental.tle as tle
+
+        if not torch.npu.is_available() or not torch.npu.get_device_name().startswith("Ascend910B"):
+            return False, "Inkling Ascend TLE requires a 910B"
+        if not all(hasattr(tle.dsa, name) for name in ("to_buffer", "copy", "hint")):
+            return False, "TLE-Struct buffer operations unavailable"
+    except (ImportError, AttributeError, OSError, RuntimeError) as exc:
+        return False, str(exc)
+    return True, ""
+
+
 def inkling_fa4_rel_attention(
     q,
     key_cache,
@@ -188,9 +210,10 @@ def inkling_fa4_rel_attention(
 
     On Ascend, num_splits=1 selects an automatic split count; values greater
     than one select exactly that count. The common implementation uses one
-    split for num_splits=1. Q/K and V dimensions are limited to 256 here.
+    split for num_splits=1. Q/K and V dimensions are limited to 512 here.
     """
     selected = (backend or "auto").strip().lower()
+    graph_allowed = out is not None
     if selected not in {"auto", "triton", "base", "tle", "triton_tle", "triton-tle"}:
         raise ValueError(f"unknown Inkling FA4 backend={selected!r}")
     # Accept common backend aliases for call compatibility.
@@ -213,6 +236,18 @@ def inkling_fa4_rel_attention(
     if max_seqlen_q <= 0:
         raise ValueError("max_seqlen_q must be positive for non-empty q")
 
+    if selected in {"tle", "triton_tle", "triton-tle"} and any(
+        tensor.stride(-1) != 1 for tensor in (q, key_cache, value_cache, out)
+    ):
+        raise NotImplementedError("Explicit TLE requires contiguous features, use auto for strided tensors")
+
+    if selected in {"auto", "tle", "triton_tle", "triton-tle"} and tle_dispatch.try_launch(
+        (q, key_cache, value_cache, rel_logits, out, block_table, cache_seqlens, cu_seqlens_q),
+        max_seqlen_q, softmax_scale, causal, window_size, rel_extent, num_splits,
+        graph_allowed=graph_allowed,
+    ):
+        return out
+
     if not rel_logits.is_contiguous():
         rel_logits = rel_logits.contiguous()
     # Map each query head to the KV head shared by its GQA group.
@@ -234,7 +269,8 @@ def inkling_fa4_rel_attention(
         batch_size, num_heads, head_dim_q, head_dim_v, block_size,
         rel_extent, max_seqlen_q, num_splits, bool(causal), window_left, window_right,
         kv_upper,
-        q.stride(2) == 1 and key_cache.stride(3) == 1 and value_cache.stride(3) == 1,
+        q.stride(2) == 1 and key_cache.stride(3) == 1 and value_cache.stride(3) == 1
+        and out.stride(2) == 1,
     )
 
     if split_kv:
@@ -312,8 +348,10 @@ def inkling_fa4_rel_attention(
     )
 
     if split_kv:
+        combine_budget = 1024 if out.stride(-1) != 1 else 4096
+        combine_rows = min(_COMBINE_ROWS, combine_budget // block_d)
         total_rows = total_q * num_heads
-        combine_grid = (triton.cdiv(total_rows, _COMBINE_ROWS),)
+        combine_grid = (triton.cdiv(total_rows, combine_rows),)
         _combine_splits_kernel[combine_grid](
             partial_out,
             partial_lse,
@@ -332,7 +370,7 @@ def inkling_fa4_rel_attention(
             NUM_HEADS=num_heads,
             HEAD_DIM=head_dim_v,
             BLOCK_D=block_d,
-            ROWS=_COMBINE_ROWS,
+            ROWS=combine_rows,
             num_warps=4,
         )
     return out
