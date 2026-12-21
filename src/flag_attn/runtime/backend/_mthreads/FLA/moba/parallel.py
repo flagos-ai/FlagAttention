@@ -72,6 +72,7 @@ class MixedAttention(torch.autograd.Function):
         moba_chunk_size,
         moba_q_sh_indices,
         route_positions,
+        routed_block_n,
     ):
         ctx.self_attn_max_seqlen = self_attn_max_seqlen
         ctx.moba_max_seqlen_q = moba_max_seqlen_q
@@ -102,6 +103,7 @@ class MixedAttention(torch.autograd.Function):
             max_seqlen_k=moba_chunk_size,
             softmax_scale=softmax_scale,
             causal=False,
+            key_tile=routed_block_n,
         )
 
         # 3. Output merging.
@@ -241,7 +243,7 @@ class MixedAttention(torch.autograd.Function):
 
         # Return gradients in order.
         # Note: 'dmq' (sparse) will be scattered back to 'q.grad' by gather_moba_q's backward.
-        return dq, dk, dv, None, dmq, dmkv, None, None, None, None, None, None, None
+        return dq, dk, dv, None, dmq, dmkv, None, None, None, None, None, None, None, None
 
 
 def _moba_attn_varlen_inference(
@@ -436,6 +438,12 @@ def parallel_moba(
             moba_topk,
         )
 
+    # Match inference's online softmax rounding before GQA expansion
+    # changes the K/V layout used to select the routed key tile.
+    routed_block_n = None
+    if q.dtype == torch.bfloat16 and moba_topk > 1:
+        routed_block_n = _routed_launch_config(head_dim, q.device, moba_chunk_size, k, v)[1]
+
     if num_q_heads != num_kv_heads:
         k, v = _expand_kv_heads_triton(k, v, num_q_heads)
 
@@ -564,4 +572,5 @@ def parallel_moba(
         moba_chunk_size,
         moba_q_sh_indices,
         route_positions,
+        routed_block_n,
     )
