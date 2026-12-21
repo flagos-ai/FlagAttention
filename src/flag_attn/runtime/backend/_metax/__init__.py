@@ -37,7 +37,7 @@ _OPERATOR_EXPORTS = {
     "fused_attnres": (".FLA.attnres.fused", "fused_attnres"),
     "inkling_fa4_get_backend": (".inkling_fa4", "get_backend"),
     "inkling_fa4_rel_attention": (".inkling_fa4", "inkling_fa4_rel_attention"),
-    "inkling_fa4_rel_attention_tle": (".inkling_fa4", "inkling_fa4_rel_attention_tle"),
+    "inkling_fa4_rel_attention_tle": (".inkling_fa4.relative_attention", "_unsupported_tle"),
     "inkling_fa4_rel_attention_triton": (".inkling_fa4", "inkling_fa4_rel_attention_triton"),
     "inkling_fa4_tle_available": (".inkling_fa4", "tle_available"),
     "log_linear_attn": (".FLA.log_linear_attn", "log_linear_attn"),
