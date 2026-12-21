@@ -51,7 +51,7 @@ pytestmark = pytest.mark.inkling_fa4_rel_attention
 HEAD_DIM = 128
 BLOCK_SIZE = 16
 DTYPE = torch.bfloat16
-BACKEND_NAMES = ("triton", "tle", "official_cute")
+BACKEND_NAMES = ("auto", "triton", "tle", "official_cute")
 
 
 @dataclass(frozen=True)
@@ -359,9 +359,8 @@ class InklingFA4Benchmark(Benchmark):
             self.backends["official_cute"].fn
             if "official_cute" in self.backends else None
         )
-        primary = (
-            "tle" if "tle" in self.backends
-            else ("triton" if "triton" in self.backends else None)
+        primary = next(
+            (name for name in ("auto", "tle", "triton") if name in self.backends), None
         )
         self.set_gems(self.backends[primary].fn if primary is not None else None)
         self.init_user_config()

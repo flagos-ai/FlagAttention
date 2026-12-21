@@ -8,6 +8,37 @@ import triton.language as tl
 
 
 @triton.jit
+def _rel_attn_paged_contig_kernel(
+    q_ptr, k_ptr, v_ptr, rel_ptr, out_ptr, block_table_ptr,
+    cache_seqlens_ptr, cu_seqlens_q_ptr,
+    NUM_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr, VALUE_HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
+    REL_EXTENT: tl.constexpr, BLOCK_SIZE: tl.constexpr, PAGES: tl.constexpr,
+    SOFTMAX_SCALE: tl.constexpr, BIAS_ALL_IN_RANGE: tl.constexpr,
+    CAUSAL: tl.constexpr, HAS_LEFT: tl.constexpr, WINDOW_LEFT: tl.constexpr,
+    HAS_RIGHT: tl.constexpr, WINDOW_RIGHT: tl.constexpr,
+):
+    _rel_attn_paged_kernel(
+        q_ptr, k_ptr, v_ptr, rel_ptr, out_ptr, out_ptr, out_ptr,
+        block_table_ptr, cache_seqlens_ptr, cu_seqlens_q_ptr,
+        NUM_HEADS * HEAD_DIM, HEAD_DIM, 1,
+        BLOCK_SIZE * NUM_KV_HEADS * HEAD_DIM,
+        NUM_KV_HEADS * HEAD_DIM, HEAD_DIM, 1,
+        BLOCK_SIZE * NUM_KV_HEADS * VALUE_HEAD_DIM,
+        NUM_KV_HEADS * VALUE_HEAD_DIM, VALUE_HEAD_DIM, 1,
+        NUM_HEADS * REL_EXTENT, REL_EXTENT, 1,
+        NUM_HEADS * VALUE_HEAD_DIM, VALUE_HEAD_DIM, 1,
+        0, 0, 0, 0, 0, 0,
+        PAGES, 1, SOFTMAX_SCALE,
+        NUM_HEADS, NUM_HEADS // NUM_KV_HEADS, BIAS_ALL_IN_RANGE,
+        HEAD_DIM, VALUE_HEAD_DIM, BLOCK_M, BLOCK_N, BLOCK_D,
+        REL_EXTENT, BLOCK_SIZE, CAUSAL, HAS_LEFT, WINDOW_LEFT,
+        HAS_RIGHT, WINDOW_RIGHT, 1, False, False,
+    )
+
+
+@triton.jit
 def _rel_attn_paged_kernel(
     q_ptr,
     k_ptr,
