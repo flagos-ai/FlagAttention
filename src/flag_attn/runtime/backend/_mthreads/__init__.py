@@ -29,6 +29,7 @@ _OPERATOR_EXPORTS = {
     "fused_attnres": (".FLA.attnres", "fused_attnres"),
     "infllmv2_attention": (".infllmv2", "infllmv2_attention"),
     "infllmv2_decode": (".infllmv2", "infllmv2_decode"),
+    "infllmv2_select_blocks": (".infllmv2.forward", "select_blocks"),
     "inkling_fa4_rel_attention": (".inkling_fa4.inkling_fa4_rel_attention", "inkling_fa4_rel_attention"),
     "chunk_kda_fwd_infer": (".FLA.kda.chunk", "chunk_kda_fwd_infer"),
     "diffkv_attention": (".diffkv", "diffkv_attention"),

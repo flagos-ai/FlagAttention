@@ -144,6 +144,71 @@ def _infllmv2_stage1_kernel(
 
 
 @triton.jit
+def _store_topk_blocks(Out, keys, rank, TOPK: tl.constexpr, WIDTH: tl.constexpr):
+    best = tl.topk(keys, WIDTH)
+    selected = 65535 - (best & 65535).to(tl.int32)
+    if WIDTH != TOPK:
+        # Discard lower scores before restoring the winners to KV order.
+        selected = tl.where(rank < TOPK, selected, 65536)
+    tl.store(Out + rank, tl.sort(selected), rank < TOPK)
+
+
+@triton.jit
+def _infllmv2_select_blocks_kernel(
+    Scores, CuQ, CuK, Out, rows, blocks, BLOCK_SIZE: tl.constexpr,
+    TOPK: tl.constexpr, BLOCKS_PER_ROW: tl.constexpr,
+):
+    query, head, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    row = tl.load(CuQ + batch) + query
+    end = tl.load(CuQ + batch + 1)
+    if row >= end:
+        return
+    length = tl.load(CuK + batch + 1) - tl.load(CuK + batch)
+    visible = tl.minimum(blocks, tl.cdiv(length - (end - row) + 1, BLOCK_SIZE))
+    index = head.to(tl.int64) * rows + row
+    out = Out + index * TOPK
+    width: tl.constexpr = triton.next_power_of_2(TOPK)
+    rank = tl.arange(0, width)
+    if visible <= TOPK:
+        tl.store(out + rank, tl.where(rank < visible, rank, -1), rank < TOPK)
+        return
+    # Pre-pooled scores can be signed FP32. Preserve all bits and prefer smaller IDs on ties.
+    block = tl.arange(0, BLOCKS_PER_ROW)
+    score = tl.load(Scores + index * blocks + block, block < visible, 0.).to(tl.float32)
+    score = tl.where(score == score, score, -float("inf"))
+    bits = score.to(tl.uint32, bitcast=True)
+    ordered = bits ^ tl.where(bits >> 31 != 0, 0xFFFFFFFF, 0x80000000).to(tl.uint32)
+    key = (ordered.to(tl.int64) << 16) | (65535 - block).to(tl.int64)
+    _store_topk_blocks(out, tl.where(block < visible, key, 0), rank, TOPK, width)
+
+
+def select_blocks(block_score, cu_seqlens_q, topk, block_size=64, cu_seqlens_k=None, *, _allow_tle=True):
+    """Select from pre-pooled [KV heads, tokens, blocks] scores."""
+    from flag_attn.infllmv2.forward import select_blocks as standard_select_blocks
+
+    if topk <= 0 or topk & (topk - 1) == 0:
+        return standard_select_blocks(
+            block_score, cu_seqlens_q, topk, block_size, cu_seqlens_k, _allow_tle=_allow_tle,
+        )
+    if cu_seqlens_k is None:
+        cu_seqlens_k = cu_seqlens_q
+    if not all(t.is_contiguous() for t in (block_score, cu_seqlens_q, cu_seqlens_k)):
+        raise ValueError("InfLLM-V2 Triton kernels require contiguous tensors")
+    heads, rows, blocks = block_score.shape
+    if block_size <= 0 or max(blocks, topk) > 65536:
+        raise ValueError("Expected positive block size and at most 65536 blocks")
+    out = block_score.new_empty((heads, rows, topk), dtype=torch.int32)
+    if rows and heads:
+        max_q = int(cu_seqlens_q.diff().max().item())
+        grid = (max_q, heads, cu_seqlens_q.numel() - 1)
+        _infllmv2_select_blocks_kernel[grid](
+            block_score, cu_seqlens_q, cu_seqlens_k, out, rows, blocks, block_size,
+            topk, triton.next_power_of_2(max(topk, blocks)),
+        )
+    return out
+
+
+@triton.jit
 def _infllmv2_pool_topk_kernel(
     Scores, CuSeqlensQ, CuSeqlensK, SelectedBlocks, NUM_KV_HEADS: tl.constexpr,
     FINE_CAPACITY: tl.constexpr, POOL_SIZE: tl.constexpr, POOL_STRIDE: tl.constexpr,
@@ -162,9 +227,10 @@ def _infllmv2_pool_topk_kernel(
     query_block = (kv_len - (q_end - row)) // BLOCK_SIZE
     last_block = query_block if CAUSAL else (kv_len - 1) // BLOCK_SIZE
     out = SelectedBlocks + (row * NUM_KV_HEADS + kv_head) * TOPK
-    rank = tl.arange(0, TOPK)
+    selection_width: tl.constexpr = triton.next_power_of_2(TOPK)
+    rank = tl.arange(0, selection_width)
     if last_block < TOPK:
-        tl.store(out + rank, tl.where(rank <= last_block, rank, -1))
+        tl.store(out + rank, tl.where(rank <= last_block, rank, -1), rank < TOPK)
         return
     block = tl.arange(0, BLOCKS_PER_ROW)
     if CAUSAL:
@@ -186,9 +252,8 @@ def _infllmv2_pool_topk_kernel(
     # saturated remote score could displace the suffix consumed by Stage 2.
     bits = tl.where(forced, 0x7FFF, tl.minimum(bits, 0x7F80)).to(tl.uint32)
     key = (bits << 16) | (65535 - block).to(tl.uint32)
-    best = tl.topk(tl.where(block <= last_block, key, 0).to(tl.uint32), TOPK)
-    selected_blocks = 65535 - (best & 65535).to(tl.int32)
-    tl.store(out + rank, tl.sort(selected_blocks))
+    keys = tl.where(block <= last_block, key, 0).to(tl.uint32)
+    _store_topk_blocks(out, keys, rank, TOPK, selection_width)
 
 
 # S5000 needs enough parallel work after pairing two query rows.
@@ -202,8 +267,8 @@ def select_kv_blocks(
     k2_size, k2_stride = config.k2_kernel_size, config.k2_stride
     block_size, topk = config.block_size, config.topk
     blocks_per_row = triton.next_power_of_2(max(topk, triton.cdiv(max_seqlen_k, block_size)))
-    if blocks_per_row > 65536 or topk <= 0 or topk & (topk - 1):
-        raise ValueError("Expected power-of-two topk and at most 65536 blocks")
+    if blocks_per_row > 65536 or topk <= 0:
+        raise ValueError("Expected positive topk and at most 65536 blocks")
     fine_k = _compress_keys(k, cu_seqlens_k, max_seqlen_k, k1_size, k1_stride)
     coarse_k = _compress_keys(k, cu_seqlens_k, max_seqlen_k, k2_size, k2_stride)
     total_q, num_q_heads, head_dim = q.shape
