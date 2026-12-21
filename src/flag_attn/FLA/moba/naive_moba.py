@@ -3,6 +3,8 @@
 import torch
 import math
 
+from flag_attn import runtime
+
 
 def moba_attn_varlen_naive(
     q: torch.Tensor,
@@ -59,10 +61,15 @@ def moba_attn_varlen_naive(
             # select the future Qs that can attend to KV chunk i
             gate[:, : (i + 1) * moba_chunk_size, i] = float("-inf")
             gate[:, i * moba_chunk_size : (i + 1) * moba_chunk_size, i] = float("inf")
-        # gate_top_k_idx = gate_top_k_val = [ H S K ]
-        gate_top_k_val, gate_top_k_idx = torch.topk(
-            gate, k=min(moba_topk, num_block), dim=-1, largest=True, sorted=False
-        )
+        topk = min(moba_topk, num_block)
+        if gate.is_cuda and runtime.device.vendor_name == "metax":
+            # MetaX topk can return -1 for masked (-inf) entries when fewer
+            # than topk chunks are visible. Stable sorting favors earlier chunks on ties.
+            gate_top_k_val, gate_top_k_idx = torch.sort(gate, dim=-1, descending=True, stable=True)
+            gate_top_k_val = gate_top_k_val[..., :topk]
+            gate_top_k_idx = gate_top_k_idx[..., :topk]
+        else:
+            gate_top_k_val, gate_top_k_idx = torch.topk(gate, k=topk, dim=-1, largest=True, sorted=False)
         gate_top_k_val, _ = gate_top_k_val.min(dim=-1)  # [ H, S ]
         need_attend = gate >= gate_top_k_val.unsqueeze(-1)
         # add gate_idx_mask in case of there is cornercases of same topk val been selected
