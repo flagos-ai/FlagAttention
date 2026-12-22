@@ -25,14 +25,10 @@
 # SOFTWARE.
 from __future__ import annotations
 
-import copy
-from functools import partial
-
 import torch
 import triton
 import triton.language as tl
 
-from flag_attn.runtime import get_tuned_config
 from flag_attn.runtime.backend._hygon.FLA.index import prepare_chunk_indices
 from flag_attn.runtime.backend._hygon.device_info import (
     get_max_shared_memory,
@@ -55,88 +51,41 @@ def _block_size(head_dim: int, device_index: int) -> int:
     return 64
 
 
-# Load Parallax autotune candidates from tune_configs.yaml.
-# DQR variants use separate config lists; DKV variants share one.
-PARALLAX_FWD_CONFIGS = get_tuned_config("parallel_parallax_fwd_kernel")
-PARALLAX_DQR_CONFIGS = get_tuned_config("parallel_parallax_bwd_kernel_dqr_fused")
-PARALLAX_DQR_SPLIT_CONFIGS = get_tuned_config("parallel_parallax_bwd_kernel_dqr")
-PARALLAX_DKV_CONFIGS = get_tuned_config("parallel_parallax_bwd_kernel_dkv")
-PARALLAX_PREPROCESS_CONFIGS = [
-    triton.Config(
-        {"BP": block_p},
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
-    for block_p in (32, 64, 128, 256)
-    for num_warps in (1, 2)
-    for num_stages in (1, 2)
-]
+def _prefill_tile(bk, length, groups, window, dtype, save_state):
+    """Return (KV columns, warps, stages) for a dense forward launch."""
+    if bk == 256:
+        return 16, 8, 1
+    if bk <= 32:
+        return 64, 4, 1
+    if save_state:
+        if bk == 64 and groups > 1 and length >= 2048 and window < 0:
+            return 32, 2, 2
+        return 32, 4, 1 if bk == 128 and window >= 0 else 2
 
-def _autotune_arg(named_args, kwargs, name):
-    value = named_args.get(name)
-    # FlagTree may keep constexpr names in `named_args` with a None value and
-    # pass their actual launch value through kwargs.  `dict.get(key, default)`
-    # does not use the default when such a placeholder exists.
-    return kwargs.get(name) if value is None else value
-
-
-def _copy_autotune_configs(configs):
-    """Protect config templates from mutation by FlagTree's autotuner."""
-    return copy.deepcopy(list(configs))
+    if window >= 0:
+        if bk == 128:
+            return 32, 4, 1
+        if dtype == torch.bfloat16 and groups == 1:
+            return 32, 4, 2
+        return 64, 4, 1
+    if bk == 128:
+        if length >= 4096:
+            return 64, 4, 1
+        return 32, 4, 1 if length <= 1024 else 2
+    if groups > 1 and length >= 4096:
+        return 32, 2, 2
+    return 64, 4, 2 if length <= 1024 else 1
 
 
-# (BS, warps, stages) shortlisted for fixed-length BW1000 training.
-_FWD_TILES = {64: ((32, 2, 2), (32, 4, 2)), 128: ((32, 4, 1), (32, 4, 2))}
-_DQR_FUSED_TILES = {64: ((16, 2, 1), (32, 4, 1))}
-_DKV_GROUPED_TILES = {64: ((32, 4, 1), (32, 4, 2))}
-
-
-def parallax_prune_configs(configs, named_args, *, training_tiles=None, **kwargs):
-    """Keep the matching head tile and preserve one fixed varlen config."""
-    head_dim = _autotune_arg(named_args, kwargs, "K")
-    if head_dim is None:
-        q = _autotune_arg(named_args, kwargs, "q")
-        if q is not None and hasattr(q, "shape"):
-            head_dim = q.shape[-1]
-    if head_dim is None:
-        return _copy_autotune_configs(configs)
-
-    expected_bk = triton.next_power_of_2(int(head_dim))
-    valid = [cfg for cfg in configs if cfg.kwargs["BK"] == expected_bk]
-
-    cu_seqlens = _autotune_arg(named_args, kwargs, "cu_seqlens")
-    if cu_seqlens is None:
-        if _autotune_arg(named_args, kwargs, "STORE_AUX"):
-            training_tiles = _FWD_TILES
-        if training_tiles and expected_bk in training_tiles:
-            q = _autotune_arg(named_args, kwargs, "q")
-            if (
-                q is not None
-                and q.dtype in (torch.float16, torch.bfloat16)
-                and triton.runtime.driver.active.get_current_target().arch == "gfx936"
-            ):
-                tiles = training_tiles[expected_bk]
-                shortlist = [
-                    cfg for cfg in valid
-                    if (cfg.kwargs["BS"], cfg.num_warps, cfg.num_stages) in tiles
-                ]
-                return _copy_autotune_configs(shortlist or valid)
-        return _copy_autotune_configs(valid)
-
-    block_t = _autotune_arg(named_args, kwargs, "BT")
-    tile_matches = [cfg for cfg in valid if cfg.kwargs["BS"] == block_t]
-    preferred = [cfg for cfg in tile_matches if cfg.num_warps == 8 and cfg.num_stages == 2]
-    return _copy_autotune_configs(preferred or tile_matches)
-
-
-def parallax_prune_preprocess_configs(configs, named_args, **kwargs):
-    """Varlen chunk indices require preprocess BP to remain equal to BT."""
-    cu_seqlens = _autotune_arg(named_args, kwargs, "cu_seqlens")
-    if cu_seqlens is None:
-        return _copy_autotune_configs(configs)
-    block_t = _autotune_arg(named_args, kwargs, "BT")
-    tile_matches = [cfg for cfg in configs if cfg.kwargs["BP"] == block_t]
-    return _copy_autotune_configs(tile_matches)
+def _backward_tiles(bk):
+    """Return dense (BS, warps) for dQ/dR and dK/dV respectively."""
+    if bk <= 32:
+        return (64, 4), (64, 4)
+    if bk == 64:
+        return (16, 2), (32, 4)
+    if bk == 128:
+        return (32, 4), (16, 4)
+    return (16, 8), (16, 8)
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -364,16 +313,6 @@ def parallel_parallax_fwd_kernel_short_multi(
         tl.store(m + scalar_offsets, m_acc, mask=row_mask)
 
 
-@triton.autotune(
-    configs=PARALLAX_FWD_CONFIGS,
-    key=["T", "K", "G", "WINDOW_SIZE_LEFT", "IS_VARLEN", "STORE_AUX"],
-    prune_configs_by={"early_config_prune": parallax_prune_configs},
-)
-@triton.heuristics(
-    {
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-    }
-)
 @triton.jit(do_not_specialize=["T"])
 def parallel_parallax_fwd_kernel(
     q,
@@ -402,8 +341,15 @@ def parallel_parallax_fwd_kernel(
     FUSE_PV_ROWS: tl.constexpr,
     CTA_ORDER_GQA: tl.constexpr,
     KV_CACHE_CG: tl.constexpr,
+    REVERSE_QUERY: tl.constexpr,
 ):
-    if CTA_ORDER_GQA:
+    if REVERSE_QUERY:
+        # Issue the longest causal scans first, with adjacent heads sharing KV.
+        i_t = (tl.num_programs(1) - 1 - tl.program_id(1)).to(tl.int64)
+        i_bh = tl.program_id(0)
+        i_b, i_hq = i_bh // HQ, i_bh % HQ
+        i_h = i_hq // G
+    elif CTA_ORDER_GQA:
         # Keep one query head per CTA; interleave only heads sharing KV.
         i_tg = tl.program_id(0).to(tl.int64)
         i_t, i_g = i_tg // G, i_tg % G
@@ -979,16 +925,6 @@ def parallel_parallax_bwd_kernel_dkv_short_multi(
     )
 
 
-@triton.autotune(
-    configs=PARALLAX_PREPROCESS_CONFIGS,
-    key=["T", "K", "IS_VARLEN"],
-    prune_configs_by={"early_config_prune": parallax_prune_preprocess_configs},
-)
-@triton.heuristics(
-    {
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-    }
-)
 @triton.jit(do_not_specialize=["T"])
 def parallel_parallax_bwd_kernel_preprocess(
     grad_o,
@@ -1245,19 +1181,6 @@ def _parallel_parallax_bwd_kernel_dqr(
 
 
 
-@triton.autotune(
-    configs=PARALLAX_DQR_CONFIGS,
-    key=["T", "K", "G", "WINDOW_SIZE_LEFT", "IS_VARLEN"],
-    reset_to_zero=["grad_q", "grad_r"],
-    prune_configs_by={
-        "early_config_prune": partial(parallax_prune_configs, training_tiles=_DQR_FUSED_TILES),
-    },
-)
-@triton.heuristics(
-    {
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-    }
-)
 @triton.jit(do_not_specialize=["T"])
 def parallel_parallax_bwd_kernel_dqr_fused(
     q,
@@ -1322,17 +1245,6 @@ def parallel_parallax_bwd_kernel_dqr_fused(
     )
 
 
-@triton.autotune(
-    configs=PARALLAX_DQR_SPLIT_CONFIGS,
-    key=["T", "K", "G", "WINDOW_SIZE_LEFT", "IS_VARLEN"],
-    reset_to_zero=["grad_q", "grad_r"],
-    prune_configs_by={"early_config_prune": parallax_prune_configs},
-)
-@triton.heuristics(
-    {
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-    }
-)
 @triton.jit(do_not_specialize=["T"])
 def parallel_parallax_bwd_kernel_dqr(
     q,
@@ -1397,16 +1309,6 @@ def parallel_parallax_bwd_kernel_dqr(
 
 
 
-@triton.autotune(
-    configs=PARALLAX_DKV_CONFIGS,
-    key=["T", "K", "G", "WINDOW_SIZE_LEFT", "IS_VARLEN"],
-    prune_configs_by={"early_config_prune": parallax_prune_configs},
-)
-@triton.heuristics(
-    {
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-    }
-)
 @triton.jit(do_not_specialize=["T"])
 def parallel_parallax_bwd_kernel_dkv(
     q,
@@ -1631,18 +1533,6 @@ def parallel_parallax_bwd_kernel_dkv(
     tl.store(p_grad_v, grad_v_acc.to(p_grad_v.dtype.element_ty), mask=m_ck)
 
 
-@triton.autotune(
-    configs=PARALLAX_DKV_CONFIGS,
-    key=["T", "K", "G", "WINDOW_SIZE_LEFT", "IS_VARLEN"],
-    prune_configs_by={
-        "early_config_prune": partial(parallax_prune_configs, training_tiles=_DKV_GROUPED_TILES),
-    },
-)
-@triton.heuristics(
-    {
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-    }
-)
 @triton.jit(do_not_specialize=["T"])
 def parallel_parallax_bwd_kernel_dkv_grouped(
     q,
@@ -1892,20 +1782,6 @@ def parallel_parallax_bwd_kernel_reduce_gqa(
     tl.store(grad_v + offsets, grad_v_acc, mask=mask)
 
 
-def _bw1000_window_prefill_configs():
-    configs = {}
-    dtypes = {"float16": torch.float16, "bfloat16": torch.bfloat16}
-    for config in get_tuned_config("parallel_parallax_fwd_bw1000_window"):
-        meta = config.kwargs
-        key = (*meta["SHAPE"], dtypes[meta["DTYPE"]])
-        configs[key] = dict(BK=meta["BK"], BS=meta["BS"],
-                            num_warps=config.num_warps, num_stages=config.num_stages)
-    return configs
-
-
-BW1000_WINDOW_PREFILL_CONFIGS = _bw1000_window_prefill_configs()
-
-
 def parallel_parallax_fwd(
     q, r, k, v, scale, cu_seqlens=None, chunk_indices=None, window_size_left=-1, return_aux=True
 ):
@@ -1951,11 +1827,34 @@ def parallel_parallax_fwd(
         barv = d1 = bart = m = o
 
     if cu_seqlens is None:
-        # BT only partitions query rows.  The long kernel autotunes BS
-        # independently for the key/value columns it scans.
+        short_warps = 4 if BT <= 64 else 8
+        multi_stages = 2
+        # Right-size single tiles and limit register pressure for padded heads.
+        if (
+            not return_aux
+            and window_size_left < 0
+            and T <= 128
+            and q.dtype == torch.bfloat16
+            and triton.runtime.driver.active.get_current_target().arch == "gfx936"
+        ):
+            if K == 64 and T <= 32:
+                BT = max(16, triton.next_power_of_2(T))
+                short_warps = BT // 16
+            elif 64 < K < 128 and T > 64:
+                BT, short_warps, multi_stages = 32, 2, 1
         NQ = triton.cdiv(T, BT)
         query_grid = (
             (NQ * G, B * H) if use_gqa_cta_order else (NQ, B * HQ)
+        )
+        # Spread longer causal scans across heads once the grid spans multiple waves.
+        reverse_query = (
+            (NQ > 8 or (NQ > 4 and K == 64))
+            and not return_aux
+            and window_size_left < 0
+            and K in (64, 128)
+            and q.dtype == torch.bfloat16
+            and NQ * B * HQ > get_sm_count()
+            and triton.runtime.driver.active.get_current_target().arch == "gfx936"
         )
         if T <= BT:
             parallel_parallax_fwd_kernel_short[query_grid](
@@ -1978,10 +1877,10 @@ def parallel_parallax_fwd(
                 WINDOW_SIZE_LEFT=window_size_left,
                 BT=BT,
                 STORE_AUX=return_aux,
-                num_warps=4,
+                num_warps=short_warps,
                 num_stages=1,
             )
-        elif NQ <= 8:
+        elif NQ <= 8 and not reverse_query:
             parallel_parallax_fwd_kernel_short_multi[query_grid](
                 q,
                 r,
@@ -2003,18 +1902,14 @@ def parallel_parallax_fwd(
                 BT=BT,
                 NT=NQ,
                 STORE_AUX=return_aux,
-                num_warps=(4 if BT <= 64 else 8),
-                num_stages=2,
+                num_warps=short_warps,
+                num_stages=multi_stages,
             )
         else:
-            launcher = parallel_parallax_fwd_kernel
-            config = {}
-            if not return_aux:
-                measured = BW1000_WINDOW_PREFILL_CONFIGS.get((B, T, H, HQ, K, window_size_left, q.dtype))
-                if measured is not None and triton.runtime.driver.active.get_current_target().arch == "gfx936":
-                    launcher = parallel_parallax_fwd_kernel.fn
-                    config = measured
-            launcher[query_grid](
+            if reverse_query:
+                query_grid = (B * HQ, NQ)
+            BS, warps, stages = _prefill_tile(BK, T, G, window_size_left, q.dtype, return_aux)
+            parallel_parallax_fwd_kernel[query_grid](
                 q,
                 r,
                 k,
@@ -2038,11 +1933,12 @@ def parallel_parallax_fwd(
                 FUSE_PV_ROWS=use_fused_pv_rows,
                 CTA_ORDER_GQA=use_gqa_cta_order,
                 KV_CACHE_CG=use_gqa_kv_cache_cg,
-                **config,
+                REVERSE_QUERY=reverse_query,
+                BK=BK, BS=BS, IS_VARLEN=False,
+                num_warps=warps, num_stages=stages,
             )
     else:
-        # Packed chunks are created with BT, so the autotune pruner keeps
-        # BS == BT for this path.  Dense inputs above remain fully decoupled.
+        # Packed chunk indices address BT rows per program.
         chunk_grid = (len(chunk_indices), B * HQ)
         parallel_parallax_fwd_kernel[chunk_grid](
             q,
@@ -2068,6 +1964,9 @@ def parallel_parallax_fwd(
             FUSE_PV_ROWS=False,
             CTA_ORDER_GQA=False,
             KV_CACHE_CG=False,
+            REVERSE_QUERY=False,
+            BK=BK, BS=BT, IS_VARLEN=True,
+            num_warps=8, num_stages=2,
         )
     if return_aux:
         return o, barv, d1, bart, m
@@ -2210,29 +2109,15 @@ def parallel_parallax_bwd(
             deltas = torch.empty((2, B, T, HQ), device=q.device, dtype=torch.float32)
             delta_t, delta_b = deltas.unbind(0)
 
-            # dQ/dR owns BT query rows, whereas dK/dV owns BS key/value
-            # columns.  Its grid must therefore be derived from tuned BS.
-            def dkv_grid(meta):
-                return triton.cdiv(T, meta["BS"]), B * HQ
-
-            def grouped_dkv_grid(meta):
-                return triton.cdiv(T, meta["BS"]), B * H
-
-            def gqa_dkv_cta_order_grid(meta):
-                return G, B * H * triton.cdiv(T, meta["BS"])
-
-            # Small heads can keep the two scalar reductions in the DQR
-            # program without excessive register pressure.  Larger heads
-            # retain the separately autotuned preprocess pass.
-            use_split_dqr = K >= 128
-            if use_split_dqr:
-                def preprocess_grid(meta):
-                    return triton.cdiv(T, meta["BP"]), B * HQ
-
-                parallel_parallax_bwd_kernel_preprocess[preprocess_grid](
+            (dqr_bs, dqr_warps), (dkv_bs, dkv_warps) = _backward_tiles(BK)
+            # dQ/dR tiles query rows, while dK/dV tiles the KV axis.
+            n_kv = triton.cdiv(T, dkv_bs)
+            if K >= 128:
+                parallel_parallax_bwd_kernel_preprocess[query_grid](
                     grad_o, o, barv, delta_t, delta_b,
                     cu_seqlens, chunk_indices, T,
                     HQ=HQ, K=K, BK=BK, BT=BT,
+                    BP=BT, IS_VARLEN=False, num_warps=2, num_stages=2,
                 )
                 parallel_parallax_bwd_kernel_dqr[dqr_grid](
                     q, r, k, v, d1, bart, m, delta_t, delta_b,
@@ -2241,6 +2126,8 @@ def parallel_parallax_bwd(
                     HQ=HQ, H=H, G=G, K=K,
                     WINDOW_SIZE_LEFT=window_size_left, BT=BT,
                     CTA_ORDER_GQA=use_gqa_dqr_cta_order,
+                    BK=BK, BS=dqr_bs, IS_VARLEN=False,
+                    num_warps=dqr_warps, num_stages=1,
                 )
             else:
                 parallel_parallax_bwd_kernel_dqr_fused[dqr_grid](
@@ -2250,29 +2137,32 @@ def parallel_parallax_bwd(
                     HQ=HQ, H=H, G=G, K=K,
                     WINDOW_SIZE_LEFT=window_size_left, BT=BT,
                     CTA_ORDER_GQA=use_gqa_dqr_cta_order,
+                    BK=BK, BS=dqr_bs, IS_VARLEN=False,
+                    num_warps=dqr_warps, num_stages=1,
                 )
             if use_grouped_dkv:
-                parallel_parallax_bwd_kernel_dkv_grouped[grouped_dkv_grid](
+                parallel_parallax_bwd_kernel_dkv_grouped[(n_kv, B * H)](
                     q, r, k, v, d1, bart, m, delta_t, delta_b, grad_o,
                     grad_k, grad_v, scale, cu_seqlens, chunk_indices, T,
                     HQ=HQ, H=H, G=G, K=K,
                     WINDOW_SIZE_LEFT=window_size_left, BT=BT,
+                    BK=BK, BS=dkv_bs, IS_VARLEN=False,
+                    num_warps=dkv_warps, num_stages=1,
                 )
             else:
-                dkv_launch_grid = (
-                    gqa_dkv_cta_order_grid if use_gqa_dkv_cta_order else dkv_grid
-                )
+                dkv_launch_grid = (G, B * H * n_kv) if use_gqa_dkv_cta_order else (n_kv, B * HQ)
                 parallel_parallax_bwd_kernel_dkv[dkv_launch_grid](
                     q, r, k, v, d1, bart, m, delta_t, delta_b, grad_o,
                     grad_k_buf, grad_v_buf, scale, cu_seqlens, chunk_indices, T,
                     HQ=HQ, H=H, G=G, K=K,
                     WINDOW_SIZE_LEFT=window_size_left, BT=BT,
+                    BK=BK, BS=dkv_bs, IS_VARLEN=False,
+                    num_warps=dkv_warps, num_stages=1,
                     CTA_ORDER_GQA=use_gqa_dkv_cta_order,
                 )
 
     else:
-        # chunk_indices is indexed in BT-sized units; the autotune pruners
-        # intentionally pin BP and BS to BT for packed variable lengths.
+        # Keep BP and BS equal to the chunk stride for packed sequences.
         chunk_grid = (len(chunk_indices), B * HQ)
         grouped_chunk_grid = (len(chunk_indices), B * H)
         deltas = torch.empty((2, B, T, HQ), device=q.device, dtype=torch.float32)
@@ -2288,8 +2178,8 @@ def parallel_parallax_bwd(
             T,
             HQ=HQ,
             K=K,
-            BK=BK,
-            BT=BT,
+            BK=BK, BT=BT, BP=BT, IS_VARLEN=True,
+            num_warps=2, num_stages=2,
         )
         parallel_parallax_bwd_kernel_dqr[chunk_grid](
             q,
@@ -2313,7 +2203,8 @@ def parallel_parallax_bwd(
             G=G,
             K=K,
             WINDOW_SIZE_LEFT=window_size_left,
-            BT=BT,
+            BT=BT, BK=BK, BS=BT, IS_VARLEN=True,
+            num_warps=8, num_stages=2,
             CTA_ORDER_GQA=False,
         )
         if use_grouped_dkv:
@@ -2339,7 +2230,8 @@ def parallel_parallax_bwd(
                 G=G,
                 K=K,
                 WINDOW_SIZE_LEFT=window_size_left,
-                BT=BT,
+                BT=BT, BK=BK, BS=BT, IS_VARLEN=True,
+                num_warps=8, num_stages=2,
             )
         else:
             parallel_parallax_bwd_kernel_dkv[chunk_grid](
@@ -2364,7 +2256,8 @@ def parallel_parallax_bwd(
                 G=G,
                 K=K,
                 WINDOW_SIZE_LEFT=window_size_left,
-                BT=BT,
+                BT=BT, BK=BK, BS=BT, IS_VARLEN=True,
+                num_warps=8, num_stages=2,
                 CTA_ORDER_GQA=False,
             )
     if G > 1 and not use_grouped_dkv:
@@ -2442,32 +2335,33 @@ def _validate_parallel_parallax_inputs(q, r, k, v, window_size, cu_seqlens):
             raise ValueError("cu_seqlens must be on the same CUDA device as q")
 
 
+def _parallax_forward(q, r, k, v, scale, window_size_left, cu_seqlens, *, save_state):
+    chunk_indices = (
+        prepare_chunk_indices(cu_seqlens, _block_size(q.shape[-1], q.device.index))
+        if cu_seqlens is not None
+        else None
+    )
+    result = parallel_parallax_fwd(
+        q, r, k, v, scale, cu_seqlens, chunk_indices, window_size_left, return_aux=save_state
+    )
+    return result, chunk_indices
+
+
+@input_guard
+def _inference_forward(q, r, k, v, scale, window_size_left, cu_seqlens):
+    output, _ = _parallax_forward(
+        q, r, k, v, scale, window_size_left, cu_seqlens, save_state=False
+    )
+    return output
+
+
 class ParallaxFunction(torch.autograd.Function):
     @staticmethod
     @input_guard
     @torch.amp.custom_fwd(device_type="cuda")
     def forward(ctx, q, r, k, v, scale, window_size_left, cu_seqlens):
-        chunk_indices = (
-            prepare_chunk_indices(cu_seqlens, _block_size(q.shape[-1], q.device.index))
-            if cu_seqlens is not None
-            else None
-        )
-        needs_backward = any(ctx.needs_input_grad[:4])
-        if not needs_backward:
-            return parallel_parallax_fwd(
-                q,
-                r,
-                k,
-                v,
-                scale,
-                cu_seqlens,
-                chunk_indices,
-                window_size_left,
-                return_aux=False,
-            )
-
-        o, barv, d1, bart, m = parallel_parallax_fwd(
-            q, r, k, v, scale, cu_seqlens, chunk_indices, window_size_left
+        (o, barv, d1, bart, m), chunk_indices = _parallax_forward(
+            q, r, k, v, scale, window_size_left, cu_seqlens, save_state=True
         )
         ctx.save_for_backward(q, r, k, v, o, barv, d1, bart, m)
         ctx.scale = scale
@@ -2559,4 +2453,7 @@ def parallel_parallax(
     # The kernel keeps cols [i - W + 1, i] (W keys total, diagonal included),
     # matching FLA's `window_size=W` semantics exactly (no off-by-one).
     window_size_left = -1 if window_size is None else window_size
+    save_state = torch.is_grad_enabled() and any(t.requires_grad for t in (q, r, k, v))
+    if not save_state:
+        return _inference_forward(q, r, k, v, float(scale), window_size_left, cu_seqlens)
     return ParallaxFunction.apply(q, r, k, v, float(scale), window_size_left, cu_seqlens)

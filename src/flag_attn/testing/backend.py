@@ -93,13 +93,13 @@ def graph_available():
 
 
 def do_bench(fn, warmup=25, rep=100, quantiles=None, return_mode="mean", grad_to_none=None):
-    """Use Triton timing on NVIDIA, Ascend, T-Head, MetaX, and MThreads. Use backend events elsewhere.
+    """Use Triton timing on NVIDIA, Ascend, T-Head, MetaX, MThreads, and Hygon. Use backend events elsewhere.
 
     Without device events, synchronized wall time is reported. Such latency
     includes host dispatch and must not be presented as kernel-only timing.
     Compilation runs before timing. warmup and rep are millisecond budgets.
     """
-    if is_available() and runtime.device.vendor_name in {"nvidia", "ascend", "thead", "metax", "mthreads"}:
+    if is_available() and runtime.device.vendor_name in {"nvidia", "ascend", "thead", "metax", "mthreads", "hygon"}:
         from triton.testing import do_bench as triton_do_bench
 
         return triton_do_bench(
