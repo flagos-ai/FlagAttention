@@ -166,6 +166,31 @@ def test_causal_matches_dequantized_reference(
 
 
 @pytest.mark.sage_attention
+@pytest.mark.skipif(not test_backend.is_nvidia(), reason="Hopper-specific SageAttention path")
+@pytest.mark.parametrize("is_causal, q_len, kv_len", [(True, 1088, 1088), (False, 1031, 1088), (False, 1031, 1089)])
+@pytest.mark.parametrize("output_dtype", [torch.float16, torch.bfloat16])
+def test_hopper_long_sequence_tiles(is_causal, q_len, kv_len, output_dtype):
+    from flag_attn.FLA.utils import is_nvidia_hopper_device
+
+    if not is_nvidia_hopper_device():
+        pytest.skip("Requires NVIDIA Hopper")
+
+    # Exercise a half-full final Q tile, aligned KV, and a one-token KV tail.
+    torch.manual_seed(42)
+    q = torch.randn((1, 2, q_len, 128), device=test_backend.device, dtype=torch.float16)
+    k = torch.randn((1, 1, kv_len, 128), device=q.device, dtype=q.dtype)
+    v = torch.randn_like(k)
+    qi, qs, ki, ks = per_block_int8(q, k)
+    actual, lse = sage_attention(
+        qi, ki, v, qs, ks, is_causal=is_causal, output_dtype=output_dtype, return_lse=True,
+    )
+    expected, expected_lse = _reference(qi, ki, v, qs, ks, "HND", is_causal=is_causal)
+    assert actual.dtype == output_dtype
+    torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse, expected_lse, atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.sage_attention
 def test_forward_rejects_non_positive_maxnreg():
     q = torch.zeros((1, 1, 128, 64), device=test_backend.device, dtype=torch.int8)
     k = torch.zeros_like(q)
@@ -268,12 +293,13 @@ def test_causal_rejects_unequal_lengths_and_explicit_mask():
 
 
 @pytest.mark.sage_attention
-def test_benchmark_defaults_to_backend_mode():
+def test_benchmark_defaults_and_causal_overrides():
     args = bench.parse_args([])
     assert bench.parse_args(["--no-is-causal"]).is_causal is False
     shapes = tuple((args.batch_size, args.num_heads, length, args.head_dim) for length in args.seq_lens)
     assert shapes == tuple((4, 32, length, 128) for length in (1024, 2048, 4096, 8192, 16384, 32768))
-    assert args.is_causal is bench.DEFAULT_CAUSAL
+    assert args.is_causal is False
+    assert bench.parse_args(["--is-causal"]).is_causal is True
     assert args.output_dtype == "bfloat16"
     assert (args.warmup, args.rep, args.maxnreg) == (25, 100, None)
 
@@ -299,7 +325,15 @@ def test_benchmark_times_quantization_and_attention(monkeypatch, capsys, is_caus
         return v.to(kwargs["output_dtype"]), None
 
     def baseline(q, k, v, **kwargs):
-        assert kwargs["is_causal"] is is_causal
+        assert kwargs == {
+            "is_causal": is_causal,
+            "tensor_layout": "HND",
+            "qk_quant_gran": "per_warp",
+            "pv_accum_dtype": "fp16+fp32",
+            "smooth_k": False,
+            "smooth_v": False,
+            "return_lse": False,
+        }
         baseline_calls.append((state["timed"], state["provider"]))
         return v
 
@@ -316,7 +350,7 @@ def test_benchmark_times_quantization_and_attention(monkeypatch, capsys, is_caus
     monkeypatch.setattr(bench, "per_block_int8", quantize)
     monkeypatch.setattr(bench, "sage_attention", attention)
     monkeypatch.setattr(test_backend, "is_nvidia", lambda: True)
-    monkeypatch.setattr(bench, "official_sageattn", baseline)
+    monkeypatch.setattr(bench, "_load_official_fp16_cuda", lambda: baseline)
     monkeypatch.setattr(bench.test_backend, "do_bench", timer)
     monkeypatch.delenv("FLAG_ATTN_BENCHMARK_LOG_PATH", raising=False)
     args = bench.parse_args(["--batch-size", "1", "--num-heads", "1", "--seq-lens", "128", "--head-dim", "64"])
@@ -324,8 +358,8 @@ def test_benchmark_times_quantization_and_attention(monkeypatch, capsys, is_caus
     records = {}
     bench.benchmark(args, records.__setitem__)
     result = records["flag_attn_benchmark_result"]
-    assert "Official Sage (ms)" in capsys.readouterr().out
-    assert result["baseline"] == "Official Sage"
+    assert "Sage CUDA FP16 (fp16+fp32) (ms)" in capsys.readouterr().out
+    assert result["baseline"] == "Sage CUDA FP16 (fp16+fp32)"
     assert result["scope"] == "quantization_and_attention"
     assert result["is_causal"] is is_causal
     assert result["result"][0]["speedup"] == 1.0
@@ -335,8 +369,17 @@ def test_benchmark_times_quantization_and_attention(monkeypatch, capsys, is_caus
 
 
 @pytest.mark.sage_attention
+def test_benchmark_falls_back_to_sdpa_without_fp16_cuda(monkeypatch):
+    monkeypatch.setattr(test_backend, "is_nvidia", lambda: True)
+    monkeypatch.setattr(bench, "_load_official_fp16_cuda", lambda: None)
+    monkeypatch.setattr(bench, "_run_cases", lambda args, record, name, fn: (name, fn))
+    assert bench.benchmark(bench.parse_args([])) == ("PyTorch SDPA", bench.F.scaled_dot_product_attention)
+
+
+@pytest.mark.sage_attention
 def test_benchmark_without_backend_baseline(monkeypatch, capsys):
     monkeypatch.setattr(test_backend, "is_nvidia", lambda: False)
+    monkeypatch.setattr(bench, "_load_official_fp16_cuda", lambda: pytest.fail("unexpected CUDA import"))
     monkeypatch.setattr(bench.F, "scaled_dot_product_attention", lambda *a, **kw: pytest.fail("unexpected SDPA call"))
     monkeypatch.delenv("FLAG_ATTN_BENCHMARK_LOG_PATH", raising=False)
     args = bench.parse_args(["--batch-size", "1", "--num-heads", "1", "--seq-lens", "128", "--head-dim", "64",

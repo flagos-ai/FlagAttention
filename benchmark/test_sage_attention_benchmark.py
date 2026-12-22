@@ -15,6 +15,7 @@
 """Benchmark SageAttention on the active backend, with a reference when available."""
 
 import argparse
+from functools import partial
 from inspect import signature
 
 import pytest
@@ -30,17 +31,9 @@ from flag_attn import sage_attention
 from flag_attn.sageattention import per_block_int8
 from flag_attn.testing import backend as test_backend
 
-official_sageattn = None
-if test_backend.is_nvidia():
-    try:
-        from sageattention import sageattn as official_sageattn
-    except ModuleNotFoundError as exc:
-        if exc.name != "sageattention":
-            raise
-
-
 CAUSAL_PARAM = signature(sage_attention).parameters.get("is_causal")
 DEFAULT_CAUSAL = CAUSAL_PARAM is not None and CAUSAL_PARAM.default is True
+BENCHMARK_DEFAULT_CAUSAL = False
 MAX_ACCURACY_ELEMENTS = 1_048_576
 
 
@@ -69,7 +62,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--warmup", type=int, default=25)
     parser.add_argument("--rep", type=int, default=100)
     parser.add_argument("--maxnreg", type=int)
-    parser.add_argument("--is-causal", action=argparse.BooleanOptionalAction, default=DEFAULT_CAUSAL)
+    parser.add_argument("--is-causal", action=argparse.BooleanOptionalAction, default=BENCHMARK_DEFAULT_CAUSAL)
     return parser.parse_args(argv)
 
 
@@ -96,7 +89,7 @@ def _run_flagattention(
     *,
     output_dtype: torch.dtype,
     maxnreg: int | None,
-    is_causal: bool = DEFAULT_CAUSAL,
+    is_causal: bool = BENCHMARK_DEFAULT_CAUSAL,
 ) -> torch.Tensor:
     q_int8, q_scale, k_int8, k_scale = per_block_int8(q, k)
     output, _ = call_sage_attention(
@@ -158,6 +151,7 @@ def _run_cases(args, record_property, baseline_name, baseline):
         record_property, op_name="sage_attention", dtype=str(output_dtype), mode="api",
         baseline=baseline_name, phase="forward", scope="quantization_and_attention", is_causal=args.is_causal,
     )
+    baseline_width = max(20, len(baseline_name + " (ms)")) if baseline else 0
     for index, length in enumerate(args.seq_lens):
         shape = (args.batch_size, args.num_heads, length, args.head_dim)
         ms, base_ms, cosine, relative_l2 = _measure(shape, args, output_dtype, baseline)
@@ -169,12 +163,27 @@ def _run_cases(args, record_property, baseline_name, baseline):
             print(f"\nSageAttention on {test_backend.get_device_name()} | B={args.batch_size} H={args.num_heads} "
                   f"D={args.head_dim} | output={args.output_dtype} | causal={args.is_causal}")
             print(f"{'Seq Len':>8}  {'FlagAttn (ms)':>13}" +
-                  (f"  {baseline_name + ' (ms)':>20}  {'Baseline / FlagAttn':>20}" if baseline else ""))
+                  (f"  {baseline_name + ' (ms)':>{baseline_width}}  {'Baseline / FlagAttn':>20}" if baseline else ""))
         line = f"{length:8d}  {ms:13.3f}"
         if base_ms is not None:
-            line += f"  {base_ms:20.3f}  {row['speedup']:19.2f}x"
+            line += f"  {base_ms:{baseline_width}.3f}  {row['speedup']:19.2f}x"
         print(line, flush=True)
     recorder.record()
+
+
+def _load_official_fp16_cuda():
+    if test_backend.cuda_capability() < (8, 0):
+        return None
+    try:
+        from sageattention import core
+    except ModuleNotFoundError as exc:
+        if exc.name != "sageattention":
+            raise
+        return None
+
+    if not core.SM80_ENABLED:
+        return None
+    return core.sageattn_qk_int8_pv_fp16_cuda
 
 
 @torch.inference_mode()
@@ -182,13 +191,21 @@ def benchmark(args, record_property=None):
     if not test_backend.is_nvidia():
         return _run_cases(args, record_property, None, None)
 
-    if official_sageattn is not None:
-        try:
-            return _run_cases(args, record_property, "Official Sage", official_sageattn)
-        except ValueError as exc:
-            if not str(exc).startswith("Unsupported CUDA architecture:"):
-                raise
-    _run_cases(args, record_property, "PyTorch SDPA", F.scaled_dot_product_attention)
+    fp16_cuda = _load_official_fp16_cuda()
+    if fp16_cuda is None:
+        return _run_cases(args, record_property, "PyTorch SDPA", F.scaled_dot_product_attention)
+
+    # The automatic sageattn dispatcher selects FP8 PV on Hopper.
+    reference = partial(
+        fp16_cuda,
+        tensor_layout="HND",
+        qk_quant_gran="per_warp",
+        pv_accum_dtype="fp16+fp32",
+        smooth_k=False,
+        smooth_v=False,
+        return_lse=False,
+    )
+    return _run_cases(args, record_property, "Sage CUDA FP16 (fp16+fp32)", reference)
 
 
 @pytest.mark.sage_attention
