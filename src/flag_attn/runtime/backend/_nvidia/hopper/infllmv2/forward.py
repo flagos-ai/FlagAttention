@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # Licensed under the Apache License, Version 2.0.
 
-"""Hopper TMA/WGMMA and shared-memory radix kernels for InfLLM-V2."""
+"""Hopper sparse InfLLM-V2 prefill, decode and TLE kernels."""
 
 from __future__ import annotations
 
@@ -12,6 +12,15 @@ import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle
 from triton.tools.tensor_descriptor import TensorDescriptor
+
+from flag_attn.infllmv2 import forward as generic
+from flag_attn.infllmv2 import operator
+from flag_attn.runtime import torch_device_fn
+from flag_attn.runtime.backend._nvidia import (
+    infllmv2_select_blocks,
+    infllmv2_sparse_attention,
+    infllmv2_stage1,
+)
 
 
 def _descriptor_allocator(size: int, align: int, stream: Optional[int]):
@@ -526,3 +535,71 @@ def sparse_attention_tle_hopper(
             num_stages=1,
         )
     return out
+
+
+@triton.jit
+def _compression_offsets_kernel(cu_k, offsets, batch, window, stride, tile: tl.constexpr):
+    """Append the maximum count so allocation and grid sizing share one host read."""
+    i = tl.arange(0, tile)
+    start = tl.load(cu_k + i, i < batch, 0)
+    end = tl.load(cu_k + i + 1, i < batch, 0)
+    counts = tl.where(end - start >= window, (end - start - window) // stride + 1, 0)
+    tl.store(offsets, 0)
+    tl.store(offsets + i + 1, tl.cumsum(counts, 0), i < batch)
+    tl.store(offsets + batch + 1, tl.max(counts, 0))
+
+
+def _compress_keys(k, cu_k, window, stride):
+    batch = cu_k.numel() - 1
+    offsets = cu_k.new_empty(batch + 2)
+    _compression_offsets_kernel[(1,)](
+        cu_k, offsets, batch, window, stride, triton.next_power_of_2(batch),
+    )
+    total, longest = offsets[-2:].tolist()
+    cu_out = offsets[:-1]
+    _, heads, dim = k.shape
+    out = k.new_empty((total, heads, dim))
+    if total:
+        generic._compress_k_kernel[(longest, heads, batch)](
+            k, out, cu_k, cu_out, heads, dim, window, stride,
+            triton.next_power_of_2(window), triton.next_power_of_2(dim), num_warps=4,
+        )
+    return out, cu_out
+
+
+def infllmv2_decode(q, k_cache, v_cache, cu_seqlens_k, max_seqlen_k, *, config, softmax_scale=None):
+    """Decode is a packed suffix with one query per sequence."""
+    batch = cu_seqlens_k.numel() - 1
+    if q.ndim != 3 or q.shape[0] != batch:
+        raise ValueError("decode q must have [batch, Hq, D] layout")
+    cu_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
+    return infllmv2_attention(
+        q, k_cache, v_cache, cu_q, cu_seqlens_k, 1, max_seqlen_k,
+        config=config, softmax_scale=softmax_scale,
+    )
+
+
+def infllmv2_attention(
+    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, *, config, softmax_scale=None,
+):
+    """Share fused compression metadata across sparse Hopper prefill and decode."""
+    config.validate()
+    operator._validate_packed_inputs(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k)
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    cu_q, cu_k = cu_seqlens_q.contiguous(), cu_seqlens_k.contiguous()
+    with torch_device_fn.device(q.device):
+        with torch.no_grad():
+            k1, cu_k1 = _compress_keys(k, cu_k, config.k1_kernel_size, config.k1_stride)
+            k2, cu_k2 = _compress_keys(k, cu_k, config.k2_kernel_size, config.k2_stride)
+            scores = infllmv2_stage1(
+                q, k1, k2, cu_q, cu_k1, cu_k2, max_seqlen_q, config.k1_stride, config.k2_stride,
+                softmax_scale, causal=config.causal and max_seqlen_q > 1, cu_seqlens_k=cu_k,
+            )
+            blocks = generic.pool_scores(
+                scores, cu_q, cu_k1, max_seqlen_q, config.k1_kernel_size, config.k1_stride, config.block_size,
+                config.init_blocks, config.local_blocks, cu_k, max_seqlen_k, _valid_only=True,
+            )
+            selected = infllmv2_select_blocks(blocks, cu_q, config.topk, config.block_size, cu_k)
+        return infllmv2_sparse_attention(
+            q, k, v, selected, cu_q, cu_k, max_seqlen_q, config.block_size, softmax_scale, config.causal,
+        )
