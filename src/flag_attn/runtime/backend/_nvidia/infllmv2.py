@@ -118,13 +118,13 @@ def _dense_packed(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale):
     return torch.cat(chunks, dim=0)
 
 
-def _attention_backend(q, cu_seqlens_k, max_seqlen_k, config):
+def _attention_backend(q, cu_seqlens_k, config):
     from flag_attn.infllmv2 import operator
 
     config = config or operator.InfLLMV2Config()
     batch = cu_seqlens_k.numel() - 1
     # The fused compression scan handles one tile of up to 1024 sequences.
-    if max_seqlen_k >= config.dense_len and 0 < batch <= 1024 and _use_hopper(q):
+    if 0 < batch <= 1024 and _use_hopper(q):
         return _hopper_kernels(), config
     return operator, config
 
@@ -132,7 +132,7 @@ def _attention_backend(q, cu_seqlens_k, max_seqlen_k, config):
 def infllmv2_attention(
     q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, *, config=None, softmax_scale=None,
 ):
-    backend, config = _attention_backend(q, cu_seqlens_k, max_seqlen_k, config)
+    backend, config = _attention_backend(q, cu_seqlens_k, config)
     return backend.infllmv2_attention(
         q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
         config=config, softmax_scale=softmax_scale,
@@ -140,7 +140,7 @@ def infllmv2_attention(
 
 
 def infllmv2_decode(q, k_cache, v_cache, cu_seqlens_k, max_seqlen_k, *, config=None, softmax_scale=None):
-    backend, config = _attention_backend(q, cu_seqlens_k, max_seqlen_k, config)
+    backend, config = _attention_backend(q, cu_seqlens_k, config)
     return backend.infllmv2_decode(
         q, k_cache, v_cache, cu_seqlens_k, max_seqlen_k, config=config, softmax_scale=softmax_scale,
     )

@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # Licensed under the Apache License, Version 2.0.
 
-"""Hopper sparse InfLLM-V2 prefill, decode and TLE kernels."""
+"""Hopper InfLLM-V2 prefill, decode and TLE kernels."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from flag_attn.infllmv2 import forward as generic
 from flag_attn.infllmv2 import operator
 from flag_attn.runtime import torch_device_fn
 from flag_attn.runtime.backend._nvidia import (
+    infllmv2_dense_packed,
     infllmv2_select_blocks,
     infllmv2_sparse_attention,
     infllmv2_stage1,
@@ -538,6 +539,71 @@ def sparse_attention_tle_hopper(
 
 
 @triton.jit
+def _dense_packed_kernel(
+    q_ptr, k_ptr, v_ptr, cu_q, cu_k, out_ptr, scale,
+    hq: tl.constexpr, group: tl.constexpr, dim: tl.constexpr,
+    block_m: tl.constexpr, block_n: tl.constexpr,
+):
+    batch = tl.program_id(1)
+    head = tl.program_id(0) % hq
+    start = tl.program_id(0) // hq * block_m
+    qs = tl.load(cu_q + batch)
+    nq = tl.load(cu_q + batch + 1) - qs
+    if start >= nq:
+        return
+    ks = tl.load(cu_k + batch)
+    nk = tl.load(cu_k + batch + 1) - ks
+    rows = start + tl.arange(0, block_m)
+    cols = tl.arange(0, dim)
+    q_offset = ((qs + rows) * hq + head) * dim
+    q = tl.load(q_ptr + q_offset[:, None] + cols[None, :], rows[:, None] < nq, 0.0)
+
+    # Queries align with the suffix of the KV sequence, including one-token decode.
+    limit = nk - nq + rows
+    end = tl.minimum(nk, tl.maximum(0, nk - nq + start + block_m))
+    maximum = tl.full((block_m,), -float("inf"), tl.float32)
+    denom = tl.zeros((block_m,), tl.float32)
+    acc = tl.zeros((block_m, dim), tl.float32)
+    for block in tl.range(0, tl.cdiv(end, block_n)):
+        tokens = block * block_n + tl.arange(0, block_n)
+        kv_offset = ((ks + tokens) * (hq // group) + head // group) * dim
+        offsets = kv_offset[:, None] + cols[None, :]
+        valid = tokens < nk
+        k = tl.load(k_ptr + offsets, valid[:, None], 0.0)
+        v = tl.load(v_ptr + offsets, valid[:, None], 0.0)
+        scores = tl.dot(q, tl.trans(k)) * scale
+        scores = tl.where(valid[None, :] & (tokens[None, :] <= limit[:, None]), scores, -float("inf"))
+        new_max = tl.maximum(maximum, tl.max(scores, 1))
+        safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
+        alpha = tl.exp(maximum - safe_max)
+        prob = tl.exp(scores - safe_max[:, None])
+        denom = denom * alpha + tl.sum(prob, 1)
+        acc = tl.dot(prob.to(v.dtype), v, acc * alpha[:, None])
+        maximum = new_max
+    out = acc / tl.where(denom > 0, denom, 1.0)[:, None]
+    tl.store(out_ptr + q_offset[:, None] + cols[None, :], out, rows[:, None] < nq)
+
+
+def _dense_attention(q, k, v, cu_q, cu_k, max_seqlen_q, softmax_scale):
+    _, heads, dim = q.shape
+    if (
+        q.dtype not in (torch.float16, torch.bfloat16) or dim not in (64, 128)
+        or (torch.is_grad_enabled() and any(x.requires_grad for x in (q, k, v)))
+        or max(q.numel(), k.numel()) > 2**31 - 1
+    ):
+        return infllmv2_dense_packed(q, k, v, cu_q, cu_k, softmax_scale)
+
+    out = torch.empty_like(q)
+    block_m = 64
+    grid = (triton.cdiv(max_seqlen_q, block_m) * heads, cu_q.numel() - 1)
+    _dense_packed_kernel[grid](
+        q, k, v, cu_q, cu_k, out, dim**-0.5 if softmax_scale is None else softmax_scale,
+        heads, heads // k.shape[1], dim, block_m, 64, num_warps=4,
+    )
+    return out
+
+
+@triton.jit
 def _compression_offsets_kernel(cu_k, offsets, batch, window, stride, tile: tl.constexpr):
     """Append the maximum count so allocation and grid sizing share one host read."""
     i = tl.arange(0, tile)
@@ -582,12 +648,14 @@ def infllmv2_decode(q, k_cache, v_cache, cu_seqlens_k, max_seqlen_k, *, config, 
 def infllmv2_attention(
     q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, *, config, softmax_scale=None,
 ):
-    """Share fused compression metadata across sparse Hopper prefill and decode."""
+    """Run packed dense or sparse attention for Hopper prefill and decode."""
     config.validate()
     operator._validate_packed_inputs(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k)
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     cu_q, cu_k = cu_seqlens_q.contiguous(), cu_seqlens_k.contiguous()
     with torch_device_fn.device(q.device):
+        if max_seqlen_k < config.dense_len:
+            return _dense_attention(q, k, v, cu_q, cu_k, max_seqlen_q, softmax_scale)
         with torch.no_grad():
             k1, cu_k1 = _compress_keys(k, cu_k, config.k1_kernel_size, config.k1_stride)
             k2, cu_k2 = _compress_keys(k, cu_k, config.k2_kernel_size, config.k2_stride)
