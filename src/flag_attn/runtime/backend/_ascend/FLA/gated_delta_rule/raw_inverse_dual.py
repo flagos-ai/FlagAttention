@@ -8,11 +8,10 @@ from pathlib import Path
 
 import torch
 import triton
-import triton.language as tl
-import triton.experimental.tle as tle
 import triton.experimental.tle.language.raw as tle_raw
+import triton.language as tl
+from triton.experimental import tle
 from triton.experimental.tle.raw import dialect
-
 
 _CPP = str(Path(__file__).resolve().with_name("raw_inverse_outer_dual.cpp"))
 
@@ -45,7 +44,7 @@ def _dual_inverse_tile(L, job, BT: tl.constexpr):
     identity_a_view = tle.dsa.subview(arena, [64, 0], [32, 32], [1, 1])
     identity_d_view = tle.dsa.subview(arena, [96, 0], [32, 32], [1, 1])
     offsets_view = tle.dsa.subview(arena, [128, 0], [1, 32], [1, 1])
-    inverse_view = tle.dsa.subview(arena, [129, 0], [66, 32], [1, 1])
+    inverse_view = tle.dsa.subview(arena, [129, 0], [276, 32], [1, 1])
     tle.dsa.to_buffer(tl.cast(lower_a, tl.uint32, bitcast=True),
                       tle.dsa.ascend.UB, bind_buffer=lower_a_view)
     tle.dsa.to_buffer(tl.cast(lower_d, tl.uint32, bitcast=True),
@@ -64,6 +63,7 @@ def _dual_inverse_tile(L, job, BT: tl.constexpr):
          tle.dsa.to_tensor(inverse_view, writable=True)],
         output_indices=[5],
     )
+    result = tle.dsa.extract_slice(result, [0, 0], [66, 32], [1, 1])
     return tl.reshape(tl.cast(result, tl.float32, bitcast=True), (2, 33, 32))
 
 

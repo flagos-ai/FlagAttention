@@ -14,8 +14,9 @@ import triton
 
 _OFF = {"0", "false", "off", "no"}
 _MAX_SITES = 2048
-_SITES: dict[tuple, "_Site"] = {}
-_LAUNCHES: dict[tuple, "_KeyedLaunch"] = {}
+_SITES: dict[tuple, _Site] = {}
+_LAUNCHES: dict[tuple, _KeyedLaunch] = {}
+_CACHE_LOCK = threading.RLock()
 _MISSING = object()
 
 try:  # pragma: no cover - availability depends on the torch_npu build
@@ -52,7 +53,7 @@ def _device() -> int:
     if _get_device is not None:
         try:
             return _get_device()
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S110
             pass
     return torch.npu.current_device()
 
@@ -64,12 +65,30 @@ def _stream(dev: int) -> int:
     return driver.active.get_current_stream(dev)
 
 
-def _hooks_active() -> bool:
-    """True when a profiler/trace hook (or debug) needs the regular path.
+def _device_of(device=None) -> int:
+    if isinstance(device, torch.Tensor):
+        device = device.device
+    if isinstance(device, torch.device):
+        if device.type == "npu" and device.index is not None:
+            return int(device.index)
+        return _device()
+    if device is not None:
+        try:
+            return int(device)
+        except (TypeError, ValueError):
+            return _device()
+    return _device()
 
-    The cached low-level launch passes ``launch_metadata=None``; a registered
-    profiler hook expects the metadata object, so fall back while one is set.
-    """
+
+def _vals_device(vals) -> int:
+    for a in vals:
+        if isinstance(a, torch.Tensor):
+            return _device_of(a.device)
+    return _device()
+
+
+def _hooks_active(fn=None) -> bool:
+    """True when a profiler/trace hook or debug ABI needs the regular path."""
     try:
         runtime = triton.knobs.runtime
         if getattr(runtime.launch_enter_hook, "calls", None):
@@ -80,15 +99,19 @@ def _hooks_active() -> bool:
             return True
     except Exception:  # noqa: BLE001 - unknown knob layout: be conservative
         return True
-    return False
+    if os.environ.get("TRITON_REGISTER_TENSOR_MSPROF", "").lower() not in (
+        "", "0", "false", "off", "no",
+    ):
+        return True
+    return bool(fn is not None and getattr(fn, "pre_run_hooks", None))
 
 
-def begin_forward() -> None:
+def begin_forward(device=None) -> None:
     """Cache the device, stream and enable flag once for a forward call."""
     fast = _enabled()
     _SCOPE.fast = fast
     if fast:
-        dev = _device()
+        dev = _device_of(device)
         _SCOPE.dev = dev
         _SCOPE.stream = _stream(dev)
     else:
@@ -121,10 +144,11 @@ def _bind(fn, args, kwargs):
     if not names or len(args) > len(names):
         return None
     vals = list(args)
-    for j in range(len(vals), len(names)):
-        if names[j] not in kwargs:
-            return None
-        vals.append(kwargs[names[j]])
+    remaining = names[len(vals):]
+    if len(kwargs) != len(remaining) or any(k not in remaining for k in kwargs):
+        return None
+    for name in remaining:
+        vals.append(kwargs[name])
     return vals
 
 
@@ -137,11 +161,11 @@ class _Site:
     varlen flags and chunk sizes.
     """
 
-    __slots__ = ("fn", "grid", "options", "entries", "keyed")
+    __slots__ = ("entries", "fn", "grid", "keyed", "options")
 
     def __init__(self, fn, grid, options):
         self.fn = fn
-        self.grid = tuple(grid)
+        self.grid = grid if callable(grid) else tuple(grid)
         self.options = options
         self.entries: dict[tuple, tuple] = {}
         self.keyed: dict[tuple, tuple | None] = {}
@@ -153,9 +177,11 @@ class _Site:
         """Compile the kernel with the regular path (no launch) and return it."""
         try:
             grid = self.grid
-            if not (1 <= len(grid) <= 3) or callable(grid):
+            if callable(grid) or not (1 <= len(grid) <= 3):
                 return None
             if getattr(self.fn, "used_global_vals", None):
+                return None
+            if getattr(self.fn, "pre_run_hooks", None):
                 return None
             for a in vals:
                 if isinstance(a, torch.Tensor) and (a.data_ptr() & 15):
@@ -169,6 +195,14 @@ class _Site:
             kern = kern.result()
         if kern is None:
             return None
+        metadata = getattr(kern, "metadata", None)
+        for flag in ("debug_enabled", "debug_launch_hidden_arg", "debug"):
+            if isinstance(metadata, dict):
+                active = metadata.get(flag, False)
+            else:
+                active = getattr(metadata, flag, False)
+            if active:
+                return None
         try:
             return (kern.run.launch, kern.function, kern.packed_metadata)
         except AttributeError:  # pragma: no cover - other Triton builds
@@ -183,7 +217,7 @@ class _Site:
         try:
             dev = _SCOPE.dev
             if dev is None:
-                dev = _device()
+                dev = _vals_device(vals)
             key = [dev]
             for a in vals:
                 if isinstance(a, torch.Tensor):
@@ -194,17 +228,22 @@ class _Site:
             key = tuple(key)
         except TypeError:
             return self._regular(args, kwargs)
-        entry = self.entries.get(key)
+        with _CACHE_LOCK:
+            entry = self.entries.get(key)
         if entry is None:
-            if _hooks_active():
+            if _hooks_active(self.fn):
                 return self._regular(args, kwargs)
-            entry = self._prepare(vals)
-            if entry is None:
+            prepared = self._prepare(vals)
+            if prepared is None:
                 return self._regular(args, kwargs)
-            if len(self.entries) >= 128:
-                self.entries.pop(next(iter(self.entries)))
-            self.entries[key] = entry
-        elif _hooks_active():
+            with _CACHE_LOCK:
+                entry = self.entries.get(key)
+                if entry is None:
+                    if len(self.entries) >= 128:
+                        self.entries.pop(next(iter(self.entries)))
+                    self.entries[key] = prepared
+                    entry = prepared
+        elif _hooks_active(self.fn):
             return self._regular(args, kwargs)
         stream = _SCOPE.stream
         if stream is None:
@@ -220,12 +259,12 @@ class _Site:
 class _KeyedLaunch:
     """Launch one preparation whose specialization key is supplied by the site.
 
-    Used by call sites that already know their shape/flags (plus dtype), so the
-    hot path is a dictionary lookup and the low-level launch: no per-call
-    argument inspection at all.
+    Used by call sites that already know their shape/flags. The hot path
+    validates device, tensor dtypes and 16-byte pointer alignment before the
+    keyed lookup and low-level launch.
     """
 
-    __slots__ = ("site", "key", "g0", "g1", "g2")
+    __slots__ = ("g0", "g1", "g2", "key", "site")
 
     def __init__(self, site, key):
         self.site = site
@@ -239,31 +278,39 @@ class _KeyedLaunch:
         site = self.site
         if not _fast_enabled():
             return site._regular(args, kwargs)
-        entry = site.keyed.get(self.key, _MISSING)
-        if entry is _MISSING:
-            if _hooks_active():
-                return site._regular(args, kwargs)
-            vals = _bind(site.fn, args, kwargs)
-            if vals is None:
-                return site._regular(args, kwargs)
-            prepared = site._prepare(vals)
-            # ``False`` marks this key as permanently unsupported (e.g. a
-            # misaligned pointer); do not retry the compile on every call.
-            site.keyed[self.key] = prepared if prepared is not None else False
-            if prepared is None:
-                return site._regular(args, kwargs)
-            entry = prepared
-        elif entry is False:
-            return site._regular(args, kwargs)
-        elif _hooks_active():
-            return site._regular(args, kwargs)
         vals = args if not kwargs else _bind(site.fn, args, kwargs)
         if vals is None:
             return site._regular(args, kwargs)
+        dev = _SCOPE.dev
+        if dev is None:
+            dev = _vals_device(vals)
+        sig = [dev]
+        for a in vals:
+            if isinstance(a, torch.Tensor):
+                if a.data_ptr() & 15:
+                    return site._regular(args, kwargs)
+                sig.append(a.dtype)
+        cache_key = (self.key, tuple(sig))
+        with _CACHE_LOCK:
+            entry = site.keyed.get(cache_key, _MISSING)
+        if entry is _MISSING:
+            if _hooks_active(site.fn):
+                return site._regular(args, kwargs)
+            prepared = site._prepare(vals)
+            with _CACHE_LOCK:
+                entry = site.keyed.get(cache_key, _MISSING)
+                if entry is _MISSING:
+                    site.keyed[cache_key] = (
+                        prepared if prepared is not None else False
+                    )
+                    entry = prepared if prepared is not None else False
+            if entry is False:
+                return site._regular(args, kwargs)
+        elif entry is False or _hooks_active(site.fn):
+            return site._regular(args, kwargs)
         stream = _SCOPE.stream
         if stream is None:
-            dev = _SCOPE.dev
-            stream = _stream(dev if dev is not None else _device())
+            stream = _stream(dev)
         launch, function, packed = entry
         launch(self.g0, self.g1, self.g2, stream, function, packed,
                None, None, None, *vals)
@@ -271,7 +318,7 @@ class _KeyedLaunch:
 
 
 def fast_launch(fn, grid, num_warps: int, num_stages: int, key=None,
-                cache=None):
+                cache=None, extra_options=None):
     """Return the cached opt-in launcher for one kernel site.
 
     ``fn`` is a ``triton.jit`` function, ``grid`` its concrete launch grid and
@@ -279,24 +326,39 @@ def fast_launch(fn, grid, num_warps: int, num_stages: int, key=None,
     called exactly like the regular ``fn[grid]`` with the same kernel arguments
     (positional or keyword).
     """
+    # Explicit MIX pipelines and compiler-injected synchronization must never
+    # share a compiled site, including the scratch-local wrapper cache.
+    option_key = tuple(sorted(extra_options.items())) if extra_options else ()
     if cache is not None and key is not None:
         # Hot path: the caller owns a per-shape dictionary next to its scratch
         # buffers, so the lookup key carries no shape values.
-        wrapper = cache.get(key)
+        cache_key = (key, option_key) if option_key else key
+        with _CACHE_LOCK:
+            wrapper = cache.get(cache_key)
         if wrapper is None:
-            wrapper = fast_launch(fn, grid, num_warps, num_stages, key)
-            cache[key] = wrapper
+            wrapper = fast_launch(
+                fn, grid, num_warps, num_stages, key,
+                extra_options=extra_options,
+            )
+            with _CACHE_LOCK:
+                cache.setdefault(cache_key, wrapper)
+                wrapper = cache[cache_key]
         return wrapper
     options = {"num_warps": num_warps, "num_stages": num_stages}
-    site_key = (id(fn), grid if type(grid) is tuple else tuple(grid),
-                num_warps, num_stages)
-    site = _SITES.get(site_key)
-    if site is None or site.fn is not fn:
-        if len(_SITES) >= _MAX_SITES:
-            _SITES.pop(next(iter(_SITES)))
-        site = _Site(fn, grid, options)
-        _SITES[site_key] = site
-    if key is not None:
+    if extra_options:
+        options.update(extra_options)
+    grid_key = grid if callable(grid) or type(grid) is tuple else tuple(grid)
+    base_key = (id(fn), grid_key, num_warps, num_stages)
+    site_key = (base_key, option_key) if option_key else base_key
+    with _CACHE_LOCK:
+        site = _SITES.get(site_key)
+        if site is None or site.fn is not fn:
+            if len(_SITES) >= _MAX_SITES:
+                _SITES.pop(next(iter(_SITES)))
+            site = _Site(fn, grid, options)
+            _SITES[site_key] = site
+        if key is None or callable(grid):
+            return site
         launch_key = (site_key, key)
         wrapper = _LAUNCHES.get(launch_key)
         if wrapper is None:
@@ -305,7 +367,6 @@ def fast_launch(fn, grid, num_warps: int, num_stages: int, key=None,
             wrapper = _KeyedLaunch(site, key)
             _LAUNCHES[launch_key] = wrapper
         return wrapper
-    return site
 
 
-__all__ = ["fast_launch", "begin_forward", "end_forward"]
+__all__ = ["begin_forward", "end_forward", "fast_launch"]

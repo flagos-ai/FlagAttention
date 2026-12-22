@@ -6,7 +6,11 @@
 
 from __future__ import annotations
 
+from enum import Enum
 import os
+import sys
+import threading
+import weakref
 from collections import OrderedDict
 
 import torch
@@ -15,7 +19,22 @@ import triton.language as tl
 
 from .fast_launch import fast_launch
 
-from flag_attn.FLA.index import prepare_chunk_indices
+
+@triton.jit
+def _packed_tile(cu, pid, nseq, BT: tl.constexpr):
+    # Sequence i owns [floor(cu[i]/BT)+i, floor(cu[i+1]/BT)+i+1).
+    # This reserves at least ceil(length/BT) tiles even for an unaligned
+    # start. Resolve the owner on device so graph replay sees new boundaries.
+    lo = 0
+    hi = nseq
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        first = tl.load(cu + mid).to(tl.int32) // BT + mid
+        lo = tl.where(first <= pid, mid, lo)
+        hi = tl.where(first <= pid, hi, mid)
+    bos = tl.load(cu + lo).to(tl.int32)
+    eos = tl.load(cu + lo + 1).to(tl.int32)
+    return bos, eos - bos, pid - lo - bos // BT
 
 
 # ---------------------------------------------------------------------------
@@ -33,7 +52,7 @@ def _factor_kernel(
     b1,
     be1,
     cu_seqlens,
-    chunk_indices,
+    nseq,
     T,
     H: tl.constexpr,
     BT: tl.constexpr,
@@ -55,13 +74,9 @@ def _factor_kernel(
         i_t = i_t0 * NCHUNK + j
         bos = bos0
         if IS_VARLEN:
-            i_n, i_t = (
-                tl.load(chunk_indices + i_t * 2).to(tl.int32),
-                tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
-            )
-            bos = tl.load(cu_seqlens + i_n).to(tl.int32)
-            eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
-            T = eos - bos
+            bos, T, i_t = _packed_tile(cu_seqlens, i_t, nseq, BT)
+            if i_t * BT >= T:
+                return
         base = bos * H + i_h
         b_g = tl.load(
             tl.make_block_ptr(g + base, (T,), (H,), (i_t * BT,), (BT,), (0,)),
@@ -198,7 +213,7 @@ def _fold_kernel(
     kr,
     vb,
     cu_seqlens,
-    chunk_indices,
+    nseq,
     T,
     H: tl.constexpr,
     Hg: tl.constexpr,
@@ -222,15 +237,9 @@ def _fold_kernel(
         i_t = i_t0 * NCHUNK + j
         bos = bos0
         if IS_VARLEN:
-            i_n, i_t = (
-                tl.load(chunk_indices + i_t * 2).to(tl.int32),
-                tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
-            )
-            bos = tl.load(cu_seqlens + i_n).to(tl.int32)
-            eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
-            T = eos - bos
-        rep = H // Hg
-        i_hg = i_h // rep
+            bos, T, i_t = _packed_tile(cu_seqlens, i_t, nseq, BT)
+            if i_t * BT >= T:
+                return
         base = bos * H + i_h
         base_qk = (bos * Hg + i_hg) * K
 
@@ -521,10 +530,10 @@ def _fold_headfirst_strided(g, q, k, v, beta, chunk_size):
     BT = int(chunk_size)
     NC = triton.cdiv(T, BT)
     BH = 16
-    factor_t = triton.cdiv(T, 32) * 32
+    factor_t = max(triton.cdiv(T, 32) * 32, triton.cdiv(T, BT) * BT)
+    g_cum = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
     if _scratch_enabled():
         buf = _fast_scratch(B, T, H, K, V, BT, q.dtype, q.device)
-        g_cum = buf["g_cum"]
         qe, ke, kr, vb = buf["qe"], buf["ke"], buf["kr"], buf["vb"]
         factor_shape = (B, H, factor_t)
         if "headfirst_e1" not in buf:
@@ -539,7 +548,6 @@ def _fold_headfirst_strided(g, q, k, v, beta, chunk_size):
         b1 = buf["headfirst_b1"]
         be1 = buf["headfirst_be1"]
     else:
-        g_cum = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
         fold_dtype = torch.float32 if q.dtype == torch.float16 else q.dtype
         qe = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
         ke = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
@@ -578,7 +586,7 @@ def _fold_gather_kernel(
     kr,
     vb,
     cu_seqlens,
-    chunk_indices,
+    nseq,
     T,
     H: tl.constexpr,
     Hg: tl.constexpr,
@@ -598,13 +606,9 @@ def _fold_gather_kernel(
     i_t, i_bh, i_k = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
-        i_n, i_t = (
-            tl.load(chunk_indices + i_t * 2).to(tl.int32),
-            tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
-        )
-        bos = tl.load(cu_seqlens + i_n).to(tl.int32)
-        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
-        T = eos - bos
+        bos, T, i_t = _packed_tile(cu_seqlens, i_t, nseq, BT)
+        if i_t * BT >= T:
+            return
     else:
         bos = i_b * T
     rep = H // Hg
@@ -628,12 +632,12 @@ def _fold_gather_kernel(
         ).to(tl.float32),
         axis=0,
     )
-    b_e = tl.exp(b_gc).to(tl.bfloat16)
+    b_e = tl.exp(b_gc).to(q.dtype.element_ty)
     b_beta = tl.load(
         beta + base + o_t[:, None] * H + 0 * o_k[None, :],
         mask=m_t[:, None],
         other=0.0,
-    ).to(tl.bfloat16)
+    ).to(q.dtype.element_ty)
     b_k = tl.load(
         tl.make_block_ptr(
             k + base_qk,
@@ -666,7 +670,7 @@ def _fold_gather_kernel(
             (BT, BK),
             (1, 0),
         ),
-        b_k * tl.exp(tl.minimum(-b_gc, 80.0)).to(tl.bfloat16),
+        b_k * tl.exp(tl.minimum(-b_gc, 80.0)).to(q.dtype.element_ty),
         boundary_check=(0, 1),
     )
     tl.store(
@@ -731,7 +735,7 @@ def _prep_wu_kernel(
     u,
     a_out,
     cu_seqlens,
-    chunk_indices,
+    nseq,
     T,
     H: tl.constexpr,
     Hg: tl.constexpr,
@@ -751,24 +755,16 @@ def _prep_wu_kernel(
     i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
-        i_n, i_t = (
-            tl.load(chunk_indices + i_t * 2).to(tl.int32),
-            tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
-        )
-        bos = tl.load(cu_seqlens + i_n).to(tl.int32)
-        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
-        T = eos - bos
+        bos, T, i_t = _packed_tile(cu_seqlens, i_t, nseq, BT)
+        if i_t * BT >= T:
+            return
     else:
         bos = i_b * T
-    rep = H // Hg
-    i_hg = i_h // rep
-
     o_t = i_t * BT + tl.arange(0, BT)
     base = bos * H + i_h
     # q/k are shared inside a GQA group but the decay is per head, so the
     # pre-folded q_e/k_e/k_r/k_s tensors are indexed per head; only ``w`` and
     # ``u`` are per H as well.
-    base_qk = (bos * Hg + i_hg) * K
 
     p_ke = tl.make_block_ptr(
         ke + base * K, (T, K), (H * K, 1), (i_t * BT, 0), (BT, K), (1, 0)
@@ -1251,6 +1247,32 @@ _STRIDED_MIN_JOBS = 64
 _STRIDED_LARGE_JOBS = 512
 
 
+class AscendRoute(str, Enum):
+    """Single source of truth for the Ascend GDN forward route."""
+
+    TWO_PASS = "two_pass"
+    FUSED = "fused"
+    STAGED = "staged"
+    LEGACY = "legacy"
+
+
+_FAST_ROUTES = frozenset({
+    AscendRoute.TWO_PASS,
+    AscendRoute.FUSED,
+    AscendRoute.STAGED,
+})
+# Routes that may preserve the head-first/sequence-first strided layout.
+_STRIDED_LAYOUT_ROUTES = _FAST_ROUTES - {AscendRoute.STAGED}
+
+
+def _ascend_route_uses_fast_path(route: AscendRoute) -> bool:
+    return route in _FAST_ROUTES
+
+
+def _ascend_route_uses_strided_layout(route: AscendRoute) -> bool:
+    return route in _STRIDED_LAYOUT_ROUTES
+
+
 def strided_fold_supported(
     B: int,
     T: int,
@@ -1321,13 +1343,71 @@ def fwd_unroll2_enabled() -> bool:
     return forced not in _OFF_VALUES if forced else True
 
 
-# The fast path is host-bound, so its per-call intermediate tensors are cached
-# (keyed by shape/dtype/device) instead of being allocated and freed every
-# call.  ``o`` and the final state are always freshly allocated (they are
-# returned to the caller); only never-returned scratch is pooled.  The cache is
-# bounded, and can be disabled with FLAG_ATTN_ASCEND_GDN_SCRATCH=0.
+# Scratch is private to one submitting thread and stream. Different streams
+# can execute concurrently, and different host threads can interleave stages
+# on the same stream. A process-wide LRU cap retires the oldest entry across
+# thread pools; a cross-stream victim's device is synchronized before its
+# buffers are released.
 _SCRATCH_LIMIT = 8
-_scratch: "OrderedDict[tuple, dict]" = OrderedDict()
+_scratch_lock = threading.Lock()
+_scratch_local = threading.local()
+_scratch_pools: weakref.WeakSet[_ScratchPool] = weakref.WeakSet()
+_scratch_clock = 0
+
+
+def _sync_scratch_devices(keys) -> None:
+    for dev in {key[8] for key in keys}:
+        torch.npu.synchronize(device=dev)
+
+
+class _Scratch(dict):
+    """Lazily materialise only the buffers a route actually reads or writes."""
+    __slots__ = ("_allocators",)
+
+    def __init__(self, B, T, H, K, V, dtype, device):
+        super().__init__()
+        fp32 = torch.float32
+        fold_dtype = fold_dtype_for(dtype)
+        shapes = {
+            "e1": ((B, T, H), fp32),
+            "r1": ((B, T, H), fp32),
+            "b1": ((B, T, H), fp32),
+            "be1": ((B, T, H), fp32),
+            "qe": ((B, T, H, K), fold_dtype),
+            "ke": ((B, T, H, K), fold_dtype),
+            "kr": ((B, T, H, K), fold_dtype),
+            "vb": ((B, T, H, V), fold_dtype),
+            "w": ((B, T, H, K), dtype),
+            "u": ((B, T, H, V), dtype),
+        }
+        self._allocators = {
+            name: (lambda shape=shape, ty=ty: torch.empty(shape, dtype=ty, device=device))
+            for name, (shape, ty) in shapes.items()
+        }
+
+    def __missing__(self, key):
+        allocate = self._allocators.get(key)
+        if allocate is None:
+            raise KeyError(key)
+        value = allocate()
+        self[key] = value
+        return value
+
+
+class _ScratchPool:
+    __slots__ = ("__weakref__", "entries", "stamps")
+
+    def __init__(self):
+        self.entries: OrderedDict[tuple, dict] = OrderedDict()
+        self.stamps: dict[tuple, int] = {}
+
+    def __del__(self):
+        entries = getattr(self, "entries", None)
+        if entries and not sys.is_finalizing():
+            try:
+                _sync_scratch_devices(list(entries))
+            except Exception:  # noqa: BLE001, S110
+                pass
 
 
 _OFF_VALUES = {"0", "false", "off", "no"}
@@ -1343,49 +1423,74 @@ def fold_trim_enabled() -> bool:
     return forced not in _OFF_VALUES if forced else True
 
 _SCRATCH_ENABLED = (
-    os.environ.get("FLAG_ATTN_ASCEND_GDN_SCRATCH", "1") not in _OFF_VALUES
+    os.environ.get("FLAG_ATTN_ASCEND_GDN_SCRATCH", "1").lower() not in _OFF_VALUES
 )
+
+def fold_dtype_for(dtype: torch.dtype) -> torch.dtype:
+    if dtype == torch.float16:
+        return torch.float32
+    return dtype
 
 
 def _scratch_enabled() -> bool:
-    return _SCRATCH_ENABLED
+    # The graph allocator must own scratch referenced by the captured kernels.
+    return _SCRATCH_ENABLED and not torch.npu.is_current_stream_capturing()
 
 
 def _fast_scratch(B, T, H, K, V, BT, dtype, device) -> dict:
-    key = (B, T, H, K, V, BT, dtype, device.type, device.index)
-    ent = _scratch.get(key)
-    if ent is not None:
-        _scratch.move_to_end(key)
-        return ent
-    if len(_scratch) >= _SCRATCH_LIMIT:
-        # Defensive: the evicted buffers may still be referenced by kernels that
-        # are queued but not executed yet.  A sync here is cheap (only happens
-        # when a new shape is first seen) and keeps eviction safe.
-        torch.npu.synchronize()
-        _scratch.popitem(last=False)
-    fp = torch.float32
-    fold_dtype = torch.float32 if dtype == torch.float16 else dtype
-    ent = {
-        "g_cum": torch.empty(B, T, H, dtype=fp, device=device),
-        "e1": torch.empty(B, T, H, dtype=fp, device=device),
-        "r1": torch.empty(B, T, H, dtype=fp, device=device),
-        "b1": torch.empty(B, T, H, dtype=fp, device=device),
-        "be1": torch.empty(B, T, H, dtype=fp, device=device),
-        "qe": torch.empty(B, T, H, K, dtype=fold_dtype, device=device),
-        "ke": torch.empty(B, T, H, K, dtype=fold_dtype, device=device),
-        "vb": torch.empty(B, T, H, V, dtype=fold_dtype, device=device),
-        "kr": torch.empty(B, T, H, K, dtype=fold_dtype, device=device),
-        "w": torch.empty(B, T, H, K, dtype=dtype, device=device),
-        "u": torch.empty(B, T, H, V, dtype=dtype, device=device),
-        "a": torch.empty(B, T, H, BT, dtype=dtype, device=device),
-    }
-    _scratch[key] = ent
+    global _scratch_clock
+    stream = torch.npu.current_stream(device).npu_stream
+    fdtype = fold_dtype_for(dtype)
+    key = (B, T, H, K, V, BT, dtype, fdtype, device, stream)
+    with _scratch_lock:
+        pool = getattr(_scratch_local, "pool", None)
+        if pool is None:
+            pool = _ScratchPool()
+            _scratch_local.pool = pool
+            _scratch_pools.add(pool)
+        ent = pool.entries.get(key)
+        if ent is not None:
+            pool.entries.move_to_end(key)
+            _scratch_clock += 1
+            pool.stamps[key] = _scratch_clock
+            return ent
+    ent = _Scratch(B, T, H, K, V, dtype, device)
+    victims = []
+    with _scratch_lock:
+        while True:
+            pools = [p for p in list(_scratch_pools) if p.entries]
+            if sum(len(p.entries) for p in pools) < _SCRATCH_LIMIT:
+                break
+            victim_pool = min(
+                pools,
+                key=lambda p: min(p.stamps.get(k, 0) for k in p.entries),
+            )
+            old_key = min(
+                victim_pool.entries,
+                key=lambda k: victim_pool.stamps.get(k, 0),
+            )
+            old_ent = victim_pool.entries.pop(old_key)
+            victim_pool.stamps.pop(old_key, None)
+            victims.append((old_key, old_ent))
+        pool.entries[key] = ent
+        _scratch_clock += 1
+        pool.stamps[key] = _scratch_clock
+    for old_key, _ in victims:
+        if old_key[8] != device or old_key[9] != stream:
+            torch.npu.synchronize(device=old_key[8])
     return ent
 
 
 def clear_scratch_cache() -> None:
     """Drop the scratch pool (e.g. before releasing the device)."""
-    _scratch.clear()
+    with _scratch_lock:
+        entries = []
+        for pool in list(_scratch_pools):
+            entries.extend(pool.entries.items())
+            pool.entries.clear()
+            pool.stamps.clear()
+    if entries:
+        _sync_scratch_devices(key for key, _ in entries)
 
 
 def _fold_config() -> tuple[int, int]:
@@ -1405,21 +1510,18 @@ def _fwd_h_o_config() -> tuple[int, int]:
 
 
 def _lk(buf, key, fn, grid, warps, stages):
-    """Opt-in cached launcher for one GDN kernel site.
+    """Cached launcher for one GDN kernel site.
 
-    ``fast_launch`` returns a callable that behaves like ``fn[grid]`` but skips
-    Triton's per-call launch preparation after the first call.  ``key`` names
-    the site inside the per-shape scratch entry (``buf["lk"]``), so a hot launch
-    costs one small dictionary lookup; without scratch the launcher falls back
-    to its module-level site cache.  Fallback to the regular launch is handled
-    by the launcher itself (hooks, disabled via env, incompatible Triton build).
+    The per-shape scratch entry (``buf["lk"]``) owns the cache; the grid is
+    part of the key because varlen chunk counts vary with ``cu_seqlens`` for
+    the same scratch shape. Without scratch, fast_launch's site cache applies.
     """
     cache = None
     if buf is not None:
         cache = buf.get("lk")
         if cache is None:
             cache = buf["lk"] = {}
-    return fast_launch(fn, grid, warps, stages, key, cache)
+    return fast_launch(fn, grid, warps, stages, (key, tuple(grid)), cache)
 
 
 
@@ -1435,11 +1537,11 @@ def fold_headfirst_strided_trim(g, q, k, v, beta, chunk_size):
     BT = int(chunk_size)
     NC = triton.cdiv(T, BT)
     BH = 16
-    factor_t = triton.cdiv(T, 32) * 32
+    factor_t = max(triton.cdiv(T, 32) * 32, triton.cdiv(T, BT) * BT)
     factor_shape = (B, H, factor_t)
+    g_cum = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
     if _scratch_enabled():
         buf = _fast_scratch(B, T, H, K, V, BT, q.dtype, q.device)
-        g_cum = buf["g_cum"]
         ke, kr = buf["ke"], buf["kr"]
         if "headfirst_e1" not in buf:
             buf["headfirst_e1"] = torch.empty(
@@ -1453,7 +1555,6 @@ def fold_headfirst_strided_trim(g, q, k, v, beta, chunk_size):
         b1 = buf["headfirst_b1"]
         be1 = buf["headfirst_be1"]
     else:
-        g_cum = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
         ke = torch.empty(B, T, H, K, dtype=q.dtype, device=q.device)
         kr = torch.empty_like(ke)
         e1 = torch.empty(factor_shape, dtype=torch.float32, device=g.device)
@@ -1496,8 +1597,8 @@ def fold_ascend(
     V = v.shape[-1]
     BT = int(chunk_size)
     is_varlen = cu_seqlens is not None
-    chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if is_varlen else None
-    NC = triton.cdiv(T, BT) if not is_varlen else len(chunk_indices)
+    nseq = len(cu_seqlens) - 1 if is_varlen else None
+    NC = triton.cdiv(T, BT) + (nseq - 1 if is_varlen else 0)
     if (
         head_first_strided
         and not is_varlen
@@ -1507,17 +1608,16 @@ def fold_ascend(
     ):
         return _fold_headfirst_strided(g, q, k, v, beta, BT)
     buf = None
+    g_cum = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
     if _scratch_enabled():
         buf = _fast_scratch(B, T, H, K, V, BT, k.dtype, k.device)
-        g_cum = buf["g_cum"]
         qe, ke, kr, vb = buf["qe"], buf["ke"], buf["kr"], buf["vb"]
     else:
-        g_cum = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
-        fold_dtype = torch.float32 if q.dtype == torch.float16 else q.dtype
-        qe = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
-        ke = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
-        kr = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
-        vb = torch.empty(B, T, H, V, dtype=fold_dtype, device=v.device)
+        fdtype = fold_dtype_for(q.dtype)
+        qe = torch.empty(B, T, H, K, dtype=fdtype, device=q.device)
+        ke = torch.empty(B, T, H, K, dtype=fdtype, device=q.device)
+        kr = torch.empty(B, T, H, K, dtype=fdtype, device=q.device)
+        vb = torch.empty(B, T, H, V, dtype=fdtype, device=v.device)
     warps, stages = _fold_config()
     if (
         q.dtype != torch.float16
@@ -1532,10 +1632,10 @@ def fold_ascend(
         grid = (NC, H if is_varlen else B * H, K // BK)
         _lk(buf, key, _fold_gather_kernel, grid, warps, stages)(
             q, k, v, g, beta, g_cum, qe, ke, kr, vb,
-            cu_seqlens, chunk_indices, T, H, Hg, K, V, BT, BK, is_varlen,
+            cu_seqlens, nseq, T, H, Hg, K, V, BT, BK, is_varlen,
         )
         return g_cum, qe, ke, kr, vb
-    if _scratch_enabled():
+    if buf is not None:
         e1, r1, b1, be1 = buf["e1"], buf["r1"], buf["b1"], buf["be1"]
     else:
         e1 = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
@@ -1572,7 +1672,7 @@ def fold_ascend(
         grid = (NC // nchunk, H if is_varlen else B * H)
         _lk(buf, key, _factor_kernel, grid, warps, stages)(
             g, beta, g_cum, e1, r1, b1, be1,
-            cu_seqlens, chunk_indices, T, H, BT, is_varlen, nchunk,
+            cu_seqlens, nseq, T, H, BT, is_varlen, nchunk,
         )
     rep = H // Hg
     use_group_kloop = (
@@ -1601,7 +1701,7 @@ def fold_ascend(
         grid = (NC // nchunk, H if is_varlen else B * H)
         _lk(buf, key, _fold_kernel, grid, warps, stages)(
             q, k, v, e1, r1, b1, be1, qe, ke, kr, vb,
-            cu_seqlens, chunk_indices, T, H, Hg, K, V, BT, is_varlen, nchunk,
+            cu_seqlens, nseq, T, H, Hg, K, V, BT, is_varlen, nchunk,
         )
     return g_cum, qe, ke, kr, vb
 
@@ -1622,16 +1722,16 @@ def prep_w_u_ascend(
     output_dtype = output_dtype or ke.dtype
     BV = min(V, 128)  # single V tile in the kernel (V <= 128 on the fast path)
     is_varlen = cu_seqlens is not None
-    chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if is_varlen else None
-    NC = triton.cdiv(T, BT) if not is_varlen else len(chunk_indices)
+    nseq = len(cu_seqlens) - 1 if is_varlen else None
+    NC = triton.cdiv(T, BT) + (nseq - 1 if is_varlen else 0)
     buf = None
+    a_masked = torch.empty(B, T, H, BT, dtype=output_dtype, device=ke.device)
     if _scratch_enabled():
         buf = _fast_scratch(B, T, H, K, V, BT, output_dtype, ke.device)
-        w, u, a_masked = buf["w"], buf["u"], buf["a"]
+        w, u = buf["w"], buf["u"]
     else:
         w = torch.empty(B, T, H, K, dtype=output_dtype, device=ke.device)
         u = torch.empty(B, T, H, V, dtype=output_dtype, device=vb.device)
-        a_masked = torch.empty(B, T, H, BT, dtype=output_dtype, device=ke.device)
     warps, stages = _prep_wu_config()
     key = (
         "prep", T, H, H, K, V, BT, BV, max(1, BT.bit_length() - 2),
@@ -1640,7 +1740,7 @@ def prep_w_u_ascend(
     grid = (NC, H if is_varlen else B * H)
     _lk(buf, key, _prep_wu_kernel, grid, warps, stages)(
         qe, ke, kr, vb, w, u, a_masked,
-        cu_seqlens, chunk_indices, T, H, H, K, V, BT, BV,
+        cu_seqlens, nseq, T, H, H, K, V, BT, BV,
         max(1, BT.bit_length() - 2), is_varlen, False,
         w, u, w, u, NC,
     )
@@ -1662,13 +1762,13 @@ def prep_affine_ascend(
     NT = triton.cdiv(T, BT)
     output_dtype = output_dtype or ke.dtype
     buf = None
+    a_masked = torch.empty(B, T, H, BT, dtype=output_dtype, device=ke.device)
     if _scratch_enabled():
         buf = _fast_scratch(B, T, H, K, V, BT, output_dtype, ke.device)
-        w, u, a_masked = buf["w"], buf["u"], buf["a"]
+        w, u = buf["w"], buf["u"]
     else:
         w = torch.empty(B, T, H, K, dtype=output_dtype, device=ke.device)
         u = torch.empty(B, T, H, V, dtype=output_dtype, device=vb.device)
-        a_masked = torch.empty(B, T, H, BT, dtype=output_dtype, device=ke.device)
     qe2 = qe.new_empty(B, T, H, K)
     au = torch.empty(B, T, H, V, dtype=output_dtype, device=vb.device)
     cu = qe.new_empty(B, NT, H, K, V)
@@ -1722,6 +1822,7 @@ def fwd_h_o_ascend(
         and cu_seqlens is None
         and u.dtype == torch.bfloat16
         and BT == 64
+        and T % BT == 0
         and NT >= 8
         and NT % 2 == 0
         and 8 <= B * H <= 32
@@ -1748,7 +1849,7 @@ def fwd_h_o_ascend(
     key = (
         "fwd_h_o", T, H, Hg, K, V, BT, BV, g is not None,
         initial_state is not None, final_state is not None,
-        cu_seqlens is not None, u.dtype,
+        cu_seqlens is not None, qe.dtype, kr.dtype, a_in.dtype, w.dtype, u.dtype,
     )
     grid = (triton.cdiv(V, BV), N * H)
     _lk(buf, key, _fwd_h_o_kernel, grid,
@@ -1847,11 +1948,11 @@ def fwd_h_o_2pass_ascend(
 
 
 __all__ = [
-    "fold_ascend",
-    "prep_w_u_ascend",
-    "prep_affine_ascend",
-    "fwd_h_o_ascend",
     "affine_precompute_ascend",
-    "fwd_h_o_2pass_ascend",
     "clear_scratch_cache",
+    "fold_ascend",
+    "fwd_h_o_2pass_ascend",
+    "fwd_h_o_ascend",
+    "prep_affine_ascend",
+    "prep_w_u_ascend",
 ]

@@ -3,8 +3,8 @@
 
 """Public GDN v1 entry point for the Ascend backend.
 
-Mirrors the generic signature and validation; the NVIDIA-only TLE fast paths are
-not used here.
+Mirrors the generic signature and validation and additionally accepts
+BT in (16, 32, 64); Ascend dispatch lives in chunk/fused_ascend.
 """
 
 from __future__ import annotations
@@ -15,12 +15,14 @@ import torch_npu  # noqa: F401
 from flag_attn.FLA.gated_delta_rule.api import _l2_normalize_last_dim
 
 from .chunk import (
-    _use_fast_path,
-    _use_fused,
+    _chunk_gated_delta_rule_fwd,
+    _select_ascend_route,
     ascend_chunk_size,
-    chunk_gated_delta_rule_fwd,
 )
-from .fused_ascend import strided_fold_supported
+from .fused_ascend import (
+    _ascend_route_uses_strided_layout,
+    strided_fold_supported,
+)
 
 _ALLOWED_BT = (16, 32, 64)
 
@@ -140,15 +142,12 @@ def chunk_gated_delta_rule(
     if scale is None:
         scale = K**-0.5
 
-    # The stride-aware fold is restricted to the reviewed fixed-length fast
-    # path. Head-first inputs may be noncontiguous after the layout transpose;
-    # sequence-first inputs use it only when all five public tensors are
-    # already contiguous. The workload-dependent decision lives in
-    # ``fused_ascend.strided_fold_supported`` so this wrapper and
-    # ``fold_ascend`` cannot disagree on which shapes take which kernel.
-    # Other calls take the materialised path and keep its public
-    # validation/norm behavior.
-    chunk_size = ascend_chunk_size() if BT == 64 else BT
+    # Strided fold is limited to the reviewed fixed-length fast path:
+    # head-first inputs, or sequence-first inputs with all five tensors
+    # contiguous. The shape decision lives in strided_fold_supported so
+    # api.py and fold_ascend agree; other inputs use the materialised path.
+    env_chunk_size = ascend_chunk_size()
+    chunk_size = env_chunk_size if BT == 64 else BT
     strided_candidate = strided_fold_supported(
         B, T, H, Hg, K, V, q_seq.dtype, cu_seqlens, chunk_size
     )
@@ -164,12 +163,17 @@ def chunk_gated_delta_rule(
             and beta_seq.is_contiguous()
             and g_seq.is_contiguous()
         )
-    head_first_strided = (
+    strided_layout = (
         strided_candidate
         and (head_first or sequence_first_contiguous)
         and not use_qk_l2norm_in_kernel
-        and _use_fast_path(q_seq, k_seq, v_seq)
-        and _use_fused()
+    )
+    route = _select_ascend_route(
+        q_seq, k_seq, v_seq, beta_seq, cu_seqlens, chunk_size, g=g_seq,
+        return_aux=False, head_first_strided=strided_layout,
+    )
+    head_first_strided = (
+        strided_layout and _ascend_route_uses_strided_layout(route)
     )
     if not head_first_strided:
         # Most chunk kernels index sequence-first tensors with contiguous
@@ -189,7 +193,7 @@ def chunk_gated_delta_rule(
         q_seq = _l2_normalize_last_dim(q_seq)
         k_seq = _l2_normalize_last_dim(k_seq)
 
-    _, o, _, final_state, _, _, _ = chunk_gated_delta_rule_fwd(
+    _, o, _, final_state, _, _, _ = _chunk_gated_delta_rule_fwd(
         q_seq,
         k_seq,
         v_seq,
@@ -201,6 +205,8 @@ def chunk_gated_delta_rule(
         cu_seqlens,
         chunk_size,
         head_first_strided,
+        return_aux=False,
+        route=route,
     )
     if head_first:
         o = o.transpose(1, 2)

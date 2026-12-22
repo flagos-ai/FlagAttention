@@ -1,7 +1,21 @@
 // Copyright 2026 FlagOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "Utils.h"
+#include <stdint.h>
+
+// Ranked memref descriptor used by the MLIR C interface. Keeping the ABI
+// local avoids depending on FlagTree's optional AscendC template headers.
+template <typename T, int Rank>
+struct RawMemRef {
+  T *allocated;
+  T *aligned;
+  int64_t offset;
+  int64_t sizes[Rank];
+  int64_t strides[Rank];
+};
+
+#define __aiv__ [aicore]
+#define CEIL_DIV(x, y) (((x) + ((y) - 1)) / (y))
 
 #define INTRINSIC(NAME, ...) NAME(__VA_ARGS__)
 #define INTRINSIC_NO_ARGS(NAME) NAME()
@@ -11,12 +25,12 @@
 // into one explicit caller-owned UB arena.
 extern "C" {
 __aiv__ void _mlir_ciface_raw_inverse32_outer_dual(
-    memref_t<__ubuf__ uint32_t, 2> *lower_a_u,
-    memref_t<__ubuf__ uint32_t, 2> *lower_d_u,
-    memref_t<__ubuf__ uint32_t, 2> *identity_a_u,
-    memref_t<__ubuf__ uint32_t, 2> *identity_d_u,
-    memref_t<__ubuf__ uint32_t, 2> *gather_offsets_u,
-    memref_t<__ubuf__ uint32_t, 2> *inverse_pair_u) {
+    RawMemRef<__ubuf__ uint32_t, 2> *lower_a_u,
+    RawMemRef<__ubuf__ uint32_t, 2> *lower_d_u,
+    RawMemRef<__ubuf__ uint32_t, 2> *identity_a_u,
+    RawMemRef<__ubuf__ uint32_t, 2> *identity_d_u,
+    RawMemRef<__ubuf__ uint32_t, 2> *gather_offsets_u,
+    RawMemRef<__ubuf__ uint32_t, 2> *inverse_pair_u) {
   __ubuf__ float *lower_a =
       (__ubuf__ float *)(lower_a_u->aligned + lower_a_u->offset);
   __ubuf__ float *lower_d =
@@ -37,7 +51,7 @@ __aiv__ void _mlir_ciface_raw_inverse32_outer_dual(
       identity_a_u->sizes[0] != 32 || identity_a_u->sizes[1] != 32 ||
       identity_d_u->sizes[0] != 32 || identity_d_u->sizes[1] != 32 ||
       gather_offsets_u->sizes[0] != 1 || gather_offsets_u->sizes[1] != 32 ||
-      inverse_pair_u->sizes[0] != 66 || inverse_pair_u->sizes[1] != 32 ||
+      inverse_pair_u->sizes[0] != 276 || inverse_pair_u->sizes[1] != 32 ||
       lower_a_u->offset != 0 || lower_d_u->offset != 1024 ||
       identity_a_u->offset != 2048 || identity_d_u->offset != 3072 ||
       gather_offsets_u->offset != 4096 || inverse_pair_u->offset != 4128 ||
@@ -53,7 +67,8 @@ __aiv__ void _mlir_ciface_raw_inverse32_outer_dual(
       identity_d_u->offset + 1024 > gather_offsets_u->offset ||
       gather_offsets_u->offset + 32 > inverse_pair_u->offset ||
       inverse_pair_u->offset + 66 * 32 > 6240 ||
-      6240 + 2 * 105 * 32 > 405 * 32) {
+      inverse_pair_u->offset + 276 * 32 > 405 * 32) {
+    trap();
     return;
   }
 
