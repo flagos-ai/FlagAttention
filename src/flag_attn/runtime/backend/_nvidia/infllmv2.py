@@ -133,7 +133,7 @@ def _compression_offsets_kernel(cu_k, offsets, batch, window, stride, tile: tl.c
     tl.store(offsets + batch + 1, tl.max(counts, 0))
 
 
-def _compress_decode_keys(k, cu_k, window, stride):
+def _compress_keys(k, cu_k, window, stride):
     batch = cu_k.numel() - 1
     offsets = cu_k.new_empty(batch + 2)
     _compression_offsets_kernel[(1,)](
@@ -152,34 +152,48 @@ def _compress_decode_keys(k, cu_k, window, stride):
 
 
 def infllmv2_decode(q, k_cache, v_cache, cu_seqlens_k, max_seqlen_k, *, config=None, softmax_scale=None):
-    """Use fused compression metadata for sparse Hopper decode."""
+    """Decode is a packed suffix with one query per sequence."""
+    batch = cu_seqlens_k.numel() - 1
+    if q.ndim != 3 or q.shape[0] != batch:
+        raise ValueError("decode q must have [batch, Hq, D] layout")
+    cu_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
+    return infllmv2_attention(
+        q, k_cache, v_cache, cu_q, cu_seqlens_k, 1, max_seqlen_k,
+        config=config, softmax_scale=softmax_scale,
+    )
+
+
+def infllmv2_attention(
+    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, *, config=None, softmax_scale=None,
+):
+    """Share fused compression metadata across sparse Hopper prefill and decode."""
     from flag_attn.infllmv2 import operator
 
     config = config or operator.InfLLMV2Config()
     batch = cu_seqlens_k.numel() - 1
     # Limit the single-program prefix scan to one tile. Larger batches use the portable path.
     if max_seqlen_k < config.dense_len or not 0 < batch <= 1024 or not _use_hopper(q):
-        return operator.infllmv2_decode(
-            q, k_cache, v_cache, cu_seqlens_k, max_seqlen_k, config=config, softmax_scale=softmax_scale,
+        return operator.infllmv2_attention(
+            q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+            config=config, softmax_scale=softmax_scale,
         )
     config.validate()
-    if q.ndim != 3 or q.shape[0] != batch:
-        raise ValueError("decode q must have [batch, Hq, D] layout")
-    cu_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
-    operator._validate_packed_inputs(q, k_cache, v_cache, cu_q, cu_seqlens_k, 1, max_seqlen_k)
-    q, k, v = q.contiguous(), k_cache.contiguous(), v_cache.contiguous()
-    cu_k = cu_seqlens_k.contiguous()
+    operator._validate_packed_inputs(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k)
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    cu_q, cu_k = cu_seqlens_q.contiguous(), cu_seqlens_k.contiguous()
     with torch_device_fn.device(q.device):
         with torch.no_grad():
-            k1, cu_k1 = _compress_decode_keys(k, cu_k, config.k1_kernel_size, config.k1_stride)
-            k2, cu_k2 = _compress_decode_keys(k, cu_k, config.k2_kernel_size, config.k2_stride)
+            k1, cu_k1 = _compress_keys(k, cu_k, config.k1_kernel_size, config.k1_stride)
+            k2, cu_k2 = _compress_keys(k, cu_k, config.k2_kernel_size, config.k2_stride)
             scores = stage1(
-                q, k1, k2, cu_q, cu_k1, cu_k2, 1, config.k1_stride, config.k2_stride,
-                softmax_scale, causal=False, cu_seqlens_k=cu_k,
+                q, k1, k2, cu_q, cu_k1, cu_k2, max_seqlen_q, config.k1_stride, config.k2_stride,
+                softmax_scale, causal=config.causal and max_seqlen_q > 1, cu_seqlens_k=cu_k,
             )
             blocks = generic.pool_scores(
-                scores, cu_q, cu_k1, 1, config.k1_kernel_size, config.k1_stride, config.block_size,
+                scores, cu_q, cu_k1, max_seqlen_q, config.k1_kernel_size, config.k1_stride, config.block_size,
                 config.init_blocks, config.local_blocks, cu_k, max_seqlen_k, _valid_only=True,
             )
             selected = select_blocks(blocks, cu_q, config.topk, config.block_size, cu_k)
-        return sparse_attention(q, k, v, selected, cu_q, cu_k, 1, config.block_size, softmax_scale, config.causal)
+        return sparse_attention(
+            q, k, v, selected, cu_q, cu_k, max_seqlen_q, config.block_size, softmax_scale, config.causal,
+        )
