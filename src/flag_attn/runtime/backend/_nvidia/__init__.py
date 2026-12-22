@@ -17,6 +17,7 @@
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "infllmv2_decode": (".infllmv2", "infllmv2_decode"),
     "infllmv2_stage1": (".infllmv2", "stage1"),
     "infllmv2_select_blocks": (".infllmv2", "select_blocks"),
     "infllmv2_sparse_attention": (".infllmv2", "sparse_attention"),
