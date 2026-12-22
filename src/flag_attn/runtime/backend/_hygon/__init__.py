@@ -33,6 +33,11 @@ error = _Error()
 
 
 _OPERATOR_EXPORTS = {
+    "hy3_attention": (".hpc_ops_attention", "attention_prefill"),
+    "hy3_attention_prepare": (".hpc_ops_attention", "hy3_attention_prepare"),
+    "hy3_attention_decode_bf16_dynamic": (".hpc_ops_attention", "attention_decode_dynamic"),
+    "hy3_attention_decode_fp8_qk_dynamic": (".hpc_ops_attention", "attention_decode_dynamic"),
+    "hy3_attention_decode_fp8_kv_dynamic": (".hpc_ops_attention", "attention_decode_dynamic"),
     "infllmv2_attention": (".infllmv2.operator", "infllmv2_attention"),
     "infllmv2_decode": (".infllmv2.operator", "infllmv2_decode"),
     "infllmv2_dense_packed": (".infllmv2.operator", "_dense_packed"),
