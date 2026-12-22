@@ -872,6 +872,12 @@ def _compute_dense_chunk_means_triton(
 ) -> torch.Tensor:
     num_chunk_slots = valid_historical.numel()
     _, num_kv_heads, head_dim = k.shape
+    # Full dense slots cover K contiguously, with no tail or padding to gather.
+    if k.is_contiguous() and num_chunk_slots * chunk_size == k.shape[0]:
+        slots = k.view(num_chunk_slots, chunk_size, num_kv_heads, head_dim)
+        means = slots.mean(dim=1)
+        return means * valid_historical.to(k.dtype)[:, None, None]
+
     chunk_means = torch.empty(
         (num_chunk_slots, num_kv_heads, head_dim),
         device=k.device,
@@ -959,17 +965,22 @@ def _chunk_topk_masked_kernel(
         mask=md[:, None] & tm[None, :],
         other=0.0,
     )
-    ranks = tl.arange(0, TOPK)
     cc = tl.arange(0, BLOCK_CHUNK)
-    best_s = tl.full([TOPK, BLOCK_TOK], float("-inf"), tl.float32)
-    best_i = tl.zeros([TOPK, BLOCK_TOK], tl.int32)
     neg_inf = float("-inf")
+    # Keep top-1 in vectors to avoid singleton-rank stores on Ascend.
+    if TOPK == 1:
+        best_s = tl.full([BLOCK_TOK], neg_inf, tl.float32)
+        best_i = tl.full([BLOCK_TOK], -1, tl.int32)
+    else:
+        ranks = tl.arange(0, TOPK)
+        best_s = tl.full([TOPK, BLOCK_TOK], neg_inf, tl.float32)
+        best_i = tl.zeros([TOPK, BLOCK_TOK], tl.int32)
     if USE_LIMITS:
         tile_limit = tl.load(limits_ptr + (limit_off + pid) * 2)
         tile_start = tl.load(limits_ptr + (limit_off + pid) * 2 + 1) // BLOCK_CHUNK
         num_tiles_eff = (tile_limit + BLOCK_CHUNK - 1) // BLOCK_CHUNK
     else:
-        num_tiles_eff = num_tiles
+        num_tiles_eff = 1
         tile_start = 0
     for tile in range(tile_start, num_tiles_eff):
         oc = tile * BLOCK_CHUNK + cc
@@ -994,21 +1005,29 @@ def _chunk_topk_masked_kernel(
         )
         work = tl.where(valid, gate, neg_inf)
 
-        tile_s = tl.full([TOPK, BLOCK_TOK], neg_inf, tl.float32)
-        tile_i = tl.zeros([TOPK, BLOCK_TOK], tl.int32)
-        for rank in tl.static_range(TOPK):
-            row_max = tl.max(work, axis=0)
-            is_max = work >= row_max[None, :]
-            col_idx = tl.min(tl.where(is_max, cc[:, None], BLOCK_CHUNK), axis=0)
-            tile_s = tl.where(ranks[:, None] == rank, row_max[None, :], tile_s)
-            tile_i = tl.where(
-                ranks[:, None] == rank,
-                (col_idx + tile * BLOCK_CHUNK)[None, :],
-                tile_i,
-            )
-            work = tl.where(cc[:, None] == col_idx[None, :], neg_inf, work)
+        if TOPK > 1:
+            tile_s = tl.full([TOPK, BLOCK_TOK], neg_inf, tl.float32)
+            tile_i = tl.zeros([TOPK, BLOCK_TOK], tl.int32)
+            for rank in tl.static_range(TOPK):
+                row_max = tl.max(work, axis=0)
+                is_max = work >= row_max[None, :]
+                col_idx = tl.min(tl.where(is_max, cc[:, None], BLOCK_CHUNK), axis=0)
+                tile_s = tl.where(ranks[:, None] == rank, row_max[None, :], tile_s)
+                tile_i = tl.where(
+                    ranks[:, None] == rank,
+                    (col_idx + tile * BLOCK_CHUNK)[None, :],
+                    tile_i,
+                )
+                work = tl.where(cc[:, None] == col_idx[None, :], neg_inf, work)
 
-        if not USE_LIMITS:
+        if TOPK == 1:
+            row_max = tl.max(work, axis=0)
+            col_idx = tl.min(
+                tl.where(work >= row_max[None, :], oc[:, None], num_chunks), axis=0
+            )
+            best_i = tl.where(row_max > best_s, col_idx, best_i)
+            best_s = tl.maximum(row_max, best_s)
+        elif not USE_LIMITS:
             # The host omits limits only when all chunks fit in one tile.
             best_s = tile_s
             best_i = tile_i
@@ -1053,14 +1072,17 @@ def _chunk_topk_masked_kernel(
             best_s = merged_s
             best_i = merged_i
 
-    tl.store(
-        selected_ptr
-        + ranks[:, None] * stride_sel_r
-        + ph * stride_sel_h
-        + ot[None, :] * stride_sel_t,
-        tl.where(best_s > neg_inf, best_i, -1),
-        mask=tm[None, :],
-    )
+    if TOPK == 1:
+        tl.store(selected_ptr + ph * stride_sel_h + ot * stride_sel_t, best_i, mask=tm)
+    else:
+        tl.store(
+            selected_ptr
+            + ranks[:, None] * stride_sel_r
+            + ph * stride_sel_h
+            + ot[None, :] * stride_sel_t,
+            tl.where(best_s > neg_inf, best_i, -1),
+            mask=tm[None, :],
+        )
 
 
 def _compute_chunk_means_triton(
@@ -1123,7 +1145,7 @@ def _compute_chunk_means_triton(
 # Larger rank counts need smaller tiles to keep the selection buffers in UB.
 def _topk_tile_config(routed_topk: int) -> tuple[int, int]:
     if routed_topk <= 7:
-        return 128, 128
+        return 64, 128
     if routed_topk <= 16:
         return 128, 64
     return 64, 64
@@ -1218,6 +1240,16 @@ def _compute_selected_chunks_streaming_triton(
     if topk_raw.is_supported(q, routed_topk) and num_chunks > topk_raw.BLOCK_CHUNKS:
         block_tok, block_chunk = topk_raw.BLOCK_TOKENS, topk_raw.BLOCK_CHUNKS
         kernel = topk_raw.chunk_topk_raw_kernel
+        # Keep each head's chunk vectors contiguous across successive Cube tiles.
+        chunk_means = chunk_means.transpose(0, 1).contiguous().transpose(0, 1)
+    elif (
+        num_chunks <= block_chunk
+        and head_dim <= 128
+        and routed_topk <= 7
+        and q.dtype in (torch.float16, torch.bfloat16)
+    ):
+        # A single tile needs no running top-k merge, freeing UB for more queries.
+        block_tok = 128
     num_tiles = cdiv(num_chunks, block_chunk)
     block_d = triton.next_power_of_2(head_dim)
     tok_tiles = cdiv(seqlen, block_tok)
@@ -1749,7 +1781,7 @@ _ROUTE_LINEAR = os.environ.get("MOBA_ROUTES_LINEAR", "1") != "0"
 _ROUTE_RAW = os.environ.get("MOBA_ROUTES_RAW", "1") != "0"
 _ROUTE_TILE_TOKENS = 1024
 _ROUTE_TILE_TOKENS_MAX = 4096
-_ROUTE_INVERSE_BLOCK = 32
+_ROUTE_INVERSE_BLOCK = 512
 # Cells expanded per program by the inverse pass.
 _ROUTE_INVERSE_CELLS = 32
 _ROUTE_LINEAR_MIN_SEQLEN = 0
@@ -1847,19 +1879,15 @@ def _route_inverse_kernel(
             cell = first + i
             if cell < num_cells:
                 count = tl.load(counts_ptr + cell)
-                cell_base = tl.load(base_ptr + cell)
-                run_start = tl.load(start_ptr + cell)
-                run = out_ids_ptr + (cell // num_chunks) * tile_slots + run_start
-                mask = off < count
-                row = tl.load(run + off, mask=mask, other=0)
-                tl.store(query_ptr + cell_base + off, row, mask=mask)
-                extra = count - BLOCK
-                if extra > 0:
-                    for k in range(1, (count + BLOCK - 1) // BLOCK):
+                if count > 0:
+                    cell_base = tl.load(base_ptr + cell)
+                    run_start = tl.load(start_ptr + cell)
+                    run = out_ids_ptr + (cell // num_chunks) * tile_slots + run_start
+                    for k in range(0, tl.cdiv(count, BLOCK)):
                         offs = k * BLOCK + off
-                        mask_k = offs < count
-                        row_k = tl.load(run + offs, mask=mask_k, other=0)
-                        tl.store(query_ptr + cell_base + offs, row_k, mask=mask_k)
+                        mask = offs < count
+                        row = tl.load(run + offs, mask=mask, other=0)
+                        tl.store(query_ptr + cell_base + offs, row, mask=mask)
 
 
 def _route_inverse_expand(counts3, base3, start3, out_ids):
@@ -1983,7 +2011,6 @@ def _compact_routes_linear(
     chunk_ends: torch.Tensor | None = None,
 ):
     """O(topk * num_heads * seqlen) route compaction (see the banner above)."""
-    del chunk_ends  # cells are visited once, so the causal pruning is moot
     topk, heads_dim, num_tokens = selected_chunks.shape
     if heads_dim != num_heads:
         raise ValueError("selected_chunks head dimension does not match num_heads")
@@ -1996,7 +2023,7 @@ def _compact_routes_linear(
 
     counts3 = None
     if use_raw:
-        counts3 = routes_raw.route_cell_hist(selected_chunks, num_chunks)
+        counts3 = routes_raw.route_cell_hist(selected_chunks, num_chunks, chunk_ends)
     if counts3 is None:
         tile = _route_tile_size(num_tokens, num_chunks, topk)
         counts3 = _route_cell_counts(selected_chunks, tile, num_chunks)
@@ -2028,65 +2055,6 @@ def _compact_routes(
     return _compact_routes_fast(
         selected_chunks, num_experts, num_heads, seqlen, chunk_ends
     )
-
-
-@triton.jit
-def _descriptor_counts_kernel(
-    expert_counts_ptr,
-    descriptor_counts_ptr,
-    expert_offsets_ptr,
-    num_experts,
-    BLOCK_M: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """ceil(count_e / BLOCK_M) descriptors per expert (for the descriptor scan)."""
-    pid = tl.program_id(0)
-    stride = tl.num_programs(0)
-    num_blocks = (num_experts + BLOCK - 1) // BLOCK
-    iters = (num_blocks - pid + stride - 1) // stride
-    for i in range(0, iters):
-        experts = (pid + i * stride) * BLOCK + tl.arange(0, BLOCK)
-        mask = experts < num_experts
-        counts = tl.load(expert_counts_ptr + experts, mask=mask, other=0)
-        tl.store(
-            descriptor_counts_ptr + experts,
-            (counts + BLOCK_M - 1) // BLOCK_M,
-            mask=mask,
-        )
-
-
-@triton.jit
-def _descriptor_scatter_kernel(
-    expert_counts_ptr,
-    expert_offsets_ptr,
-    descriptor_offsets_ptr,
-    descriptor_experts_ptr,
-    descriptor_starts_ptr,
-    num_experts,
-    BLOCK_M: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """Expert-major descriptor build: no atomics, contiguous stores per expert."""
-    pid = tl.program_id(0)
-    stride = tl.num_programs(0)
-    num_blocks = (num_experts + BLOCK - 1) // BLOCK
-    iters = (num_blocks - pid + stride - 1) // stride
-    for i in range(0, iters):
-        experts = (pid + i * stride) * BLOCK + tl.arange(0, BLOCK)
-        mask = experts < num_experts
-        counts = tl.load(expert_counts_ptr + experts, mask=mask, other=0)
-        starts = tl.load(expert_offsets_ptr + experts, mask=mask, other=0)
-        desc_offsets = tl.load(descriptor_offsets_ptr + experts, mask=mask, other=0)
-        n_desc = (counts + BLOCK_M - 1) // BLOCK_M
-        max_n = tl.max(n_desc, axis=0)
-        for j in range(0, max_n):
-            active = mask & (j < n_desc)
-            tl.store(descriptor_experts_ptr + desc_offsets + j, experts, mask=active)
-            tl.store(
-                descriptor_starts_ptr + desc_offsets + j,
-                starts + j * BLOCK_M,
-                mask=active,
-            )
 
 
 @triton.jit
@@ -2147,60 +2115,6 @@ def _build_sparse_routes_triton(
         expert_counts,
         expert_offsets,
         max_count,
-    )
-
-
-def _build_sparse_routes_device_triton(
-    selected_chunks: torch.Tensor,
-    num_chunks: int,
-    num_heads: int,
-    seqlen: int,
-    block_m: int,
-    chunk_ends: torch.Tensor | None = None,
-):
-    """Device-side route metadata (descriptors are expert-major, no atomics)."""
-    num_experts = num_chunks * num_heads
-    num_slots = selected_chunks.numel()
-    device = selected_chunks.device
-    (
-        query_indices,
-        route_positions,
-        expert_counts,
-        expert_offsets,
-    ) = _compact_routes(selected_chunks, num_experts, num_heads, seqlen, chunk_ends)
-    block = 256
-    descriptor_counts = torch.empty((num_experts,), device=device, dtype=torch.int32)
-    descriptor_offsets = torch.empty((num_experts + 1,), device=device, dtype=torch.int32)
-    _descriptor_counts_kernel[_capped_grid(cdiv(num_experts, block))](
-        expert_counts,
-        descriptor_counts,
-        expert_offsets,
-        num_experts,
-        BLOCK_M=block_m,
-        BLOCK=block,
-    )
-    _exclusive_prefix_sum_triton(descriptor_counts, descriptor_offsets)
-    max_descriptors = cdiv(num_slots, block_m) + num_experts
-    descriptor_experts = torch.empty((max_descriptors,), device=device, dtype=torch.int32)
-    descriptor_starts = torch.empty_like(descriptor_experts)
-    _fill_triton(descriptor_experts, -1)
-    _fill_triton(descriptor_starts, -1)
-    _descriptor_scatter_kernel[_capped_grid(cdiv(num_experts, block))](
-        expert_counts,
-        expert_offsets,
-        descriptor_offsets,
-        descriptor_experts,
-        descriptor_starts,
-        num_experts,
-        BLOCK_M=block_m,
-        BLOCK=block,
-    )
-    return (
-        query_indices,
-        route_positions,
-        expert_offsets,
-        descriptor_experts,
-        descriptor_starts,
     )
 
 
