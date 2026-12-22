@@ -47,6 +47,7 @@ _BENCHMARK_METRIC_FIELDS = (
     "gbps_base",
     "gbps",
     "speedup",
+    "speedup_source",
     "accuracy",
     "tflops",
     "utilization",
@@ -374,9 +375,11 @@ def _normalize_benchmark_detail(value: Any) -> dict[str, Any]:
         if has_local:
             metric["latency_base"] = float(metric["latency_base"])
             metric["speedup"] = metric["latency_base"] / metric["latency"]
+            metric["speedup_source"] = "origin"
         else:
             metric["latency_base"] = None
             metric["speedup"] = None
+            metric["speedup_source"] = None
         shape = metric["shape_detail"]
         if isinstance(shape, tuple) and all(
             isinstance(dimension, int) and not isinstance(dimension, bool)

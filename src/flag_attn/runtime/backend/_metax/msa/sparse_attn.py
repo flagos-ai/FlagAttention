@@ -13,77 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Triton kernels for MiniMax M3 block-sparse GQA attention.
+"""Block-sparse GQA over selected 128-token pages, using base-2 softmax.
 
-The main heads attend only to the blocks selected by the lightning indexer (see
-``index_topk``). Adapted to vLLM's paged KV cache: the KV page size is forced to
-equal the sparse block size (128), so one selected block maps to exactly one
-page.
-
-Main K/V cache layout (vLLM):
-  ``(num_blocks, num_kv_heads, 128, 2 * head_dim)``
-  K=[..., :head_dim] V=[..., head_dim:]
-
-Only the paths MiniMax M3 uses are implemented: no attention sink, base-2
-(exp2/log2) softmax. The decode kernels use split-K (flash-decoding) over the
-selected blocks with a separate merge step, since one query token per request
-leaves the prefill kernels (which parallelize over the query dim) idle.
+Each KV cache row stores K and V consecutively along the head dimension.
 """
+
+from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
 
-from ..utils import current_platform, has_triton_tle, triton_jit
+from ..utils import current_platform, triton_jit
 
-if has_triton_tle():
-    try:
-        import triton.experimental.tle.language as tle
-
-        _HAS_TLE = True
-    except Exception:
-        tle = None
-        _HAS_TLE = False
-else:
-    tle = None
-    _HAS_TLE = False
-
-
-def _has_tle_gpu_apis(*names: str) -> bool:
-    return _HAS_TLE and all(hasattr(tle.gpu, name) for name in names)
-
-
-def _has_tle_builder_apis(*names: str) -> bool:
-    if not _HAS_TLE:
-        return False
-    try:
-        from triton._C import libtriton
-    except (AttributeError, ImportError):
-        return False
-    return all(hasattr(libtriton.ir.builder, name) for name in names)
-
-_HAS_TLE_ASYNC_MMA = (
-    _has_tle_gpu_apis(
-        "alloc_barriers",
-        "barrier_wait",
-        "barrier_arrive",
-        "wgmma",
-        "wgmma_wait",
-        "READY",
-    )
-    and _has_tle_builder_apis(
-        "make_nv_mma_shared_encoding_attr",
-        "create_memdesc_index",
-    )
-)
-
-# One sparse block == one KV page.
 SPARSE_BLOCK_SIZE = 128
-
-# A 64-token double buffer amortizes its extra softmax/barrier work only for
-# the smallest benchmark GQA tile. Larger tiles reuse one full-page KV stage.
-_PREFILL_HALF_KV_MAX_BLOCK_SIZE_QH = 8
-
 
 _FP8_DTYPES = tuple(
     dtype
@@ -97,22 +40,16 @@ _FP8_DTYPES = tuple(
 )
 
 
-# ---------------------------------------------------------------------------
-# GQA block-sparse attention (paged). Main heads attend only to the selected
-# blocks. BLOCK_SIZE_K == 128 so each selected block is one page.
-# ---------------------------------------------------------------------------
-# since prefill metadata is sliced from mixed batch metadata, seq_lens and prefix_lens
-# might lose pointer alignment, which trigger Triton recompiles. we don't actually
-# need pointer alignment for those tensors anyway because we do scalar load.
+# Sliced prefill lengths can be unaligned and are loaded as scalars.
 @triton_jit(do_not_specialize_on_alignment=["seq_lens", "prefix_lens"])
 def _gqa_sparse_fwd_direct(
-    q_ptr,  # [total_q, num_heads, head_dim]
-    kv_cache_ptr,  # main cache: [num_blocks, num_kv_heads, 128, 2*head_dim]
+    q_ptr,
+    kv_cache_ptr,
     k_scale_ptr,
     v_scale_ptr,
-    t_ptr,  # topk_idx: [num_kv_heads, total_q, topk]
-    o_ptr,  # [total_q, num_heads, head_dim]
-    block_table_ptr,  # [num_reqs, max_blocks]
+    t_ptr,
+    o_ptr,
+    block_table_ptr,
     cu_seqlens_q,
     cu_seqblocks_q,
     seq_lens,
@@ -142,11 +79,11 @@ def _gqa_sparse_fwd_direct(
     stride_od,
     stride_bt_b,
     BLOCK_SIZE_Q: tl.constexpr,
-    BLOCK_SIZE_K: tl.constexpr,  # == SPARSE_BLOCK_SIZE (128)
+    BLOCK_SIZE_K: tl.constexpr,
     BLOCK_SIZE_D: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr,
     BLOCK_SIZE_QH: tl.constexpr,
-    USE_FP8: tl.constexpr,  # fp8 KV cache: dequantize K/V to q.dtype on load
+    USE_FP8: tl.constexpr,
     KV_SCALE_MODE: tl.constexpr,  # 0: none, 1: scalar, 2: [kv_head, token]
 ):
     sm_scale_log2e = sm_scale * 1.4426950409
@@ -165,14 +102,12 @@ def _gqa_sparse_fwd_direct(
     bt_row = block_table_ptr + pid_b * stride_bt_b
     off_n = tl.arange(0, BLOCK_SIZE_K)
     if USE_FP8 and KV_SCALE_MODE == 1:
-        # Scalar scales are invariant across every selected page. Fold K into
-        # the logits scale and delay V until the normalized output.
+        # Apply scalar K scaling to logits and scalar V scaling after normalization.
         qk_scale = sm_scale_log2e * tl.load(k_scale_ptr)
         v_scale_scalar = tl.load(v_scale_ptr)
     for j in range(real_q_loop):
         pid_q_j = pid_q * num_q_loop + j
         t_ptr_j = t_ptr + (q_block_start + pid_q_j) * stride_tn + pid_kh * stride_th
-        # Valid block count from seq position (no sentinel): block_size_q == 1.
         q_abs = prefix_len + pid_q_j * BLOCK_SIZE_Q
         valid_blocks = (q_abs + BLOCK_SIZE_K) // BLOCK_SIZE_K
         real_topk = tl.minimum(max_topk, valid_blocks)
@@ -194,15 +129,10 @@ def _gqa_sparse_fwd_direct(
         m_i = tl.full((BLOCK_SIZE_QH,), float("-inf"), dtype=tl.float32)
 
         l_i = tl.zeros((BLOCK_SIZE_QH,), dtype=tl.float32)
-        # Keep the direct kernel's PV accumulator in [QH, D] order.  The
-        # transposed [D, QH] form spills heavily for the FP8 QH=32 tile.
         acc_o = tl.zeros((BLOCK_SIZE_QH, BLOCK_SIZE_D), dtype=tl.float32)
         q = tl.reshape(q, BLOCK_SIZE_QH, BLOCK_SIZE_D)
         if USE_FP8:
-            # Keep QK in FP8 Tensor Core form.  Q is per-head dynamically
-            # scaled once, then its scale is restored on the FP32 logits.
-            # This keeps the existing K cache in FP8 through tl.dot instead
-            # of materializing a BF16 K tile for every selected page.
+            # Quantize each query head once and restore its scale on the FP32 logits.
             qk_q_scale = tl.maximum(
                 tl.max(tl.abs(q), axis=1) * (1.0 / 448.0), 1.0e-8
             )
@@ -257,8 +187,6 @@ def _gqa_sparse_fwd_direct(
                 if KV_SCALE_MODE == 1:
                     qk += qk_dot * qk_scale
                 elif KV_SCALE_MODE == 2:
-                    # Q @ (K * scale[token]) is equivalent to scaling the
-                    # smaller [QH, K] logits instead of the [K, D] K tile.
                     qk += qk_dot * (sm_scale_log2e * k_scale[None, :])
                 else:
                     qk += qk_dot * sm_scale_log2e
@@ -302,9 +230,7 @@ def _gqa_sparse_fwd_direct(
                     )
 
             if USE_FP8 and BLOCK_SIZE_H < 32:
-                # The 8/16-head tiles lower efficiently as FP8 PV MMAs.
-                # Fold a per-token V scale into P before quantizing P
-                # row-wise, and keep V in its FP8 cache format.
+                # Fold per-token V scales into the probabilities before FP8 quantization.
                 pv_p = p
                 if KV_SCALE_MODE == 2:
                     pv_p *= v_scale[None, :]
@@ -314,8 +240,6 @@ def _gqa_sparse_fwd_direct(
                 p_dot = (pv_p / pv_p_scale[:, None]).to(tl.float8e4nv)
                 acc_o += tl.dot(p_dot, v) * pv_p_scale[:, None]
             else:
-                # QH=32 uses the native PV accumulator layout above, but its
-                # FP8 PV lowering spills heavily; retain BF16 operands there.
                 if USE_FP8:
                     v = v.to(q.dtype)
                 p_dot = p.to(v.dtype)
@@ -342,448 +266,6 @@ def _gqa_sparse_fwd_direct(
 
 @triton.heuristics(
     {
-        "BLOCK_SIZE_D": lambda args: triton.next_power_of_2(args["head_dim"]),
-        "BLOCK_SIZE_H": lambda args: triton.next_power_of_2(args["gqa_group_size"]),
-        "BLOCK_SIZE_QH": lambda args: args["BLOCK_SIZE_Q"]
-        * triton.next_power_of_2(args["gqa_group_size"]),
-    }
-)
-@triton_jit(do_not_specialize_on_alignment=["seq_lens", "prefix_lens"])
-def _gqa_sparse_fwd_kernel(
-    q_ptr,  # [total_q, num_heads, head_dim]
-    kv_cache_ptr,  # [num_blocks, num_kv_heads, 128, 2*head_dim]
-    kv_cache_desc,  # flattened [num_blocks*num_kv_heads*128, 2*head_dim]
-    k_scale_ptr,
-    v_scale_ptr,
-    t_ptr,  # topk_idx: [num_kv_heads, total_q, topk]
-    o_ptr,  # [total_q, num_heads, head_dim]
-    block_table_ptr,  # [num_reqs, max_blocks]
-    cu_seqlens_q,
-    cu_seqblocks_q,
-    seq_lens,
-    prefix_lens,
-    num_kv_heads,
-    gqa_group_size,
-    head_dim,
-    max_topk,
-    num_q_loop,
-    sm_scale,
-    stride_qn,
-    stride_qh,
-    stride_qd,
-    stride_kv_blk,
-    stride_kv_h,
-    stride_kv_pos,
-    stride_kv_d,
-    stride_ks_h,
-    stride_ks_t,
-    stride_vs_h,
-    stride_vs_t,
-    stride_th,
-    stride_tn,
-    stride_tk,
-    stride_on,
-    stride_oh,
-    stride_od,
-    stride_bt_b,
-    BLOCK_SIZE_Q: tl.constexpr,
-    BLOCK_SIZE_K: tl.constexpr,
-    BLOCK_SIZE_D: tl.constexpr,
-    BLOCK_SIZE_H: tl.constexpr,
-    BLOCK_SIZE_QH: tl.constexpr,
-    USE_DIRECT: tl.constexpr,
-    USE_FP8: tl.constexpr,
-    KV_SCALE_MODE: tl.constexpr,
-    USE_HALF_KV_PIPE: tl.constexpr,
-):
-    if USE_DIRECT:
-        _gqa_sparse_fwd_direct(
-            q_ptr,
-            kv_cache_ptr,
-            k_scale_ptr,
-            v_scale_ptr,
-            t_ptr,
-            o_ptr,
-            block_table_ptr,
-            cu_seqlens_q,
-            cu_seqblocks_q,
-            seq_lens,
-            prefix_lens,
-            num_kv_heads,
-            gqa_group_size,
-            head_dim,
-            max_topk,
-            num_q_loop,
-            sm_scale,
-            stride_qn,
-            stride_qh,
-            stride_qd,
-            stride_kv_blk,
-            stride_kv_h,
-            stride_kv_pos,
-            stride_kv_d,
-            stride_ks_h,
-            stride_ks_t,
-            stride_vs_h,
-            stride_vs_t,
-            stride_th,
-            stride_tn,
-            stride_tk,
-            stride_on,
-            stride_oh,
-            stride_od,
-            stride_bt_b,
-            BLOCK_SIZE_Q,
-            BLOCK_SIZE_K,
-            BLOCK_SIZE_D,
-            BLOCK_SIZE_H,
-            BLOCK_SIZE_QH,
-            USE_FP8,
-            KV_SCALE_MODE,
-        )
-        return
-
-    sm_scale_log2e = sm_scale * 1.4426950409
-    pid_q = tl.program_id(0)
-    pid_kh = tl.program_id(1)
-    pid_b = tl.program_id(2)
-    pid_h = pid_kh * gqa_group_size
-    q_start = tl.load(cu_seqlens_q + pid_b)
-    q_len = tl.load(cu_seqlens_q + pid_b + 1) - q_start
-    q_block_start = tl.load(cu_seqblocks_q + pid_b)
-    q_block_len = tl.load(cu_seqblocks_q + pid_b + 1) - q_block_start
-    seq_len = tl.load(seq_lens + pid_b)
-    prefix_len = tl.load(prefix_lens + pid_b)
-
-    q_tile_start = pid_q * BLOCK_SIZE_Q
-    if q_tile_start >= q_block_len:
-        return
-
-    off_q = tl.arange(0, BLOCK_SIZE_Q)
-    off_n = tl.arange(0, BLOCK_SIZE_K)
-    q_abs = prefix_len + q_tile_start + off_q
-    real_topk = tl.minimum(max_topk, (q_abs + BLOCK_SIZE_K) // BLOCK_SIZE_K)
-
-    bt_row = block_table_ptr + pid_b * stride_bt_b
-    q_ptrs = tl.make_block_ptr(
-        base=q_ptr + q_start * stride_qn + pid_h * stride_qh,
-        shape=(q_len, gqa_group_size, head_dim),
-        strides=(stride_qn, stride_qh, stride_qd),
-        offsets=(q_tile_start, 0, 0),
-        block_shape=(BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_D),
-        order=(2, 1, 0),
-    )
-    q = tl.load(q_ptrs, boundary_check=(0, 1, 2), padding_option="zero")
-    q = tl.reshape(q, BLOCK_SIZE_QH, BLOCK_SIZE_D)
-
-    # Four warps form one Hopper warpgroup. Q is staged once and reused by all
-    # selected pages as the transposed WGMMA B operand.
-    q_smem = tle.gpu.alloc(
-        [1, BLOCK_SIZE_QH, BLOCK_SIZE_D],
-        dtype=q_ptr.dtype.element_ty,
-        layout=None,
-        scope=tle.gpu.smem,
-    )
-    tl.store(tle.gpu.local_ptr(q_smem.slot(0)), q)
-    tl.debug_barrier()
-
-    m_i = tl.full((BLOCK_SIZE_QH,), float("-inf"), dtype=tl.float32)
-    l_i = tl.zeros((BLOCK_SIZE_QH,), dtype=tl.float32)
-    acc_o_t = tl.zeros((BLOCK_SIZE_D, BLOCK_SIZE_QH), dtype=tl.float32)
-
-    loop_blocks = tl.max(real_topk, axis=0)
-    topk_ptr = t_ptr + pid_kh * stride_th + (q_block_start + q_tile_start) * stride_tn
-
-    if USE_HALF_KV_PIPE:
-        HALF_K: tl.constexpr = BLOCK_SIZE_K // 2
-        off_half = tl.arange(0, HALF_K)
-        causal_offsets = q_abs[:, None] - off_half[None, :]
-        p_smem = tle.gpu.alloc(
-            [1, BLOCK_SIZE_QH, HALF_K],
-            dtype=kv_cache_ptr.dtype.element_ty,
-            layout=None,
-            scope=tle.gpu.smem,
-        )
-        kv_smem = tle.gpu.alloc(
-            [2, HALF_K, BLOCK_SIZE_D],
-            dtype=kv_cache_ptr.dtype.element_ty,
-            layout=None,
-            scope=tle.gpu.smem,
-        )
-        kv_stage_bytes: tl.constexpr = HALF_K * BLOCK_SIZE_D * 2
-        kv_empty = tle.gpu.alloc_barriers(
-            num_barriers=2,
-            arrive_count=1,
-            init=tle.gpu.READY,
-        )
-        kv_full = tle.gpu.alloc_barriers(
-            num_barriers=2,
-            arrive_count=1,
-            expect_bytes=kv_stage_bytes,
-        )
-        loop_tiles = loop_blocks * 2
-        # The K prefetch already resolves the next tile's logical block and
-        # physical page. Keep these two scalar addresses live across the loop
-        # so the V copy does not reload topk_idx and block_table for that tile.
-        cur_kv_row = tl.full((), 0, dtype=tl.int32)
-        cur_c = tl.full((), 0, dtype=tl.int32)
-
-        # Prologue: stage the first K half before entering the ping-pong loop.
-        if loop_tiles > 0:
-            first_blk = tl.load(topk_ptr).to(tl.int32)
-            first_page = tl.load(bt_row + first_blk).to(tl.int32)
-            first_row = (first_page * num_kv_heads + pid_kh) * BLOCK_SIZE_K
-            cur_kv_row = first_row
-            cur_c = first_blk * BLOCK_SIZE_K
-            tle.gpu.barrier_wait(kv_empty[0], phaseIdx=0)
-            tle.gpu.copy(
-                kv_cache_desc,
-                kv_smem.slot(0),
-                [HALF_K, BLOCK_SIZE_D],
-                [first_row, 0],
-                barrier=kv_full[0],
-            )
-
-        for tile_iter in tl.range(loop_tiles, disable_licm=True, num_stages=1):
-            block_iter = tile_iter // 2
-            # half_idx = tile_iter % 2
-            buf_idx = tile_iter % 2
-            reuse_iter = tile_iter // 2
-            k_phase = reuse_iter * 2
-            v_phase = k_phase + 1
-
-            kv_row = cur_kv_row
-            c = cur_c
-            pos = c + off_half
-            pos_mask = pos < seq_len
-
-            tle.gpu.barrier_wait(kv_full[buf_idx], phaseIdx=k_phase)
-            qk_t = tle.gpu.wgmma(
-                kv_smem.slot(buf_idx),
-                q_smem.slot(0),
-                out_dtype=tl.float32,
-                trans_b=True,
-            )
-            qk_t = tle.gpu.wgmma_wait(0, qk_t)
-            qk_t *= sm_scale_log2e
-            qk = tl.reshape(
-                tl.trans(qk_t),
-                (BLOCK_SIZE_Q, BLOCK_SIZE_H, HALF_K),
-            )
-
-            # Reuse this slot for V while the other slot receives the next K.
-            tle.gpu.barrier_arrive(kv_empty[buf_idx], phaseIdx=k_phase)
-            tle.gpu.barrier_wait(kv_empty[buf_idx], phaseIdx=v_phase)
-            tle.gpu.copy(
-                kv_cache_desc,
-                kv_smem.slot(buf_idx),
-                [HALF_K, BLOCK_SIZE_D],
-                [kv_row, BLOCK_SIZE_D],
-                barrier=kv_full[buf_idx],
-            )
-
-            if tile_iter + 1 < loop_tiles:
-                next_tile = tile_iter + 1
-                next_block_iter = next_tile // 2
-                next_half_idx = next_tile % 2
-                next_buf_idx = next_tile % 2
-                next_reuse_iter = next_tile // 2
-                next_k_phase = next_reuse_iter * 2
-                next_blk = tl.load(
-                    topk_ptr + next_block_iter * stride_tk
-                ).to(tl.int32)
-                next_page = tl.load(bt_row + next_blk).to(tl.int32)
-                next_kv_row = (
-                    next_page * num_kv_heads + pid_kh
-                ) * BLOCK_SIZE_K + next_half_idx * HALF_K
-                next_c = next_blk * BLOCK_SIZE_K + next_half_idx * HALF_K
-                tle.gpu.barrier_wait(
-                    kv_empty[next_buf_idx], phaseIdx=next_k_phase
-                )
-                tle.gpu.copy(
-                    kv_cache_desc,
-                    kv_smem.slot(next_buf_idx),
-                    [HALF_K, BLOCK_SIZE_D],
-                    [next_kv_row, 0],
-                    barrier=kv_full[next_buf_idx],
-                )
-                cur_kv_row = next_kv_row
-                cur_c = next_c
-
-            if (c + HALF_K) > (prefix_len + q_tile_start):
-                qk += tl.where(causal_offsets[:, None, :] >= c, 0, float("-inf"))
-            qk = tl.reshape(qk, BLOCK_SIZE_QH, HALF_K)
-            if (c + HALF_K) > seq_len:
-                qk += tl.where(pos_mask[None, :], 0, float("-inf"))
-
-            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            p = tl.exp2(qk - m_ij[:, None])
-            alpha = tl.exp2(m_i - m_ij)
-            l_ij = tl.sum(p, axis=1)
-            acc_o_t *= alpha[None, :]
-            tl.store(
-                tle.gpu.local_ptr(p_smem.slot(0)),
-                p.to(kv_cache_ptr.dtype.element_ty),
-            )
-
-            tle.gpu.barrier_wait(kv_full[buf_idx], phaseIdx=v_phase)
-            tl.debug_barrier()
-            acc_o_t = tle.gpu.wgmma(
-                kv_smem.slot(buf_idx),
-                p_smem.slot(0),
-                acc_o_t,
-                trans_a=True,
-                trans_b=True,
-            )
-            acc_o_t = tle.gpu.wgmma_wait(0, acc_o_t)
-            tle.gpu.barrier_arrive(kv_empty[buf_idx], phaseIdx=v_phase)
-
-            l_i = tl.math.fma(l_i, alpha, l_ij)
-            m_i = m_ij
-    else:
-        causal_offsets = q_abs[:, None] - off_n[None, :]
-        p_smem = tle.gpu.alloc(
-            [1, BLOCK_SIZE_QH, BLOCK_SIZE_K],
-            dtype=kv_cache_ptr.dtype.element_ty,
-            layout=None,
-            scope=tle.gpu.smem,
-        )
-        kv_smem = tle.gpu.alloc(
-            [1, BLOCK_SIZE_K, BLOCK_SIZE_D],
-            dtype=kv_cache_ptr.dtype.element_ty,
-            layout=None,
-            scope=tle.gpu.smem,
-        )
-        kv_stage_bytes: tl.constexpr = BLOCK_SIZE_K * BLOCK_SIZE_D * 2
-        kv_empty = tle.gpu.alloc_barriers(
-            num_barriers=1,
-            arrive_count=1,
-            init=tle.gpu.READY,
-        )
-        kv_full = tle.gpu.alloc_barriers(
-            num_barriers=1,
-            arrive_count=1,
-            expect_bytes=kv_stage_bytes,
-        )
-        # Resolve page(0) before the loop. Each iteration consumes the carried
-        # row/offset, then resolves page(i + 1) while V(i) is in flight.
-        cur_kv_row = tl.full((), 0, dtype=tl.int32)
-        cur_c = tl.full((), 0, dtype=tl.int32)
-        if loop_blocks > 0:
-            first_blk = tl.load(topk_ptr).to(tl.int32)
-            first_page = tl.load(bt_row + first_blk).to(tl.int32)
-            cur_kv_row = (
-                first_page * num_kv_heads + pid_kh
-            ) * BLOCK_SIZE_K
-            cur_c = first_blk * BLOCK_SIZE_K
-
-        for block_iter in tl.range(loop_blocks, disable_licm=True, num_stages=1):
-            k_phase = block_iter * 2
-            v_phase = k_phase + 1
-            kv_row = cur_kv_row
-            c = cur_c
-            pos = c + off_n
-            pos_mask = pos < seq_len
-
-            tle.gpu.barrier_wait(kv_empty[0], phaseIdx=k_phase)
-            tle.gpu.copy(
-                kv_cache_desc,
-                kv_smem.slot(0),
-                [BLOCK_SIZE_K, BLOCK_SIZE_D],
-                [kv_row, 0],
-                barrier=kv_full[0],
-            )
-            tle.gpu.barrier_wait(kv_full[0], phaseIdx=k_phase)
-
-            qk_t = tle.gpu.wgmma(
-                kv_smem.slot(0),
-                q_smem.slot(0),
-                out_dtype=tl.float32,
-                trans_b=True,
-            )
-            qk_t = tle.gpu.wgmma_wait(0, qk_t)
-            qk_t *= sm_scale_log2e
-            qk = tl.reshape(
-                tl.trans(qk_t),
-                (BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_K),
-            )
-
-            tle.gpu.barrier_arrive(kv_empty[0], phaseIdx=k_phase)
-            tle.gpu.barrier_wait(kv_empty[0], phaseIdx=v_phase)
-            tle.gpu.copy(
-                kv_cache_desc,
-                kv_smem.slot(0),
-                [BLOCK_SIZE_K, BLOCK_SIZE_D],
-                [kv_row, BLOCK_SIZE_D],
-                barrier=kv_full[0],
-            )
-
-            if block_iter + 1 < loop_blocks:
-                next_blk = tl.load(
-                    topk_ptr + (block_iter + 1) * stride_tk
-                ).to(tl.int32)
-                next_page = tl.load(bt_row + next_blk).to(tl.int32)
-                cur_kv_row = (
-                    next_page * num_kv_heads + pid_kh
-                ) * BLOCK_SIZE_K
-                cur_c = next_blk * BLOCK_SIZE_K
-
-            if (c + BLOCK_SIZE_K) > (prefix_len + q_tile_start):
-                qk += tl.where(causal_offsets[:, None, :] >= c, 0, float("-inf"))
-            qk = tl.reshape(qk, BLOCK_SIZE_QH, BLOCK_SIZE_K)
-            if (c + BLOCK_SIZE_K) > seq_len:
-                qk += tl.where(pos_mask[None, :], 0, float("-inf"))
-
-            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            p = tl.exp2(qk - m_ij[:, None])
-            alpha = tl.exp2(m_i - m_ij)
-            l_ij = tl.sum(p, axis=1)
-            acc_o_t *= alpha[None, :]
-            tl.store(
-                tle.gpu.local_ptr(p_smem.slot(0)),
-                p.to(kv_cache_ptr.dtype.element_ty),
-            )
-
-            tle.gpu.barrier_wait(kv_full[0], phaseIdx=v_phase)
-            tl.debug_barrier()
-            acc_o_t = tle.gpu.wgmma(
-                kv_smem.slot(0),
-                p_smem.slot(0),
-                acc_o_t,
-                trans_a=True,
-                trans_b=True,
-            )
-            acc_o_t = tle.gpu.wgmma_wait(0, acc_o_t)
-            tle.gpu.barrier_arrive(kv_empty[0], phaseIdx=v_phase)
-
-            l_i = tl.math.fma(l_i, alpha, l_ij)
-            m_i = m_ij
-
-    inv_l = tl.where(l_i > 0, 1.0 / l_i, 0.0)
-    acc_o_t *= inv_l[None, :]
-    acc_o = tl.trans(acc_o_t)
-    acc_o = tl.reshape(acc_o, BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_D)
-    o_ptrs = tl.make_block_ptr(
-        base=o_ptr + q_start * stride_on + pid_h * stride_oh,
-        shape=(q_len, gqa_group_size, head_dim),
-        strides=(stride_on, stride_oh, stride_od),
-        offsets=(q_tile_start, 0, 0),
-        block_shape=(BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_D),
-        order=(2, 1, 0),
-    )
-    tl.store(o_ptrs, acc_o.to(o_ptr.dtype.element_ty), boundary_check=(0, 1, 2))
-
-
-# ---------------------------------------------------------------------------
-# Decode kernels (split-K). Decode batches are flattened request-major, with a
-# runtime query length used to map each query token back to its request metadata.
-# This parallelizes over the selected top-k blocks, producing partials that the
-# merge kernel combines (flash-decoding). All chunk counts depend only on shape
-# constants so the grid is fixed within a cuda graph. Base-2 (exp2/log2)
-# softmax matches the prefill kernel.
-# ---------------------------------------------------------------------------
-@triton.heuristics(
-    {
         "BLOCK_SIZE_H": lambda args: max(
             16, triton.next_power_of_2(args["gqa_group_size"])
         ),
@@ -792,15 +274,15 @@ def _gqa_sparse_fwd_kernel(
 )
 @triton.jit(do_not_specialize=["decode_query_len"])
 def _gqa_sparse_decode_kernel(
-    q_ptr,  # [total_q, num_heads, head_dim]
-    kv_cache_ptr,  # main cache: [num_blocks, num_kv_heads, 128, 2*head_dim]
+    q_ptr,
+    kv_cache_ptr,
     k_scale_ptr,
     v_scale_ptr,
-    t_ptr,  # topk_idx: [num_kv_heads, total_q, topk]
+    t_ptr,
     o_ptr,  # partial out: [NUM_TOPK_CHUNKS, total_q, num_heads, head_dim]
     lse_ptr,  # partial lse (log2): [NUM_TOPK_CHUNKS, total_q, num_heads]
-    block_table_ptr,  # [num_reqs, max_blocks]
-    seq_lens,  # [num_reqs]
+    block_table_ptr,
+    seq_lens,
     total_q,
     gqa_group_size,
     head_dim,
@@ -831,24 +313,26 @@ def _gqa_sparse_decode_kernel(
     stride_bt_b,
     BLOCK_SIZE_K: tl.constexpr,  # decode tile; divides PAGE_SIZE
     PAGE_SIZE: tl.constexpr,
+    TILES_PER_PAGE: tl.constexpr,
+    TRANSPOSE_DOTS: tl.constexpr,
     NUM_TOPK_CHUNKS: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr,
     BLOCK_SIZE_D: tl.constexpr,
-    USE_FP8: tl.constexpr,  # fp8 KV cache: dequantize K/V to q.dtype on load
+    USE_FP8: tl.constexpr,
     KV_SCALE_MODE: tl.constexpr,  # 0: none, 1: scalar, 2: [kv_head, token]
     USE_PDL: tl.constexpr,
 ):
     tl.static_assert(PAGE_SIZE % BLOCK_SIZE_K == 0)
     sm_scale_log2e = sm_scale * 1.4426950409
-    # split-K over the topk dimension: pid(0) folds (query-token, chunk).
     pid_bc, pid_kh = tl.program_id(0), tl.program_id(1)
     pid_b = pid_bc % total_q
     pid_c = pid_bc // total_q
     req_id = pid_b // decode_query_len
     q_offset = pid_b - req_id * decode_query_len
     pid_h = pid_kh * gqa_group_size
-    chunk_size_topk = (max_topk + NUM_TOPK_CHUNKS - 1) // NUM_TOPK_CHUNKS
-    chunk_start_topk = pid_c * chunk_size_topk
+    page_splits: tl.constexpr = NUM_TOPK_CHUNKS // TILES_PER_PAGE
+    chunk_size_topk = (max_topk + page_splits - 1) // page_splits
+    chunk_start_topk = (pid_c // TILES_PER_PAGE) * chunk_size_topk
     chunk_end_compiletime = chunk_start_topk + chunk_size_topk
 
     if USE_PDL:
@@ -856,11 +340,9 @@ def _gqa_sparse_decode_kernel(
 
     seq_len = tl.load(seq_lens + req_id)
     query_pos = seq_len - decode_query_len + q_offset
-    # Full-CG padding uses zero-length request rows. Clamp to an empty
-    # attention range instead of letting padded rows produce negative lengths.
+    # CUDA graph padding can supply zero-length requests.
     kv_len = tl.maximum(query_pos + 1, 0)
 
-    # Valid block count from seq_len (no sentinel): min(topk, cdiv(kv_len, blk)).
     idx_base = t_ptr + pid_kh * stride_th + pid_b * stride_tn
     num_blocks = (kv_len + PAGE_SIZE - 1) // PAGE_SIZE
     real_topk = tl.minimum(max_topk, num_blocks)
@@ -885,10 +367,18 @@ def _gqa_sparse_decode_kernel(
     q = tl.load(q_ptrs, boundary_check=(0, 1), padding_option="zero")
 
     cur_idx_ptr = idx_base + chunk_start_topk * stride_tk
+    tile_start = (pid_c % TILES_PER_PAGE) * (PAGE_SIZE // TILES_PER_PAGE)
+    if TILES_PER_PAGE > 1:
+        # Skip invisible pieces of the last page before softmax to keep the partial output zero.
+        block = tl.load(cur_idx_ptr, mask=chunk_start_topk < chunk_end_topk, other=0)
+        chunk_end_topk = tl.where(
+            block * PAGE_SIZE + tile_start < kv_len, chunk_end_topk, chunk_start_topk
+        )
     for _ in tl.range(chunk_start_topk, chunk_end_topk):
         blk = tl.load(cur_idx_ptr).to(tl.int32)
         cur_idx_ptr = cur_idx_ptr + stride_tk
-        for page_offset in tl.static_range(0, PAGE_SIZE, BLOCK_SIZE_K):
+        for offset in tl.static_range(0, PAGE_SIZE // TILES_PER_PAGE, BLOCK_SIZE_K):
+            page_offset = tile_start + offset
             c = blk * PAGE_SIZE + page_offset
             page = tl.load(bt_row + blk).to(tl.int64)
             pos = c + off_n
@@ -917,7 +407,10 @@ def _gqa_sparse_decode_kernel(
                     k = (k * k_scale[None, :]).to(q.dtype)
             qk = tl.zeros((BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32)
             qk += tl.where(pos_mask[None, :], 0, float("-inf"))
-            qk += tl.dot(q, k) * sm_scale_log2e
+            if TRANSPOSE_DOTS:
+                qk += tl.trans(tl.dot(tl.trans(k), tl.trans(q))) * sm_scale_log2e
+            else:
+                qk += tl.dot(q, k) * sm_scale_log2e
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
             p = tl.exp2(qk - m_ij[:, None])
             l_ij = tl.sum(p, axis=1)
@@ -944,15 +437,17 @@ def _gqa_sparse_decode_kernel(
                         other=1.0,
                     )
                     v = (v * v_scale[:, None]).to(q.dtype)
-            acc_o += tl.dot(p.to(v.dtype), v)
+            if TRANSPOSE_DOTS:
+                acc_o += tl.trans(tl.dot(tl.trans(v), tl.trans(p.to(v.dtype))))
+            else:
+                acc_o += tl.dot(p.to(v.dtype), v)
             m_i = m_ij
             lse_i = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
 
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
-    # Empty chunks for active rows must store zero output; otherwise the merge
-    # can hit 0 * NaN. All-empty padded rows may still produce NaNs in merge.
+    # Empty splits need zero output so zero-weight terms cannot contaminate an active row.
     scale = tl.where(lse_i > float("-inf"), tl.exp2(m_i - lse_i), tl.zeros_like(lse_i))
     acc_o = acc_o * scale[:, None]
     o_ptrs = tl.make_block_ptr(
@@ -1000,7 +495,6 @@ def _merge_topk_attn_out_kernel(
 ):
     pid_b, pid_h = tl.program_id(0), tl.program_id(1)
 
-    # NOTE: assume seq_lens is safe to load before gdc_wait()
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
@@ -1028,9 +522,6 @@ def _merge_topk_attn_out_kernel(
     tl.store(out_ptrs, o_merged.to(out_ptr.dtype.element_ty), mask=off_d < head_dim)
 
 
-# ---------------------------------------------------------------------------
-# Python wrappers
-# ---------------------------------------------------------------------------
 _KV_SCALE_NONE = 0
 _KV_SCALE_SCALAR = 1
 _KV_SCALE_PER_TOKEN_HEAD = 2
@@ -1073,6 +564,113 @@ def _kv_scale_args(
     )
 
 
+@triton.jit
+def _grouped_bf16_prefill_kernel(
+    Q, KV, Idx, Table, CuQ, SeqLen, Prefix, Out, Lse, sm_scale,
+    stride_q, stride_page, stride_kv_head, stride_idx_head, stride_idx_q,
+    stride_idx_rank, stride_table, stride_out, total_q, num_heads,
+    G: tl.constexpr, D: tl.constexpr, TOPK: tl.constexpr,
+    BLOCK_Q: tl.constexpr, BLOCK_N: tl.constexpr, SPLITS: tl.constexpr,
+):
+    """Share a paged K/V tile across adjacent queries, each with its own Top-K."""
+    split = tl.program_id(0) % SPLITS
+    group = tl.program_id(0) // SPLITS
+    kv_head, batch = tl.program_id(1), tl.program_id(2)
+    start = tl.load(CuQ + batch)
+    length = tl.load(CuQ + batch + 1) - start
+    if group * BLOCK_Q >= length:
+        return
+    prefix, seq_len = tl.load(Prefix + batch), tl.load(SeqLen + batch)
+    query_ids = group * BLOCK_Q + tl.arange(0, BLOCK_Q)
+    rank = tl.arange(0, TOPK)
+    valid_pages = (prefix + query_ids + 128) // 128
+    ids = tl.load(
+        Idx + kv_head * stride_idx_head + (start + query_ids[:, None]).to(tl.int64) * stride_idx_q
+        + rank[None, :] * stride_idx_rank,
+        mask=(query_ids[:, None] < length) & (rank[None, :] < valid_pages[:, None]),
+        other=-1,
+    )
+    row = tl.arange(0, BLOCK_Q * G)
+    query = group * BLOCK_Q + row // G
+    token = (start + query).to(tl.int64)
+    heads = kv_head * G + row % G
+    d = tl.arange(0, D)
+    q = tl.load(
+        Q + token[:, None] * stride_q + heads[:, None] * D + d[None, :],
+        mask=query[:, None] < length, other=0,
+    )
+    m = tl.full((BLOCK_Q * G,), -float("inf"), tl.float32)
+    denom = tl.full((BLOCK_Q * G,), 0., tl.float32)
+    acc = tl.full((BLOCK_Q * G, D), 0., tl.float32)
+    last_token = tl.minimum(seq_len, prefix + tl.minimum(length, (group + 1) * BLOCK_Q))
+    pages = tl.cdiv(last_token, 128)
+    pages_per_split = tl.cdiv(pages, SPLITS)
+    for logical_page in range(split * pages_per_split, tl.minimum((split + 1) * pages_per_split, pages)):
+        count = tl.sum((ids == logical_page).to(tl.int32), 1)
+        if tl.max(count, 0) > 0:
+            # Preserve the multiplicity of an index if a caller repeats a page.
+            mult = tl.reshape(tl.broadcast_to(count[:, None], (BLOCK_Q, G)), (BLOCK_Q * G,))
+            page = tl.load(Table + batch * stride_table + logical_page).to(tl.int64)
+            for offset in tl.static_range(0, 128, BLOCK_N):
+                n = offset + tl.arange(0, BLOCK_N)
+                pos = logical_page * 128 + n
+                ptr = KV + page * stride_page + kv_head * stride_kv_head + n[:, None] * (2 * D) + d[None, :]
+                k = tl.load(ptr)
+                v = tl.load(ptr + D, mask=pos[:, None] < seq_len, other=0.)
+                visible = (pos[None, :] <= (prefix + query)[:, None]) & (pos[None, :] < seq_len) & (mult[:, None] > 0)
+                logits = tl.trans(tl.dot(k, tl.trans(q))) * (sm_scale * 1.4426950409)
+                score = tl.where(visible, logits, -float("inf"))
+                new_m = tl.maximum(m, tl.max(score, 1))
+                # A page selected by a neighbor can be fully masked for this row.
+                safe_m = tl.where(new_m == -float("inf"), 0., new_m)
+                alpha = tl.exp2(m - safe_m)
+                weights = tl.exp2(score - safe_m[:, None]) * mult[:, None]
+                denom = denom * alpha + tl.sum(weights, 1)
+                pv = tl.trans(tl.dot(tl.trans(v), tl.trans(weights.to(v.dtype))))
+                acc = acc * alpha[:, None] + tl.where(mult[:, None] > 0, pv, 0.)
+                m = new_m
+    if SPLITS > 1:
+        Out += split * total_q * num_heads * D
+        lse = m + tl.log2(denom)
+        # Give a completely empty row one neutral partial in the merge.
+        empty = tl.minimum(seq_len, prefix + query + 1) <= 0
+        lse = tl.where(empty & (split == 0), 0., lse)
+        tl.store(Lse + (split * total_q + token) * num_heads + heads, lse, mask=query < length)
+    value = acc / tl.where(denom > 0, denom, 1.)[:, None]
+    tl.store(Out + token[:, None] * stride_out + heads[:, None] * D + d[None, :], value, mask=query[:, None] < length)
+
+
+def _grouped_bf16_prefill(q, kv, indices, table, cu_q, seq_lens, prefix, max_q, kv_heads, scale, out):
+    total_q, heads, dim = q.shape
+    block_q = 4
+    groups = triton.cdiv(max_q, block_q)
+    grid_size = groups * kv_heads * seq_lens.numel()
+    # Split pages when the query grid is too small to fill the device.
+    splits = 1
+    if grid_size <= 128:
+        splits = 16 if grid_size <= 16 and table.shape[1] >= 128 else 8
+    block_n = 32 if splits > 1 else 64
+    if splits > 1:
+        # Keep partials in FP32 so cancellation across splits survives the merge.
+        partial = q.new_empty((splits, total_q, heads, dim), dtype=torch.float32)
+        lse = torch.empty((splits, total_q, heads), device=q.device, dtype=torch.float32)
+    else:
+        partial = lse = out
+    _grouped_bf16_prefill_kernel[(groups * splits, kv_heads, seq_lens.numel())](
+        q, kv, indices, table, cu_q, seq_lens, prefix, partial, lse, scale,
+        q.stride(0), kv.stride(0), kv.stride(1), *indices.stride(),
+        table.stride(0), partial.stride(-3), total_q, heads,
+        G=heads // kv_heads, D=dim, TOPK=indices.shape[-1],
+        BLOCK_Q=block_q, BLOCK_N=block_n, SPLITS=splits,
+        num_warps=4, num_stages=1,
+    )
+    if splits > 1:
+        _merge_topk_attn_out_kernel[(total_q, heads)](
+            partial, lse, out, dim, *partial.stride(), *lse.stride(), *out.stride(),
+            NUM_TOPK_CHUNKS=splits, USE_PDL=False,
+        )
+
+
 @torch.no_grad()
 def minimax_m3_sparse_attn(
     q: torch.Tensor,  # [total_q, num_heads, head_dim]
@@ -1094,6 +692,18 @@ def minimax_m3_sparse_attn(
     batch = cu_seqlens_q.shape[0] - 1
     topk = topk_idx.shape[-1]
     gqa_group_size = num_heads // num_kv_heads
+    if (
+        q.dtype == kv_cache.dtype == output.dtype == torch.bfloat16
+        and gqa_group_size == 8 and head_dim == 128 and topk == 16
+        and max_query_len >= 64 and 0 < block_table.shape[1] <= 512
+        and q.stride()[1:] == output.stride()[1:] == (head_dim, 1)
+        and kv_cache.stride()[2:] == (2 * head_dim, 1) and block_table.stride(1) == 1
+        and _msa_device_config(q.device)[0]
+    ):
+        return _grouped_bf16_prefill(
+            q, kv_cache, topk_idx, block_table, cu_seqlens_q, seq_lens,
+            prefix_lens, max_query_len, num_kv_heads, sm_scale, output,
+        )
     use_fp8 = kv_cache.dtype in _FP8_DTYPES
     (
         k_scale_arg,
@@ -1119,91 +729,18 @@ def minimax_m3_sparse_attn(
     grid = (max_query_len, num_kv_heads, batch)
     block_size_h = triton.next_power_of_2(gqa_group_size)
 
-    # FP8 KV and small GQA groups use the direct kernel. The MetaX compiler
-    # rejects mixing MCTLE ops with tl.dot, so only select the complete
-    # asynchronous TLE/WGMMA path when all of its APIs are available.
-    use_tle_async = not use_fp8 and block_size_h >= 8 and _HAS_TLE_ASYNC_MMA
-    use_direct = not use_tle_async
-    if use_direct:
-        direct_block_size_h = (
-            max(16, block_size_h) if current_platform.is_metax() else block_size_h
-        )
-        launch_kwargs = {"num_warps": 4, "num_stages": 3}
-        launch_kwargs.update(
-            current_platform.attention_launch_kwargs(
-                num_stages=1, scenario="flashattn-fwd;unprefetch"
-            )
-        )
-        _gqa_sparse_fwd_direct[grid](
-            q,
-            kv_cache,
-            k_scale_arg,
-            v_scale_arg,
-            topk_idx,
-            output,
-            block_table,
-            cu_seqlens_q,
-            cu_seqlens_q,
-            seq_lens,
-            prefix_lens,
-            num_kv_heads,
-            gqa_group_size,
-            head_dim,
-            topk,
-            1,  # num_q_loop
-            sm_scale,
-            q.stride(0),
-            q.stride(1),
-            q.stride(2),
-            kv_cache.stride(0),
-            kv_cache.stride(1),
-            kv_cache.stride(2),
-            kv_cache.stride(3),
-            stride_ks_h,
-            stride_ks_t,
-            stride_vs_h,
-            stride_vs_t,
-            topk_idx.stride(0),
-            topk_idx.stride(1),
-            topk_idx.stride(2),
-            output.stride(0),
-            output.stride(1),
-            output.stride(2),
-            block_table.stride(0),
-            BLOCK_SIZE_Q=1,
-            BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
-            BLOCK_SIZE_D=triton.next_power_of_2(head_dim),
-            BLOCK_SIZE_H=direct_block_size_h,
-            BLOCK_SIZE_QH=direct_block_size_h,
-            USE_FP8=use_fp8,
-            KV_SCALE_MODE=kv_scale_mode,
-            **launch_kwargs,
-        )
-        return
-
-    from triton.tools.tensor_descriptor import TensorDescriptor
-
-    def alloc_fn(size: int, align: int, stream):
-        _ = align
-        _ = stream
-        return torch.empty(size, dtype=torch.int8, device=kv_cache.device)
-
-    triton.set_allocator(alloc_fn)
-    use_half_kv_pipe = (
-        block_size_h <= _PREFILL_HALF_KV_MAX_BLOCK_SIZE_QH
+    direct_block_size_h = (
+        max(16, block_size_h) if current_platform.is_metax() else block_size_h
     )
-    kv_tma_rows = SPARSE_BLOCK_SIZE // 2 if use_half_kv_pipe else SPARSE_BLOCK_SIZE
-    kv_cache_2d = kv_cache.view(-1, 2 * head_dim)
-    kv_cache_desc = TensorDescriptor(
-        kv_cache_2d,
-        shape=[kv_cache_2d.shape[0], kv_cache_2d.shape[1]],
-        strides=[kv_cache_2d.stride(0), kv_cache_2d.stride(1)],
-        block_shape=[kv_tma_rows, head_dim],
+    launch_kwargs = {"num_warps": 4, "num_stages": 3}
+    launch_kwargs.update(
+        current_platform.attention_launch_kwargs(
+            num_stages=1, scenario="flashattn-fwd;unprefetch"
+        )
     )
-    _gqa_sparse_fwd_kernel[grid](
+    _gqa_sparse_fwd_direct[grid](
         q,
         kv_cache,
-        kv_cache_desc,
         k_scale_arg,
         v_scale_arg,
         topk_idx,
@@ -1217,7 +754,7 @@ def minimax_m3_sparse_attn(
         gqa_group_size,
         head_dim,
         topk,
-        1,  # num_q_loop
+        1,
         sm_scale,
         q.stride(0),
         q.stride(1),
@@ -1239,13 +776,25 @@ def minimax_m3_sparse_attn(
         block_table.stride(0),
         BLOCK_SIZE_Q=1,
         BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
-        USE_DIRECT=False,
+        BLOCK_SIZE_D=triton.next_power_of_2(head_dim),
+        BLOCK_SIZE_H=direct_block_size_h,
+        BLOCK_SIZE_QH=direct_block_size_h,
         USE_FP8=use_fp8,
         KV_SCALE_MODE=kv_scale_mode,
-        USE_HALF_KV_PIPE=use_half_kv_pipe,
-        num_warps=4,
-        num_stages=1,
+        **launch_kwargs,
     )
+
+
+@lru_cache(maxsize=None)
+def _msa_device_config(device: torch.device):
+    with torch.cuda.device(device):
+        return (
+            "C550" in torch.cuda.get_device_name(device).upper(),
+            current_platform.is_arch_support_pdl(),
+            current_platform.attention_launch_kwargs(
+                num_stages=1, scenario="flashattn-fwd;unprefetch"
+            ),
+        )
 
 
 @torch.no_grad()
@@ -1289,18 +838,27 @@ def minimax_m3_sparse_attn_decode(
             _KV_SCALE_NONE,
         )
     )
-    use_pdl = current_platform.is_arch_support_pdl()
-    # `launch_pdl` is a Triton runtime kwarg only some backends accept (CUDA
-    # SM9+); this ROCm Triton rejects it even when False ("Keyword argument
-    # launch_pdl was specified but unrecognised"). Only pass it when PDL is
-    # actually supported -- on ROCm use_pdl is always False, so it's omitted.
+    is_c550, use_pdl, launch_options = _msa_device_config(q.device)
     pdl_launch = {"launch_pdl": True} if use_pdl else {}
-    # split-K over the selected blocks; chunk count is shape-constant (cuda graph).
-    TARGET_GRID = 256
-    target = max(1, min(max_topk, TARGET_GRID // max(1, total_q * num_kv_heads)))
-    num_topk_chunks = 1 << (target.bit_length() - 1)
+    rows = total_q * num_kv_heads
+    tuned_decode = (
+        q.dtype == kv_cache.dtype == torch.bfloat16
+        and head_dim == 128
+        and gqa_group_size == 8
+        and max_topk == 16
+        and is_c550
+    )
+    target_grid = 1024 if tuned_decode else 256
+    target = max(1, min(max_topk, target_grid // max(1, rows)))
+    page_splits = 1 << (target.bit_length() - 1)
+    tiles_per_page = 1
+    if tuned_decode and rows <= 16:
+        tiles_per_page = 4 if rows <= 2 else 2
+    num_topk_chunks = page_splits * tiles_per_page
+    # Keep split outputs in FP32 until their weighted sum.
+    partial_dtype = torch.float32 if tuned_decode and num_topk_chunks > 1 else q.dtype
     o_partial = torch.empty(
-        num_topk_chunks, total_q, num_heads, head_dim, dtype=q.dtype, device=q.device
+        num_topk_chunks, total_q, num_heads, head_dim, dtype=partial_dtype, device=q.device
     )
     lse_partial = torch.empty(
         num_topk_chunks, total_q, num_heads, dtype=torch.float32, device=q.device
@@ -1344,15 +902,15 @@ def minimax_m3_sparse_attn_decode(
         lse_partial.stride(1),
         lse_partial.stride(2),
         block_table.stride(0),
-        BLOCK_SIZE_K=SPARSE_BLOCK_SIZE // 2,
+        BLOCK_SIZE_K=SPARSE_BLOCK_SIZE // max(2, tiles_per_page),
+        TILES_PER_PAGE=tiles_per_page,
+        TRANSPOSE_DOTS=tuned_decode and rows >= 16,
         PAGE_SIZE=SPARSE_BLOCK_SIZE,
         NUM_TOPK_CHUNKS=num_topk_chunks,
         USE_FP8=use_fp8,
         KV_SCALE_MODE=kv_scale_mode,
         USE_PDL=use_pdl,
-        **current_platform.attention_launch_kwargs(
-            num_stages=1, scenario="flashattn-fwd;unprefetch"
-        ),
+        **launch_options,
         **pdl_launch,
     )
     merge_grid = (total_q, num_heads)

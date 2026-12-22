@@ -19,8 +19,27 @@ from __future__ import annotations
 import importlib
 
 _OPERATOR_EXPORTS = {
-    "inkling_fa4_rel_attention": (".inkling_fa4.relative_attention", "inkling_fa4_rel_attention"),
+    "chunk_gdn2": (".FLA.gdn2", "chunk_gdn2"),
+    "fused_attnres": (".FLA.attnres", "fused_attnres"),
+    "diffkv_attention": (".diffkv.diffkv_attention", "diffkv_attention"),
+    "chunk_gla": (".FLA.gated_linear_attention", "chunk_gla"),
+    "chunk_gated_delta_rule": (".FLA.gated_delta_rule", "chunk_gated_delta_rule"),
+    "fused_recurrent_gated_delta_rule_fwd": (
+        ".FLA.gated_delta_rule",
+        "fused_recurrent_gated_delta_rule_fwd",
+    ),
+    "fused_recurrent_gated_delta_rule_packed_decode": (
+        ".FLA.gated_delta_rule",
+        "fused_recurrent_gated_delta_rule_packed_decode",
+    ),
+    "parallel_forgetting_attn": (".forgetting.parallel", "parallel_forgetting_attn"),
+    "parallel_parallax": (".FLA.parallax.parallel", "parallel_parallax"),
+    "parallax_decode": (".FLA.parallax.decode", "parallax_decode"),
+    "parallax_attn_with_kvcache": (".FLA.parallax.decode", "parallax_attn_with_kvcache"),
+    "inkling_fa4_rel_attention": (".inkling_fa4.inkling_fa4_rel_attention", "inkling_fa4_rel_attention"),
     "SPARSE_BLOCK_SIZE": (".minimax_sparse_attention.index_topk", "SPARSE_BLOCK_SIZE"),
+    "infllmv2_attention": (".infllmv2", "infllmv2_attention"),
+    "infllmv2_decode": (".infllmv2", "infllmv2_decode"),
     "minimax_m3_index_decode": (".minimax_sparse_attention.index_topk", "minimax_m3_index_decode"),
     "minimax_m3_index_decode_score": (
         ".minimax_sparse_attention.index_topk",
@@ -33,18 +52,25 @@ _OPERATOR_EXPORTS = {
         ".minimax_sparse_attention.sparse_attn",
         "minimax_m3_sparse_attn_decode",
     ),
+    "parallel_moba": (".FLA.moba", "parallel_moba"),
     "parallel_wall_attn": (
         ".FLA.wall_attn.parallel",
         "parallel_wall_attn",
     ),
     "log_linear_attn": (
-        ".FLA.log_linear_attn.chunk",
+        ".FLA.log_linear_attn.log_linear_attn",
         "log_linear_attn",
     ),
     "chunk_log_linear_attn": (
-        ".FLA.log_linear_attn.chunk",
+        ".FLA.log_linear_attn.log_linear_attn",
         "chunk_log_linear_attn",
     ),
+    "parallel_path_attn": (
+        ".FLA.path_attn.parallel",
+        "parallel_path_attn",
+    ),
+    "chunk_gka": (".FLA.gka", "chunk_gka"),
+    "fused_recurrent_gka": (".FLA.gka", "fused_recurrent_gka"),
 }
 
 

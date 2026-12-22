@@ -77,6 +77,8 @@ def parallel_parallax(
     if scale is None:
         scale = k.shape[-1] ** -0.5
     window_size_left = -1 if window_size is None else int(window_size)
+    if not torch.is_grad_enabled() or not any(t.requires_grad for t in (q, r, k, v)):
+        return parallax_forward(q, r, k, v, float(scale), cu_seqlens, window_size_left, save_state=False)[0]
     return ParallaxFunction.apply(q, r, k, v, float(scale), window_size_left, cu_seqlens)
 
 

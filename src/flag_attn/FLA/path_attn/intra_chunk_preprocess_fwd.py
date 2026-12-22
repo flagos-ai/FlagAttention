@@ -1,0 +1,213 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Intra-chunk preprocessing forward kernel for PaTH Attention."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+from flag_attn.FLA.index import prepare_chunk_indices
+
+
+@triton.heuristics(
+    {
+        "USE_G": lambda args: args["g_cumsum"] is not None,
+        "IS_VARLEN": lambda args: args["offsets"] is not None,
+    }
+)
+@triton.jit(do_not_specialize=["T"])
+def intra_chunk_preprocess_fwd_kernel(
+    q,
+    k,
+    v,
+    w,
+    beta,
+    g_cumsum,
+    o,
+    A,
+    L,
+    M,
+    w1_16,
+    w2_16,
+    q_new,
+    k_new,
+    scale,
+    indices,
+    offsets,
+    T,
+    H: tl.constexpr,
+    G: tl.constexpr,
+    HQ: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    BT: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    USE_G: tl.constexpr,
+):
+    i_t, i_nh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_n, i_hq = i_nh // HQ, i_nh % HQ
+    i_h = i_hq // G
+
+    if IS_VARLEN:
+        i_n = tl.load(indices + i_t * 2).to(tl.int32)
+        i_t = tl.load(indices + i_t * 2 + 1).to(tl.int64)
+        bos = tl.load(offsets + i_n).to(tl.int64)
+        eos = tl.load(offsets + i_n + 1).to(tl.int64)
+        T = (eos - bos).to(tl.int32)
+    else:
+        bos = (i_n * T).to(tl.int64)
+
+    sm_scale = scale * 1.44269504
+    A += (bos * H + i_h) * BT
+    q += (bos * HQ + i_hq) * K
+    q_new += (bos * HQ + i_hq) * K
+    k += (bos * H + i_h) * K
+    k_new += (bos * H + i_h) * K
+    w1_16 += (bos * H + i_h) * K
+    w2_16 += (bos * H + i_h) * K
+    w += (bos * H + i_h) * K
+    v += (bos * H + i_h) * V
+    o += (bos * HQ + i_hq) * V
+    beta += bos * H + i_h
+    if USE_G:
+        g_cumsum += bos * HQ + i_hq
+    L += bos * HQ + i_hq
+    M += bos * HQ + i_hq
+
+    o_t = i_t * BT + tl.arange(0, BT)
+    o_i = tl.arange(0, BT)
+    o_d = tl.arange(0, BK)
+    o_v = tl.arange(0, BV)
+    m_r = o_t < T
+    m_k = m_r[:, None] & (o_d[None, :] < K)
+    m_v = m_r[:, None] & (o_v[None, :] < V)
+    p_q = q + o_t[:, None] * (HQ * K) + o_d[None, :]
+    p_k = k + o_d[:, None] + o_t[None, :] * (H * K)
+    p_w = w + o_t[:, None] * (H * K) + o_d[None, :]
+    p_v = v + o_t[:, None] * (H * V) + o_v[None, :]
+    p_beta = beta + o_t * H
+    p_T = A + o_t[:, None] * (BT * H) + o_i[None, :]
+
+    b_beta = tl.load(p_beta, mask=m_r, other=0.0)
+    b_q = tl.load(p_q, mask=m_k, other=0.0)
+    b_kt = tl.load(p_k, mask=(o_d[:, None] < K) & m_r[None, :], other=0.0)
+    b_w = tl.load(p_w, mask=m_k, other=0.0)
+    b_T = tl.load(p_T, mask=m_r[:, None] & (o_i[None, :] < BT), other=0.0)
+    b_T = b_T * b_beta[None, :]
+
+    m_t = o_i[:, None] >= o_i[None, :]
+    b_w_q = b_w.to(b_q.dtype)
+
+    b_qw = tl.where(m_t, tl.dot(b_q, tl.trans(b_w_q)), 0.0).to(b_q.dtype)
+    b_qwT = tl.dot(b_qw, b_T.to(b_q.dtype)).to(b_q.dtype)
+    b_wbk = tl.where(o_i[:, None] > o_i[None, :], tl.dot(b_w_q, b_kt), 0.0).to(b_q.dtype)
+    b_A = tl.where(m_t, tl.dot(b_q, b_kt) - tl.dot(b_qwT, b_wbk), 0.0)
+
+    b_q_out = b_q.to(tl.float32) - tl.dot(b_qwT, b_w_q)
+    tl.store(q_new + o_t[:, None] * (K * HQ) + o_d[None, :], b_q_out.to(q_new.dtype.element_ty), mask=m_k)
+
+    if i_hq % G == 0:
+        b_Twb = tl.dot(b_T, b_w)
+        tl.store(w1_16 + o_t[:, None] * (K * H) + o_d[None, :], b_w.to(w1_16.dtype.element_ty), mask=m_k)
+        tl.store(w2_16 + o_t[:, None] * (K * H) + o_d[None, :], b_Twb.to(w2_16.dtype.element_ty), mask=m_k)
+        b_T_wbk = tl.dot(b_T.to(b_kt.dtype), b_wbk).to(b_kt.dtype)
+        tl.store(
+            k_new + o_d[:, None] + o_t[None, :] * (K * H),
+            (b_kt - tl.dot(tl.trans(b_w.to(b_kt.dtype)), b_T_wbk)).to(k_new.dtype.element_ty),
+            mask=(o_d[:, None] < K) & m_r[None, :],
+        )
+
+    if USE_G:
+        b_g_cumsum = tl.load(g_cumsum + o_t * HQ, mask=m_r, other=0.0)
+        b_A = b_A + (b_g_cumsum[:, None] - b_g_cumsum[None, :])
+
+    m_valid = m_r[:, None] & m_r[None, :] & m_t
+    b_qkT_softmax = tl.where(m_valid, b_A * sm_scale, float("-inf"))
+    m_i = tl.where(m_r, tl.max(b_qkT_softmax, 1), 0.0)
+    b_qkT_softmax = tl.where(m_valid, tl.math.exp2(b_qkT_softmax - m_i[:, None]), 0.0)
+    l_i = tl.sum(b_qkT_softmax, 1)
+    b_v = tl.load(p_v, mask=m_v, other=0.0)
+    b_o = tl.dot(b_qkT_softmax.to(b_v.dtype), b_v)
+    tl.store(o + o_t[:, None] * (V * HQ) + o_v[None, :], b_o.to(o.dtype.element_ty), mask=m_v)
+    tl.store(M + o_t * HQ, m_i.to(M.dtype.element_ty), mask=m_r)
+    tl.store(L + o_t * HQ, l_i.to(L.dtype.element_ty), mask=m_r)
+
+
+def intra_chunk_preprocess_fwd_fn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    w: torch.Tensor,
+    beta: torch.Tensor,
+    g_cumsum: torch.Tensor | None,
+    A: torch.Tensor,
+    scale: float,
+    BT: int,
+    cu_seqlens: torch.LongTensor | None,
+    chunk_indices: torch.LongTensor | None = None,
+    w_out_dtype: torch.dtype | None = None,
+):
+    HQ = q.shape[-2]
+    B, T, H, K = k.shape
+    V = v.shape[-1]
+    q_new = torch.empty_like(q, dtype=torch.float32)
+    k_new = torch.empty_like(k)
+    o = torch.empty(B, T, HQ, V, device=q.device, dtype=torch.float32)
+
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    grid = (NT, B * HQ)
+    L = torch.empty(B, T, HQ, dtype=torch.float32, device=q.device)
+    M = torch.empty(B, T, HQ, dtype=torch.float32, device=q.device)
+    w_dtype = torch.float16 if w_out_dtype is None else w_out_dtype
+    w1_16 = torch.empty(B, T, H, K, dtype=w_dtype, device=q.device)
+    w2_16 = torch.empty(B, T, H, K, dtype=w_dtype, device=q.device)
+    G = HQ // H
+
+    intra_chunk_preprocess_fwd_kernel[grid](
+        q=q,
+        k=k,
+        v=v,
+        w=w,
+        beta=beta,
+        g_cumsum=g_cumsum,
+        o=o,
+        A=A,
+        L=L,
+        M=M,
+        w1_16=w1_16,
+        w2_16=w2_16,
+        q_new=q_new,
+        k_new=k_new,
+        scale=scale,
+        offsets=cu_seqlens,
+        indices=chunk_indices,
+        T=T,
+        H=H,
+        G=G,
+        HQ=HQ,
+        K=K,
+        V=V,
+        BK=triton.next_power_of_2(K),
+        BV=triton.next_power_of_2(V),
+        BT=BT,
+        num_warps=4 if (BT == 64 and min(K, V) >= 64) else 2,
+    )
+    return q_new, k_new, w1_16, w2_16, o, L, M
