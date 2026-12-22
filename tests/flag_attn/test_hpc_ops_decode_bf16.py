@@ -257,11 +257,6 @@ def _pytorch_reference(panel: _Panel, num_seq_q: int) -> torch.Tensor:
     reason="requires an available accelerator",
 )
 @pytest.mark.parametrize("num_batch", [1, 16, 200])
-@pytest.mark.parametrize(
-    "num_seq_q",
-    SUPPORTED_TEST_MTP,
-    ids=lambda value: f"mtp{value}",
-)
 @pytest.mark.parametrize("max_seq_kv", [1024, 4096])
 @pytest.mark.parametrize("block_size", [64])
 @pytest.mark.parametrize("kv_head_q_head", [(1, 8), (4, 32)])
@@ -269,8 +264,19 @@ def _pytorch_reference(panel: _Panel, num_seq_q: int) -> torch.Tensor:
 @pytest.mark.parametrize("new_kv_included", [True])
 @pytest.mark.parametrize("use_output", [False])
 @pytest.mark.parametrize("splitk", [True])
-@pytest.mark.hy3_attention
-@pytest.mark.parametrize("use_dynamic_sched", [False, True])
+@pytest.mark.parametrize(
+    "use_dynamic_sched,num_seq_q",
+    [
+        pytest.param(
+            dynamic,
+            mtp,
+            id=f"{dynamic}-mtp{mtp}",
+            marks=pytest.mark.hy3_attention if dynamic and mtp == 1 else (),
+        )
+        for dynamic in (False, True)
+        for mtp in SUPPORTED_TEST_MTP
+    ],
+)
 @pytest.mark.parametrize("kvcache_shape", ["NHD", "HND"])
 @torch.no_grad()
 def test_attn_bf16_sm90(
