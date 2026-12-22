@@ -34,13 +34,13 @@ def _hopper_kernels():
     return forward
 
 
-def _use_hopper(tensor):
-    return (
-        not _force_generic()
-        and tensor.is_cuda
+def _hopper_backend(tensor, allow_tle=True):
+    if (
+        allow_tle and not _force_generic() and tensor.is_cuda
         and torch.cuda.get_device_capability(tensor.device) == (9, 0)
-        and _hopper_kernels() is not None
-    )
+    ):
+        return _hopper_kernels()
+    return None
 
 
 def stage1(
@@ -48,17 +48,7 @@ def stage1(
     k1_stride=16, k2_stride=64, softmax_scale=None, causal=True, cu_seqlens_k=None,
     *, _allow_tle=True,
 ):
-    implementation = generic.stage1
-    # H100 only amortizes the double-buffered TMA/WGMMA setup at long prefill.
-    if (
-        _allow_tle and max_seqlen_q >= 65536
-        and q.dtype == k1.dtype == k2.dtype == torch.bfloat16
-        and q.shape[1] == 16 * k1.shape[1] and q.shape[2] in (64, 128)
-        # Empty compressed K2 cannot be described by a CUDA TensorMap.
-        and k1.shape[0] > 0 and k2.shape[0] > 0 and _use_hopper(q)
-    ):
-        implementation = _hopper_kernels().stage1_tle_hopper
-    return implementation(
+    return (_hopper_backend(q, _allow_tle) or generic).stage1(
         q, k1, k2, cu_seqlens_q, cu_seqlens_k1, cu_seqlens_k2, max_seqlen_q,
         k1_stride, k2_stride, softmax_scale, causal, cu_seqlens_k,
     )
@@ -68,32 +58,15 @@ def select_blocks(
     block_score, cu_seqlens_q, topk, block_size=64, cu_seqlens_k=None,
     *, _allow_tle=True,
 ):
-    if topk <= 0 or topk > 2048 or topk & (topk - 1):
-        raise ValueError("TopK must be a power of two no greater than 2048")
-    implementation = generic.select_blocks
-    if (
-        _allow_tle and block_score.shape[1] >= 1024
-        and 256 < block_score.shape[-1] <= 4096 and topk <= 64
-        and block_score.dtype == torch.bfloat16 and _use_hopper(block_score)
-        and int((cu_seqlens_q[1:] - cu_seqlens_q[:-1]).max().item()) >= 1024
-    ):
-        implementation = _hopper_kernels().select_blocks_tle_radix
-    return implementation(block_score, cu_seqlens_q, topk, block_size, cu_seqlens_k)
+    backend = _hopper_backend(block_score, _allow_tle) or generic
+    return backend.select_blocks(block_score, cu_seqlens_q, topk, block_size, cu_seqlens_k)
 
 
 def sparse_attention(
     q, k, v, selected_blocks, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
     block_size=64, softmax_scale=None, causal=True, *, _allow_tle=True,
 ):
-    implementation = generic.sparse_attention
-    if (
-        _allow_tle and (not torch.is_grad_enabled() or not any(t.requires_grad for t in (q, k, v)))
-        and max_seqlen_q >= 1024 and q.dtype == k.dtype == v.dtype == torch.bfloat16
-        and q.shape[1] == 16 * k.shape[1] and q.shape[2] == 128 and block_size == 64
-        and _use_hopper(q)
-    ):
-        implementation = _hopper_kernels().sparse_attention_tle_hopper
-    return implementation(
+    return (_hopper_backend(q, _allow_tle) or generic).sparse_attention(
         q, k, v, selected_blocks, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
         block_size, softmax_scale, causal,
     )
@@ -118,21 +91,28 @@ def _dense_packed(q, k, v, cu_seqlens_q, cu_seqlens_k, softmax_scale):
     return torch.cat(chunks, dim=0)
 
 
-def _attention_backend(q, cu_seqlens_k, config):
+def _attention_backend(q, k, v, cu_seqlens_k, max_seqlen_k, config):
     from flag_attn.infllmv2 import operator
 
     config = config or operator.InfLLMV2Config()
     batch = cu_seqlens_k.numel() - 1
+    # Keep unsupported dense inputs on the original packed attention path.
+    if q.ndim == 3 and max_seqlen_k < config.dense_len and (
+        q.dtype not in (torch.float16, torch.bfloat16) or q.shape[-1] not in (64, 128)
+        or (torch.is_grad_enabled() and any(x.requires_grad for x in (q, k, v)))
+        or max(q.numel(), k.numel()) > 2**31 - 1
+    ):
+        return operator, config
     # The fused compression scan handles one tile of up to 1024 sequences.
-    if 0 < batch <= 1024 and _use_hopper(q):
-        return _hopper_kernels(), config
+    if 0 < batch <= 1024:
+        return _hopper_backend(q) or operator, config
     return operator, config
 
 
 def infllmv2_attention(
     q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, *, config=None, softmax_scale=None,
 ):
-    backend, config = _attention_backend(q, cu_seqlens_k, config)
+    backend, config = _attention_backend(q, k, v, cu_seqlens_k, max_seqlen_k, config)
     return backend.infllmv2_attention(
         q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
         config=config, softmax_scale=softmax_scale,
@@ -140,7 +120,7 @@ def infllmv2_attention(
 
 
 def infllmv2_decode(q, k_cache, v_cache, cu_seqlens_k, max_seqlen_k, *, config=None, softmax_scale=None):
-    backend, config = _attention_backend(q, cu_seqlens_k, config)
+    backend, config = _attention_backend(q, k_cache, v_cache, cu_seqlens_k, max_seqlen_k, config)
     return backend.infllmv2_decode(
         q, k_cache, v_cache, cu_seqlens_k, max_seqlen_k, config=config, softmax_scale=softmax_scale,
     )
