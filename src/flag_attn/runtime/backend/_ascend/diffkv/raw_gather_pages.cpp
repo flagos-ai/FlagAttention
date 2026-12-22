@@ -1,6 +1,16 @@
 // Copyright 2026 FlagOS Contributors
 // SPDX-License-Identifier: Apache-2.0
-#include "Utils.h"
+#include <stdint.h>
+
+// Ranked memref descriptor used by the MLIR C interface.
+template <typename T, int Rank>
+struct PageMemRef {
+  T *allocated;
+  T *aligned;
+  int64_t offset;
+  int64_t sizes[Rank];
+  int64_t strides[Rank];
+};
 
 static __aicore__ __attribute__((always_inline)) void copy_rows(
     __cbuf__ bfloat16_t *dst, __gm__ bfloat16_t *src, int rows, int width,
@@ -10,12 +20,12 @@ static __aicore__ __attribute__((always_inline)) void copy_rows(
 }
 
 extern "C" __aicore__ void _mlir_ciface_diffkv_gather_pages_bf16(
-    memref_t<__gm__ bfloat16_t, 2> *source,
-    memref_t<__gm__ int32_t, 2> *pages,
-    memref_t<__gm__ bfloat16_t, 2> *zeros,
+    PageMemRef<__gm__ bfloat16_t, 2> *source,
+    PageMemRef<__gm__ int32_t, 2> *pages,
+    PageMemRef<__gm__ bfloat16_t, 2> *zeros,
     int64_t tile_tokens, int64_t width, int64_t page_stride, int64_t row_stride,
     int64_t first_valid, int64_t valid_end,
-    memref_t<__cbuf__ bfloat16_t, 4> *dest) {
+    PageMemRef<__cbuf__ bfloat16_t, 4> *dest) {
   auto source_base = source->aligned + source->offset;
   auto page_ids = pages->aligned + pages->offset;
   auto zero_base = zeros->aligned + zeros->offset;

@@ -18,7 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
-from .routing import _copy_triton, cdiv
+from .routes_raw import _gather_rows_op, tle_raw
+from .routing import _ROUTE_RAW, _copy_triton, cdiv
 
 
 _LOG2E = tl.constexpr(1.4426950408889634)
@@ -29,14 +30,14 @@ _LOG2E = tl.constexpr(1.4426950408889634)
 _PROGRAM_LIMIT = 32768
 
 
-def _process_launches(num_programs: int):
+def _process_launches(num_programs: int, limit: int = _PROGRAM_LIMIT):
     """Yield ``(grid, program_offset)`` launch slices capped at the Ascend limit.
 
     Kernels linearize ``program = tl.program_id(0) + PROGRAM_OFFSET`` so the
     split preserves the original 1-D program order.
     """
-    for program_offset in range(0, num_programs, _PROGRAM_LIMIT):
-        grid = (min(_PROGRAM_LIMIT, num_programs - program_offset),)
+    for program_offset in range(0, num_programs, limit):
+        grid = (min(limit, num_programs - program_offset),)
         yield grid, program_offset
 
 
@@ -373,8 +374,7 @@ def _attention_launch_config(
     # tl.dot requires a reduction dimension of at least 16. Padding also lets
     # the same kernels support every head dimension up to FlashMoBA's D=256.
     block_d = max(16, triton.next_power_of_2(head_dim))
-    # Bound the FP32 accumulators and score tiles by the UB budget. Route
-    # descriptor sizes are derived from the same query tile configuration.
+    # Bound the FP32 accumulators and score tiles by the UB budget.
     if head_dim <= 128:
         return 64, 64, block_d, 4, 2
     return 32, 64, block_d, 4, 2
@@ -612,9 +612,7 @@ def _routed_gqa_attn_fwd_kernel(
     v_ptr,
     query_indices_ptr,
     expert_offsets_ptr,
-    descriptor_experts_ptr,
-    descriptor_starts_ptr,
-    cu_seqlens_ptr,
+    cu_chunk_ptr,
     out_ptr,
     lse_ptr,
     stride_q_t,
@@ -631,32 +629,22 @@ def _routed_gqa_attn_fwd_kernel(
     softmax_scale,
     NUM_Q_HEADS: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
-    MAX_CHUNKS_PER_SEQUENCE: tl.constexpr,
     CHUNK_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_D: tl.constexpr,
-    TILES: tl.constexpr,
-    DESCRIPTOR_OFFSET,
+    CHUNK_OFFSET,
 ):
-    """Routed attention for one descriptor = up to ``TILES * BLOCK_M`` route rows.
-
-    Each descriptor covers route rows of a *single* (chunk, head) expert, so the
-    K/V tile of that chunk is loaded once and reused by all ``TILES`` row tiles.
-    """
-    descriptor = tl.program_id(0) + DESCRIPTOR_OFFSET
-    expert = tl.load(descriptor_experts_ptr + descriptor)
-    if expert < 0:
-        return
-    route_start = tl.load(descriptor_starts_ptr + descriptor)
+    """Reuse a chunk's K/V tile across its routed queries for one head."""
+    chunk_slot = CHUNK_OFFSET + tl.program_id(0)
+    q_head = tl.program_id(1)
+    expert = chunk_slot * NUM_Q_HEADS + q_head
+    route_start = tl.load(expert_offsets_ptr + expert)
     expert_end = tl.load(expert_offsets_ptr + expert + 1)
-    q_head = expert % NUM_Q_HEADS
+    if route_start == expert_end:
+        return
     kv_head = q_head // GROUP_SIZE
-    chunk_slot = expert // NUM_Q_HEADS
-    batch = chunk_slot // MAX_CHUNKS_PER_SEQUENCE
-    local_chunk = chunk_slot - batch * MAX_CHUNKS_PER_SEQUENCE
-    sequence_start = tl.load(cu_seqlens_ptr + batch)
-    key_start = sequence_start + local_chunk * CHUNK_SIZE
+    key_start = tl.load(cu_chunk_ptr + chunk_slot)
 
     offs_d = tl.arange(0, BLOCK_D)
     mask_d = offs_d < HEAD_DIM
@@ -674,61 +662,44 @@ def _routed_gqa_attn_fwd_kernel(
     )
     v_values = tl.load(v_ptr + v_ptrs, mask=mask_d[None, :], other=0.0)
     kt = tl.trans(k_values)
-    valid_n = offs_n < CHUNK_SIZE
     scale_log2 = softmax_scale * _LOG2E
 
     offs_m = tl.arange(0, BLOCK_M)
-    for tile in tl.static_range(TILES):
+    num_tiles = tl.cdiv(expert_end - route_start, BLOCK_M)
+    for tile in range(0, num_tiles):
         route_positions = route_start + tile * BLOCK_M + offs_m
         mask_m = route_positions < expert_end
-        if route_start + tile * BLOCK_M < expert_end:
-            flat_query_indices = tl.load(
-                query_indices_ptr + route_positions, mask=mask_m, other=0
-            )
-            query_tokens = flat_query_indices // NUM_Q_HEADS
-            q = tl.load(
-                q_ptr
-                + query_tokens[:, None] * stride_q_t
-                + q_head * stride_q_h
-                + offs_d[None, :] * stride_q_d,
-                mask=mask_m[:, None] & mask_d[None, :],
-                other=0.0,
-            )
-            scores = tl.dot(q, kt, out_dtype=tl.float32) * scale_log2
-            valid = mask_m[:, None] & valid_n[None, :]
-            scores = tl.where(valid, scores, -float("inf"))
-            row_max = tl.max(scores, axis=1)
-            probabilities = tl.exp2(scores - row_max[:, None])
-            probabilities = tl.where(valid, probabilities, 0.0)
-            row_sum = tl.sum(probabilities, axis=1)
-            acc = tl.dot(
-                probabilities.to(v_values.dtype), v_values, out_dtype=tl.float32
-            )
-            acc /= row_sum[:, None]
-            route_rows_out = route_positions.to(tl.int64)
-            tl.store(
-                out_ptr
-                + route_rows_out[:, None] * stride_out_t
-                + offs_d[None, :] * stride_out_d,
-                acc,
-                mask=mask_m[:, None] & mask_d[None, :],
-            )
-            lse = (row_max + tl.log2(row_sum)) / _LOG2E
-            tl.store(lse_ptr + route_positions, lse, mask=mask_m)
-
-
-#: Route rows covered by one routed-attention descriptor (= route rows whose
-#: K/V tile is reused).  Four 64-row tiles are what the UB budget allows:
-#: K + V (2 x 32 KiB bf16) + one Q tile + scores + accumulator.
-_ROUTED_TILES = 4
-
-
-def _routed_rows_per_descriptor(head_dim: int, device: torch.device) -> int:
-    """Route rows per descriptor for the routed attention (K/V reuse width)."""
-    block_m = _attention_launch_config(head_dim, device)[0]
-    if head_dim > 128 or device.type != "npu":
-        return block_m
-    return block_m * _ROUTED_TILES
+        flat_query_indices = tl.load(
+            query_indices_ptr + route_positions, mask=mask_m, other=0
+        )
+        query_tokens = flat_query_indices // NUM_Q_HEADS
+        q = tl.load(
+            q_ptr
+            + query_tokens[:, None] * stride_q_t
+            + q_head * stride_q_h
+            + offs_d[None, :] * stride_q_d,
+            mask=mask_m[:, None] & mask_d[None, :],
+            other=0.0,
+        )
+        # Historical chunks are full. Padded query rows never reach the output.
+        scores = tl.dot(q, kt, out_dtype=tl.float32) * scale_log2
+        row_max = tl.max(scores, axis=1)
+        probabilities = tl.exp2(scores - row_max[:, None])
+        row_sum = tl.sum(probabilities, axis=1)
+        acc = tl.dot(
+            probabilities.to(v_values.dtype), v_values, out_dtype=tl.float32
+        )
+        acc /= row_sum[:, None]
+        route_rows_out = route_positions.to(tl.int64)
+        tl.store(
+            out_ptr
+            + route_rows_out[:, None] * stride_out_t
+            + offs_d[None, :] * stride_out_d,
+            acc,
+            mask=mask_m[:, None] & mask_d[None, :],
+        )
+        lse = (row_max + tl.log2(row_sum)) / _LOG2E
+        tl.store(lse_ptr + route_positions, lse, mask=mask_m)
 
 
 def _routed_sparse_attention_triton(
@@ -737,32 +708,30 @@ def _routed_sparse_attention_triton(
     v: torch.Tensor,
     query_indices: torch.Tensor,
     expert_offsets: torch.Tensor,
-    descriptor_experts: torch.Tensor,
-    descriptor_starts: torch.Tensor,
-    cu_seqlens: torch.Tensor,
-    max_chunks_per_sequence: int,
+    cu_chunk: torch.Tensor,
     chunk_size: int,
 ):
     num_q_heads = q.shape[1]
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
     head_dim = q.shape[2]
-    block_m, block_n, block_d, num_warps, num_stages = _attention_launch_config(head_dim, q.device)
-    rows_per_descriptor = _routed_rows_per_descriptor(head_dim, q.device)
-    tiles = max(1, rows_per_descriptor // block_m)
+    block_m, _, block_d, num_warps, num_stages = _attention_launch_config(head_dim, q.device)
+    if q.device.type == "npu" and head_dim <= 128 and chunk_size <= 128:
+        block_m = 256
     route_out = torch.empty((query_indices.numel(), head_dim), device=q.device, dtype=q.dtype)
     route_lse = torch.empty((query_indices.numel(),), device=q.device, dtype=torch.float32)
-    num_descriptors = descriptor_experts.numel()
-    for grid, descriptor_offset in _process_launches(num_descriptors):
+    num_chunks = cu_chunk.numel() - 1
+    # Schedule all heads together so hot chunks are distributed across cores.
+    chunks_per_launch = max(1, 1024 // num_q_heads)
+    for chunk_offset in range(0, num_chunks, chunks_per_launch):
+        grid = (min(chunks_per_launch, num_chunks - chunk_offset), num_q_heads)
         _routed_gqa_attn_fwd_kernel[grid](
             q,
             k,
             v,
             query_indices,
             expert_offsets,
-            descriptor_experts,
-            descriptor_starts,
-            cu_seqlens,
+            cu_chunk,
             route_out,
             route_lse,
             q.stride(0),
@@ -779,13 +748,11 @@ def _routed_sparse_attention_triton(
             q.shape[-1] ** -0.5,
             NUM_Q_HEADS=num_q_heads,
             GROUP_SIZE=group_size,
-            MAX_CHUNKS_PER_SEQUENCE=max_chunks_per_sequence,
             CHUNK_SIZE=chunk_size,
             HEAD_DIM=head_dim,
             BLOCK_M=block_m,
             BLOCK_D=block_d,
-            TILES=tiles,
-            DESCRIPTOR_OFFSET=descriptor_offset,
+            CHUNK_OFFSET=chunk_offset,
             num_warps=num_warps,
             num_stages=num_stages,
         )
@@ -821,6 +788,7 @@ def _fused_merge_softmax_kernel(
     NUM_D_BLOCKS: tl.constexpr,
     NUM_ROUTES: tl.constexpr,
     ROWS_PER_PROGRAM: tl.constexpr,
+    RAW_GATHER: tl.constexpr,
 ):
     """Merge chunk-local and routed outputs using online softmax and their LSEs.
 
@@ -828,8 +796,9 @@ def _fused_merge_softmax_kernel(
     loaded once and merged in FP32 without materializing separate weights.
     """
     program = tl.program_id(0) + PROGRAM_OFFSET
-    token_block = program // num_heads
-    head = program - token_block * num_heads
+    token_blocks = tl.cdiv(num_tokens, ROWS_PER_PROGRAM)
+    token_block = program % token_blocks
+    head = program // token_blocks
     tokens = token_block * ROWS_PER_PROGRAM + tl.arange(0, ROWS_PER_PROGRAM)
     mask_t = tokens < num_tokens
     rows = tokens * num_heads + head
@@ -856,30 +825,49 @@ def _fused_merge_softmax_kernel(
         ).to(tl.float32)
 
         for rank in tl.static_range(0, NUM_ROUTES):
+            if RAW_GATHER:
+                pos_offset = (rank * num_heads + head) * num_tokens + tokens
+            else:
+                pos_offset = rank * stride_route_rank + rows * stride_route_row
             positions = tl.load(
-                route_positions_ptr + rank * stride_route_rank + rows * stride_route_row,
+                route_positions_ptr + pos_offset,
                 mask=mask_t,
                 other=-1,
             )
             valid = mask_t & (positions >= 0)
             safe_positions = tl.where(valid, positions, 0)
-            routed_lse = tl.load(
-                moba_lse_ptr + safe_positions,
-                mask=valid,
-                other=-float("inf"),
-            ).to(tl.float32)
+            if RAW_GATHER:
+                lse_blocks = tl.full((ROWS_PER_PROGRAM, 8), 0, tl.float32)
+                values = tl.full((ROWS_PER_PROGRAM, BLOCK_D), 0, tl.bfloat16)
+                lse_blocks, values = tle_raw.call(
+                    _gather_rows_op,
+                    [moba_out_ptr, moba_lse_ptr, positions, lse_blocks, values],
+                    output_indices=[3, 4],
+                )
+                lanes = tl.arange(0, ROWS_PER_PROGRAM) * 8 + (safe_positions & 7)
+                routed_lse = tl.gather(
+                    tl.reshape(lse_blocks, (ROWS_PER_PROGRAM * 8,)), lanes, axis=0
+                )
+                # The gather writes only valid rows into the zero-filled buffer.
+                routed_values = values.to(tl.float32)
+            else:
+                routed_lse = tl.load(
+                    moba_lse_ptr + safe_positions,
+                    mask=valid,
+                    other=-float("inf"),
+                ).to(tl.float32)
+                routed_values = tl.load(
+                    moba_out_ptr
+                    + safe_positions.to(tl.int64)[:, None] * stride_moba_row
+                    + d_offsets[None, :] * stride_moba_d,
+                    mask=valid[:, None] & mask_d[None, :],
+                    other=0.0,
+                ).to(tl.float32)
 
             new_max = tl.maximum(running_max, tl.where(valid, routed_lse, -float("inf")))
             rescale = tl.exp(running_max - new_max)
             weight = tl.where(valid, tl.exp(routed_lse - new_max), 0.0)
             running_sum = running_sum * rescale + weight
-            routed_values = tl.load(
-                moba_out_ptr
-                + safe_positions.to(tl.int64)[:, None] * stride_moba_row
-                + d_offsets[None, :] * stride_moba_d,
-                mask=valid[:, None] & mask_d[None, :],
-                other=0.0,
-            ).to(tl.float32)
             output_values = output_values * rescale[:, None] + routed_values * weight[:, None]
             running_max = new_max
 
@@ -928,7 +916,32 @@ def _fused_merge_softmax_triton(
     rows_per_program = _MERGE_ROWS_PER_PROGRAM
     num_token_blocks = cdiv(num_tokens, rows_per_program)
     num_programs = num_token_blocks * num_heads
+    # DMA requires a single full-width row and a complete final 32-byte LSE block.
+    raw_gather = (
+        _ROUTE_RAW
+        and _gather_rows_op is not None
+        and moba_out.device.type == "npu"
+        and moba_out.dtype == torch.bfloat16
+        and moba_out.is_contiguous()
+        and head_dim == 128
+        and moba_out.storage_offset() % 16 == 0
+        and route_positions.dtype == torch.int32
+        and moba_lse.dtype == torch.float32
+        and moba_lse.is_contiguous()
+        and moba_lse.storage_offset() % 8 == 0
+        and moba_lse.numel() % 8 == 0
+    )
 
+    if raw_gather:
+        # Adjacent lanes read consecutive tokens of the same head.
+        route_positions = (
+            route_positions.view(num_routes, num_tokens, num_heads)
+            .transpose(1, 2)
+            .contiguous()
+        )
+    launch_options = (
+        {"enable_legacy_insert_load_store_for_mix_cv": True} if raw_gather else {}
+    )
     for grid, program_offset in _process_launches(num_programs):
         _fused_merge_softmax_kernel[grid](
             self_out,
@@ -958,6 +971,8 @@ def _fused_merge_softmax_triton(
             NUM_D_BLOCKS=num_d_blocks,
             NUM_ROUTES=num_routes,
             ROWS_PER_PROGRAM=rows_per_program,
+            RAW_GATHER=raw_gather,
             num_warps=4,
             num_stages=2,
+            **launch_options,
         )

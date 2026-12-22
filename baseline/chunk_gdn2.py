@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NVIDIA native forward baseline for chunk_gdn2."""
+"""FLA forward baseline for chunk_gdn2."""
 
 import math
 
 import torch
 
 
+BASELINE_NAME = "FLA fla.ops.gdn2.chunk_gdn2"
 OP_NAME = "chunk_gdn2"
 DTYPES = [torch.bfloat16, torch.float16]
 IS_INPLACE = False
@@ -29,22 +30,22 @@ SHAPES = (
     (1, 2048, 8, 64, 64),
     (1, 4096, 16, 64, 64),
     (1, 8192, 96, 128, 128),
-    (2, 2048, 16, 256, 512),
     (2, 16384, 16, 128, 128),
     (4, 1024, 8, 256, 512),
     (4, 2048, 16, 128, 128),
     (4, 4096, 64, 128, 128),
     (8, 1024, 8, 64, 64),
-    (8, 2048, 32, 256, 256),
 )
 
 
 def native():
     try:
-        from flag_attn.gdn2.native.chunk_fwd import chunk_gdn2_fwd
-    except (ImportError, OSError):
-        return None
-    return chunk_gdn2_fwd
+        from fla.ops.gdn2 import chunk_gdn2
+    except ModuleNotFoundError as error:
+        if error.name in {"fla", "fla.ops", "fla.ops.gdn2"}:
+            return None
+        raise
+    return chunk_gdn2
 
 
 def grid():
@@ -77,12 +78,10 @@ def build_inputs(binding, dtype, device):
         "v": v,
         "g": g,
         "b": beta,
-        "w_gate": w,
+        "w": w,
         "scale": key_dim**-0.5,
         "initial_state": initial_state,
         "output_final_state": True,
-        "chunk_size": 64,
-        "disable_recompute": True,
     }
 
 
@@ -107,12 +106,10 @@ def config(binding, dtype):
             "v": tensor([b_size, seq_len, heads, value_dim]),
             "g": tensor([b_size, seq_len, heads, key_dim]),
             "b": tensor([b_size, seq_len, heads, key_dim]),
-            "w_gate": tensor([b_size, seq_len, heads, value_dim]),
+            "w": tensor([b_size, seq_len, heads, value_dim]),
             "initial_state": tensor([b_size, heads, key_dim, value_dim], torch.float32),
             "scale": {"scalar": key_dim**-0.5},
             "output_final_state": {"scalar": True},
-            "chunk_size": {"scalar": 64},
-            "disable_recompute": {"scalar": True},
         },
         "outputs": {
             "output": tensor([b_size, seq_len, heads, value_dim]),

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NVIDIA baselines for Parallax forward and decode pytest workloads."""
+"""FLA baselines for Parallax forward and decode pytest workloads."""
 
 from functools import lru_cache
 from importlib import import_module
@@ -40,13 +40,13 @@ DECODE_CASES = (
 
 
 @lru_cache(maxsize=1)
-def _load_cute_decode():
+def _load_fla_decode():
     try:
-        op = import_module("parallax.cute.parallax_decode").parallax_decode
+        op = import_module("fla.ops.parallax.decode").parallax_decode_one_step
     except Exception as exc:
-        return None, f"Parallax CuTe decode unavailable: {type(exc).__name__}: {exc}"
+        return None, f"FLA Parallax decode unavailable: {type(exc).__name__}: {exc}"
     if not callable(op):
-        return None, "Parallax CuTe decode unavailable: parallax_decode is not callable"
+        return None, "FLA Parallax decode unavailable: parallax_decode_one_step is not callable"
     return op, None
 
 
@@ -56,20 +56,23 @@ def native():
     except (ImportError, OSError):
         return None
 
-    def parallax_reference(q, r, k, v, scale, *, variant, window_size_left=-1, out=None):
+    def parallax_reference(q, r, k, v, scale, *, variant, window_size_left=-1):
         if variant == "prefill":
             return parallel_parallax_fwd(q, r, k, v, scale, None, None, window_size_left)
-        decode_op, reason = _load_cute_decode()
+        decode_op, reason = _load_fla_decode()
         if decode_op is None:
             raise RuntimeError(reason)
-        return decode_op(q, r, k, v, scale, window_size_left=window_size_left, out=out)
+        return decode_op(
+            q, r, k, v, scale,
+            window_size=None if window_size_left < 0 else window_size_left,
+        )
 
     return parallax_reference
 
 
 def unsupported_reason(binding, dtype):
     if binding["variant"] == "decode":
-        _, reason = _load_cute_decode()
+        _, reason = _load_fla_decode()
         return reason
     return None
 
@@ -117,8 +120,6 @@ def build_inputs(binding, dtype, device):
     kwargs = {
         "variant": binding["variant"], "window_size_left": -1,
     }
-    if binding["variant"] == "decode":
-        kwargs["out"] = torch.empty_like(q)
     return (q, r, k, v, d**-0.5), kwargs
 
 
@@ -163,9 +164,8 @@ def config(binding, dtype):
             "k": tensor(kv_shape), "v": tensor(kv_shape),
             "scale": {"scalar": d**-0.5},
             "window_size_left": {"scalar": -1},
-            **({"out": tensor(q_shape)} if variant == "decode" else {}),
         },
         "outputs": outputs,
-        "mutation": "out" if variant == "decode" else "none",
+        "mutation": "none",
         "graph": False,
     }

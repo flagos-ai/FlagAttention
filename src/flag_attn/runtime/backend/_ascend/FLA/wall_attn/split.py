@@ -31,10 +31,8 @@ causal FP16 scores. PV exponentiates the scores and normalizes the output.
 import torch
 import triton
 import triton.language as tl
-import triton.experimental.tle.language.raw as raw
 
 from .cumsum import gate_prefix_sum
-from .raw_exp_sum import exp_sum_op
 
 _RCP_LN2 = 1.4426950216
 _ROW_PAD = 128
@@ -239,14 +237,9 @@ def _wall_pv_kernel(
                 b_p = tl.exp2(b_s)
                 b_den16 += tl.dot(b_p, b_ones)
             else:
-                tl.static_assert(BS == 256 and BT % 16 == 0)
-                sums = tl.full((1, BT), 0, tl.float32)
-                scratch = tl.full((16, 256), 0, tl.float32)
-                b_p, sums, scratch = raw.call(
-                    exp_sum_op, [b_s, sums, scratch], output_indices=[0, 1, 2]
-                )
-                b_sum = tl.sum(sums, 0)
-                b_den += b_sum
+                prob = tl.exp2(b_s.to(tl.float32))
+                b_den += tl.sum(prob, 1)
+                b_p = prob.to(tl.float16)
             b_v = tl.load(v + (((bos + o_k) * H + i_h) * V)[:, None] + rv[None, :])
             b_o += tl.dot(b_p, b_v.to(b_p.dtype))
     else:
@@ -260,14 +253,9 @@ def _wall_pv_kernel(
                 b_p = tl.exp2(b_s.to(scores.dtype.element_ty))
                 b_den16 += tl.dot(b_p, b_ones)
             else:
-                tl.static_assert(BS == 256 and BT % 16 == 0)
-                sums = tl.full((1, BT), 0, tl.float32)
-                scratch = tl.full((16, 256), 0, tl.float32)
-                b_p, sums, scratch = raw.call(
-                    exp_sum_op, [b_s, sums, scratch], output_indices=[0, 1, 2]
-                )
-                b_sum = tl.sum(sums, 0)
-                b_den += b_sum
+                prob = tl.exp2(b_s.to(tl.float32))
+                b_den += tl.sum(prob, 1)
+                b_p = prob.to(tl.float16)
             b_v = tl.load(v + (((bos + o_k) * H + i_h) * V)[:, None] + rv[None, :],
                           mask=msk_s[:, None] & msk_v[None, :], other=0.0)
             b_o += tl.dot(b_p, b_v.to(b_p.dtype))

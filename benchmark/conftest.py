@@ -56,4 +56,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "op_timeout(seconds): specify timeout in seconds for this operator benchmark",
+    )
     configure_base_data(_load_base_data(config.getoption("--base-data")))

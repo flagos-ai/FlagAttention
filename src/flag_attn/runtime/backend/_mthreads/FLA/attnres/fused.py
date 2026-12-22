@@ -21,13 +21,13 @@ import triton
 import triton.language as tl
 
 
-@triton.autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps, num_stages in ((8, 1), (8, 2), (8, 3))
-    ],
-    key=["L", "D", "N_BUCKET", "HAS_ONORM", "RETURN_WEIGHTS"],
-)
+@triton.jit
+def _row_sum(x, BD: tl.constexpr):
+    # Reduce adjacent elements locally before the cross-warp reduction.
+    partials = tl.sum(tl.reshape(x, (BD // 8, 8)), axis=1)
+    return tl.sum(partials, axis=0)
+
+
 @triton.jit
 def _fused_attnres_fwd_kernel(
     query,
@@ -37,62 +37,55 @@ def _fused_attnres_fwd_kernel(
     output,
     logit,
     lse,
-    N,
-    L: tl.constexpr,
-    D: tl.constexpr,
-    N_BUCKET: tl.constexpr,
+    SHAPE: tl.constexpr,
     eps: tl.constexpr,
     scale: tl.constexpr,
-    BL: tl.constexpr,
-    BD: tl.constexpr,
-    HAS_ONORM: tl.constexpr,
-    RETURN_WEIGHTS: tl.constexpr,
 ):
+    L: tl.constexpr = SHAPE[0]
+    D: tl.constexpr = SHAPE[1]
+    BD: tl.constexpr = SHAPE[2]
+    HAS_ONORM: tl.constexpr = output_rms_weight is not None
+    RETURN_WEIGHTS: tl.constexpr = logit is not None
+    N = tl.num_programs(0).to(tl.int64)
     row = tl.program_id(0).to(tl.int64)
-    offsets_d = tl.max_contiguous(tl.multiple_of(tl.arange(0, BD), BD), BD)
+    offsets_d = tl.arange(0, BD)
     mask_d = offsets_d < D
 
     query_values = tl.load(query + offsets_d, mask=mask_d, other=0.0).to(tl.float32)
     weight_values = tl.load(rms_weight + offsets_d, mask=mask_d, other=0.0).to(tl.float32)
     query_weight = query_values * weight_values
 
-    # At most 16 source scores: normalize once before mixing the residuals.
-    offsets_l = tl.arange(0, BL)
-    source_score = tl.full([BL], -float("inf"), dtype=tl.float32)
-    for source in tl.static_range(L):
-        residual_values = tl.load(residuals[source] + row * D + offsets_d, mask=mask_d, other=0.0).to(tl.float32)
-        rstd = tl.rsqrt(tl.sum(residual_values * residual_values, axis=0) / D + eps)
-        source_logit = tl.sum(residual_values * query_weight, axis=0) * rstd
-        source_score = tl.where(offsets_l == source, source_logit * scale, source_score)
+    output_values = tl.zeros([BD], dtype=tl.float32)
+    maximum = -float("inf")
+    denominator = 0.0
+    # Unroll only pointer selection so just one residual vector stays live at a time.
+    for source in range(L):
+        ptr = residuals[0]
+        for i in tl.static_range(1, L):
+            ptr = tl.where(source == i, residuals[i], ptr)
+        residual_values = tl.load(ptr + row * D + offsets_d, mask=mask_d, other=0.0).to(tl.float32)
+        rstd = tl.rsqrt(_row_sum(residual_values * residual_values, BD) / D + eps)
+        source_logit = _row_sum(residual_values * query_weight, BD) * rstd
         if RETURN_WEIGHTS:
             tl.store(logit + source * N + row, source_logit)
 
-    maximum = tl.max(source_score, axis=0)
-    probability = tl.exp(source_score - maximum)
-    denominator = tl.sum(probability, axis=0)
-    probability /= denominator
-    output_values = tl.zeros([BD], dtype=tl.float32)
-    for source in tl.static_range(L):
-        source_probability = tl.sum(tl.where(offsets_l == source, probability, 0.0), axis=0)
-        # Reread real input instead of keeping all source vectors live.
-        residual_values = tl.load(
-            residuals[source] + row * D + offsets_d, mask=mask_d, other=0.0, volatile=True
-        ).to(tl.float32)
-        output_values += source_probability * residual_values
+        score = source_logit * scale
+        new_maximum = tl.maximum(maximum, score)
+        rescale = tl.exp(maximum - new_maximum)
+        weight = tl.exp(score - new_maximum)
+        denominator = denominator * rescale + weight
+        output_values = output_values * rescale + weight * residual_values
+        maximum = new_maximum
+    output_values /= denominator
 
     if HAS_ONORM:
-        output_rstd = tl.rsqrt(tl.sum(tl.where(mask_d, output_values * output_values, 0.0), axis=0) / D + eps)
+        output_rstd = tl.rsqrt(_row_sum(output_values * output_values, BD) / D + eps)
         output_weight = tl.load(output_rms_weight + offsets_d, mask=mask_d, other=0.0).to(tl.float32)
         output_values *= output_rstd * output_weight
 
     tl.store(output + row * D + offsets_d, output_values.to(output.dtype.element_ty), mask=mask_d)
     if RETURN_WEIGHTS:
         tl.store(lse + row, maximum + tl.log(denominator))
-
-
-def _padded_residual_tuple(residuals: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
-    padded_length = max(8, triton.next_power_of_2(len(residuals)))
-    return tuple(residuals) + (residuals[0],) * (padded_length - len(residuals))
 
 
 def _validate_inputs(
@@ -151,10 +144,8 @@ def fused_attnres(
     """Apply forward-only Attention Residuals aggregation.
 
     Each residual source is RMS-normalized for scoring against ``query``. A
-    softmax over the source/depth axis then mixes the original residuals. The
-    MUSA implementation computes all source scores before softmax, then
-    rereads residuals for the weighted sum. ``output_rms_weight``
-    optionally fuses the RMSNorm required by the following sublayer.
+    running softmax mixes the original residuals in a single pass.
+    ``output_rms_weight`` optionally fuses the RMSNorm for the following sublayer.
 
     This API is intended for inference and does not provide an autograd formula.
     It is optimized for Kimi K3 shapes (``hidden_size=7168``, up to 9 sources),
@@ -164,11 +155,10 @@ def fused_attnres(
 
     output_shape = residuals[0].shape
     hidden_size = output_shape[-1]
-    flat_residuals = tuple(residual.reshape(-1, hidden_size).contiguous() for residual in residuals)
-    num_rows = flat_residuals[0].shape[0]
-    padded_residuals = _padded_residual_tuple(flat_residuals)
+    contiguous_residuals = tuple(residual.contiguous() for residual in residuals)
+    num_rows = contiguous_residuals[0].numel() // hidden_size
 
-    output = torch.empty_like(flat_residuals[0])
+    output = torch.empty_like(contiguous_residuals[0])
     if return_weights:
         logit = torch.empty((len(residuals), num_rows), device=output.device, dtype=torch.float32)
         lse = torch.empty((num_rows,), device=output.device, dtype=torch.float32)
@@ -177,30 +167,24 @@ def fused_attnres(
 
     if num_rows == 0:
         if return_weights:
-            return output.view(output_shape), logit.view(len(residuals), *output_shape[:-1])
-        return output.view(output_shape)
+            return output, logit.view(len(residuals), *output_shape[:-1])
+        return output
 
     _fused_attnres_fwd_kernel[(num_rows,)](
-        query=query.reshape(-1).contiguous(),
-        residuals=padded_residuals,
-        rms_weight=rms_weight.reshape(-1).contiguous(),
-        output_rms_weight=None if output_rms_weight is None else output_rms_weight.reshape(-1).contiguous(),
+        query=query.contiguous(),
+        residuals=contiguous_residuals,
+        rms_weight=rms_weight.contiguous(),
+        output_rms_weight=None if output_rms_weight is None else output_rms_weight.contiguous(),
         output=output,
         logit=logit,
         lse=lse,
-        N=num_rows,
-        L=len(residuals),
-        D=hidden_size,
-        N_BUCKET=0 if num_rows <= 128 else (1 if num_rows <= 1024 else 2),
+        SHAPE=(len(residuals), hidden_size, max(8, triton.next_power_of_2(hidden_size))),
         eps=rms_eps,
         scale=scale,
-        BD=triton.next_power_of_2(hidden_size),
-        HAS_ONORM=output_rms_weight is not None,
-        RETURN_WEIGHTS=return_weights,
-        BL=triton.next_power_of_2(len(residuals)),
+        num_warps=8,
+        num_stages=1,
     )
 
-    output = output.view(output_shape)
     if return_weights:
         probability = (logit * scale - lse[None, :]).exp()
         return output, probability.view(len(residuals), *output_shape[:-1])

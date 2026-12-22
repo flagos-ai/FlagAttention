@@ -20,16 +20,13 @@ import pytest
 import torch
 
 import flag_attn
-from baseline.chunk_gdn2 import SHAPES
+from baseline.chunk_gdn2 import BASELINE_NAME, SHAPES, native
 from flag_attn.testing import backend as test_backend
 
 try:
     from benchmark.recording import BenchmarkRecorder
 except ModuleNotFoundError:
     from recording import BenchmarkRecorder
-
-if test_backend.is_nvidia():
-    from flag_attn.gdn2.native.chunk_fwd import chunk_gdn2_fwd
 
 
 def _parse_shape(value: str) -> tuple[int, int, int, int, int]:
@@ -55,27 +52,9 @@ def _make_inputs(shape: tuple[int, int, int, int, int], dtype: torch.dtype):
 
 
 @torch.inference_mode()
-def _native_forward(inputs):
+def _forward(op, inputs):
     q, k, v, g, b, w, initial_state = inputs
-    return chunk_gdn2_fwd(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        b=b,
-        w_gate=w,
-        scale=q.shape[-1] ** -0.5,
-        initial_state=initial_state,
-        output_final_state=True,
-        chunk_size=64,
-        disable_recompute=True,
-    )[:2]
-
-
-@torch.inference_mode()
-def _public_forward(inputs):
-    q, k, v, g, b, w, initial_state = inputs
-    return flag_attn.chunk_gdn2(
+    return op(
         q,
         k,
         v,
@@ -86,6 +65,14 @@ def _public_forward(inputs):
         initial_state=initial_state,
         output_final_state=True,
     )
+
+
+def _check_outputs(actual, expected, shape):
+    for name, result, reference in zip(("output", "final_state"), actual, expected, strict=True):
+        assert result.shape == reference.shape, (shape, name, result.shape, reference.shape)
+        reference = reference.float()
+        error = (result.float() - reference).norm() / reference.norm().clamp_min(1e-8)
+        assert error.item() < 0.01, f"{shape} {name}: relative RMS error {error.item():.4g}"
 
 
 def run_benchmark(
@@ -102,10 +89,10 @@ def run_benchmark(
 
     if not test_backend.supports_operator("chunk_gdn2"):
         raise RuntimeError("GDN2 benchmark requires an available accelerator")
-    # Baseline availability is independent of the NVIDIA TLE fast path. The
-    # public API owns vendor dispatch and may fall back to generic Triton.
-    compare_native = test_backend.is_nvidia()
-    baseline_name = "FlagAttention native Triton" if compare_native else None
+    reference = native() if test_backend.is_nvidia() else None
+    baseline_name = BASELINE_NAME if reference is not None else None
+    if test_backend.is_nvidia() and reference is None:
+        print("FLA GDN2 baseline unavailable. Install the nvidia extra to compare.")
     dtype = getattr(torch, args.dtype)
     shapes = args.shape or SHAPES
     print(f"GPU: {test_backend.get_device_name()} | dtype: {args.dtype}")
@@ -122,15 +109,16 @@ def run_benchmark(
     for shape in shapes:
         torch.manual_seed(42)
         inputs = _make_inputs(shape, dtype)
-        if compare_native:
-            _native_forward(inputs)
-        _public_forward(inputs)
+        if reference is not None:
+            _check_outputs(_forward(flag_attn.chunk_gdn2, inputs), _forward(reference, inputs), shape)
+        else:
+            _forward(flag_attn.chunk_gdn2, inputs)
         test_backend.device_fn.synchronize()
         native_ms = test_backend.do_bench(
-            lambda: _native_forward(inputs), warmup=args.warmup, rep=args.rep
-        ) if compare_native else None
+            lambda: _forward(reference, inputs), warmup=args.warmup, rep=args.rep
+        ) if reference is not None else None
         public_ms = test_backend.do_bench(
-            lambda: _public_forward(inputs), warmup=args.warmup, rep=args.rep
+            lambda: _forward(flag_attn.chunk_gdn2, inputs), warmup=args.warmup, rep=args.rep
         )
         shape_text = ",".join(str(item) for item in shape)
         baseline_text = "N/A" if native_ms is None else f"{native_ms:.4f}"

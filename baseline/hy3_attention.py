@@ -38,12 +38,25 @@ _NATIVE_APIS = {
 
 @lru_cache(maxsize=3)
 def _load_benchmark(stem):
-    path = Path(__file__).resolve().parents[1] / "benchmark" / f"{stem}.py"
+    root = Path(__file__).resolve().parents[1]
+    benchmark_dir = root / "benchmark"
+    path = benchmark_dir / f"{stem}.py"
     name = f"_flag_attn_baseline_{stem}"
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+
+    # File-based loading bypasses normal script paths. Decode scripts also
+    # prepend src themselves, so restore the full search path after loading.
+    original_path = sys.path.copy()
+    try:
+        sys.path[:0] = [str(root), str(root / "src"), str(benchmark_dir)]
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
+    finally:
+        sys.path[:] = original_path
     return module
 
 
