@@ -47,6 +47,8 @@ _OPERATOR_EXPORTS = {
     "chunk_gdn2": (".gdn2.chunk", "chunk_gdn2"),
     "chunk_gka": (".gka.chunk", "chunk_gka"),
     "fused_recurrent_gka": (".gka.fused_recurrent", "fused_recurrent_gka"),
+    "chunk_mesa_net": (".mesa_net.chunk", "chunk_mesa_net"),
+    "mesa_net_decoding_one_step": (".mesa_net.decoding_one_step", "mesa_net_decoding_one_step"),
     "minimax_m3_index_topk": (".minimax_sparse_attention.index_topk", "minimax_m3_index_topk"),
     "minimax_m3_index_score": (".minimax_sparse_attention.index_topk", "minimax_m3_index_score"),
     "minimax_m3_index_decode_score": (".minimax_sparse_attention.index_topk", "minimax_m3_index_decode_score"),

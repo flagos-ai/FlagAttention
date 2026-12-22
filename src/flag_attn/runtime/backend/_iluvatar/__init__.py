@@ -19,6 +19,7 @@ import importlib
 _OPERATOR_EXPORTS = {
     "chunk_gka": (".gka.chunk", "chunk_gka"),
     "fused_recurrent_gka": (".gka.fused_recurrent", "fused_recurrent_gka"),
+    "mesa_net_decoding_one_step": (".mesa_net.decoding_one_step", "mesa_net_decoding_one_step"),
 }
 
 
