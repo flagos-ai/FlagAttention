@@ -407,7 +407,6 @@ def report_performance_results():
     _print_performance_table()
 
 
-@pytest.mark.hy3_attention
 @pytest.mark.skipif(not test_backend.is_available(), reason="requires an available accelerator")
 @pytest.mark.parametrize("mtp", BENCH_MTP, ids=lambda value: f"mtp{value}")
 @pytest.mark.parametrize("quant_type", BENCH_QUANT_TYPES)

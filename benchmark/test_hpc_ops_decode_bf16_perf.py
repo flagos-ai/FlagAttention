@@ -337,10 +337,21 @@ def report_performance_results():
 
 
 @pytest.mark.skipif(not test_backend.is_available(), reason="requires an available accelerator")
-@pytest.mark.parametrize("mtp", BENCH_MTP, ids=lambda value: f"mtp{value}")
-@pytest.mark.parametrize("case", BENCH_CASES)
-@pytest.mark.hy3_attention
-@pytest.mark.parametrize("method", BENCH_METHODS)
+@pytest.mark.parametrize(
+    "method,case,mtp",
+    [
+        pytest.param(
+            method,
+            case,
+            mtp,
+            id=f"{method}-{case}-mtp{mtp}",
+            marks=pytest.mark.hy3_attention if method == "dynamic" and mtp == 1 else (),
+        )
+        for method in BENCH_METHODS
+        for case in BENCH_CASES
+        for mtp in BENCH_MTP
+    ],
+)
 @pytest.mark.parametrize("layout", BENCH_LAYOUTS)
 def test_attention_decode_bf16_perf(hpc_baseline, mtp, case, method, layout, record_property):
     variant = f"bf16_{method}"
