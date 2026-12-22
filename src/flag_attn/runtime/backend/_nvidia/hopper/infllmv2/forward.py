@@ -16,6 +16,11 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 from flag_attn.infllmv2 import forward as generic
 from flag_attn.infllmv2 import operator
 from flag_attn.runtime import torch_device_fn
+from flag_attn.runtime.backend._nvidia.infllmv2 import (
+    _max_sequence_length,
+    _select_blocks_triton,
+    _stage1_triton,
+)
 
 
 def _descriptor_allocator(size: int, align: int, stream: Optional[int]):
@@ -189,37 +194,7 @@ def stage1(
         and k1.shape[0] > 0 and k2.shape[0] > 0
     ):
         return stage1_tle_hopper(*args, max_k1=max_k1)
-    if max_k1 is None:
-        return generic.stage1(*args)
-
-    # The packed pipeline already validated the inputs and computed the exact K1 width.
-    total_q, hq, dim = q.shape
-    hkv = k1.shape[1]
-    group = hq // hkv
-    out = q.new_zeros((hkv, total_q, max_k1))
-    if max_k1 == 0:
-        return out
-    batch = cu_seqlens_q.numel() - 1
-    kernel = generic._stage1_kernel
-    options = {}
-    if max_seqlen_q < 1024:
-        # Match the generic single-query tile for decode and short chunks.
-        kernel = kernel.fn
-        options = dict(block_q=1, block_n=128, num_warps=4, num_stages=2)
-
-    def grid(meta):
-        return (triton.cdiv(max_seqlen_q, meta["block_q"]), hkv, batch)
-
-    kernel[grid](
-        q, k1, k2, out, cu_seqlens_q, cu_seqlens_k1, cu_seqlens_k2, cu_seqlens_k,
-        hq=hq, hkv=hkv, group=group, d=dim, total_q=total_q, max_k1=max_k1,
-        scale=dim**-0.5 if softmax_scale is None else softmax_scale,
-        k1_stride=k1_stride, k2_stride=k2_stride, causal=causal,
-        tune_key=triton.next_power_of_2(max_seqlen_q),
-        block_g=max(16, triton.next_power_of_2(group)), block_d=triton.next_power_of_2(dim),
-        **options,
-    )
-    return out
+    return _stage1_triton(*args, max_k1=max_k1)
 
 
 def stage1_tle_hopper(
@@ -251,7 +226,7 @@ def stage1_tle_hopper(
     if group != 16 or d not in (64, 128) or max_seqlen_q < 1024:
         raise ValueError("the TLE Stage1 path requires group=16, D in {64,128} and Q>=1024")
     if max_k1 is None:
-        max_k1 = int(torch.max(cu_seqlens_k1[1:] - cu_seqlens_k1[:-1]).item())
+        max_k1 = _max_sequence_length(cu_seqlens_k1)
     out = torch.zeros((hkv, total_q, max_k1), dtype=q.dtype, device=q.device)
     if max_k1 == 0:
         return out
@@ -386,32 +361,31 @@ def select_blocks(
     topk: int,
     block_size: int = 64,
     cu_seqlens_k: torch.Tensor | None = None,
+    *,
+    max_q: int | None = None,
 ) -> torch.Tensor:
     """Use radix TopK only for wide BF16 scores with a long individual query."""
     hkv, total_q, max_blocks = block_score.shape
+    cu_seqlens_k = cu_seqlens_q if cu_seqlens_k is None else cu_seqlens_k
+    args = (block_score, cu_seqlens_q, topk, block_size, cu_seqlens_k)
     if not (
         total_q >= 1024 and 256 < max_blocks <= 4096 and topk <= 64
         and block_score.dtype == torch.bfloat16
     ):
-        return generic.select_blocks(block_score, cu_seqlens_q, topk, block_size, cu_seqlens_k)
+        return _select_blocks_triton(*args, max_q=max_q)
     if topk <= 0 or topk & (topk - 1):
         raise ValueError("TopK must be a power of two no greater than 2048")
-    cu_seqlens_k = cu_seqlens_q if cu_seqlens_k is None else cu_seqlens_k
     tensors = (block_score, cu_seqlens_q, cu_seqlens_k)
     if not all(t.is_cuda and t.is_contiguous() for t in tensors):
         raise ValueError("Hopper TopK requires contiguous CUDA tensors")
-    max_q = int((cu_seqlens_q[1:] - cu_seqlens_q[:-1]).max().item())
+    # Total packed length alone cannot decide whether a sequence reaches 1024.
+    if max_q is None:
+        max_q = _max_sequence_length(cu_seqlens_q)
+    if max_q < 1024:
+        return _select_blocks_triton(*args, max_q=max_q)
     grid = (max_q, hkv, cu_seqlens_q.numel() - 1)
     out = torch.full((hkv, total_q, topk), -1, dtype=torch.int32, device=block_score.device)
-    # A packed batch can exceed 1024 tokens even when each sequence is short.
     tile = triton.next_power_of_2(min(max_blocks, 1024))
-    if max_q < 1024:
-        generic._select_blocks_streaming_kernel[grid](
-            block_score, out, cu_seqlens_q, cu_seqlens_k, total_q, max_blocks,
-            hkv=hkv, block_size=block_size, topk=topk, block_b=tile,
-            num_warps=8, num_stages=2,
-        )
-        return out
     _select_blocks_tle_radix_kernel[grid](
         block_score, out, cu_seqlens_q, cu_seqlens_k, total_q, max_blocks,
         hkv=hkv, block_size=block_size, topk=topk, block_k=tile,
@@ -674,7 +648,7 @@ def _dense_attention(q, k, v, cu_q, cu_k, max_seqlen_q, softmax_scale):
 
 
 @triton.jit
-def _compression_offsets_kernel(cu_k, offsets, batch, window, stride, tile: tl.constexpr):
+def _compression_offsets_kernel(cu_k, offsets, decode_cu_q, batch, window, stride, tile: tl.constexpr):
     """Append the maximum count so allocation and grid sizing share one host read."""
     i = tl.arange(0, tile)
     start = tl.load(cu_k + i, i < batch, 0)
@@ -683,13 +657,16 @@ def _compression_offsets_kernel(cu_k, offsets, batch, window, stride, tile: tl.c
     tl.store(offsets, 0)
     tl.store(offsets + i + 1, tl.cumsum(counts, 0), i < batch)
     tl.store(offsets + batch + 1, tl.max(counts, 0))
+    if decode_cu_q is not None:
+        tl.store(decode_cu_q, 0)
+        tl.store(decode_cu_q + i + 1, i + 1, i < batch)
 
 
-def _compress_keys(k, cu_k, window, stride):
+def _compress_keys(k, cu_k, window, stride, *, decode_cu_q=None):
     batch = cu_k.numel() - 1
     offsets = cu_k.new_empty(batch + 2)
     _compression_offsets_kernel[(1,)](
-        cu_k, offsets, batch, window, stride, triton.next_power_of_2(batch),
+        cu_k, offsets, decode_cu_q, batch, window, stride, triton.next_power_of_2(batch),
     )
     total, longest = offsets[-2:].tolist()
     cu_out = offsets[:-1]
@@ -703,20 +680,8 @@ def _compress_keys(k, cu_k, window, stride):
     return out, cu_out, longest
 
 
-def infllmv2_decode(q, k_cache, v_cache, cu_seqlens_k, max_seqlen_k, *, config, softmax_scale=None):
-    """Decode is a packed suffix with one query per sequence."""
-    batch = cu_seqlens_k.numel() - 1
-    if q.ndim != 3 or q.shape[0] != batch:
-        raise ValueError("decode q must have [batch, Hq, D] layout")
-    cu_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
-    return infllmv2_attention(
-        q, k_cache, v_cache, cu_q, cu_seqlens_k, 1, max_seqlen_k,
-        config=config, softmax_scale=softmax_scale,
-    )
-
-
 def infllmv2_attention(
-    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, *, config, softmax_scale=None,
+    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, *, config, softmax_scale=None, _decode=False,
 ):
     """Run packed dense or sparse attention for Hopper prefill and decode."""
     config.validate()
@@ -727,7 +692,9 @@ def infllmv2_attention(
         if max_seqlen_k < config.dense_len:
             return _dense_attention(q, k, v, cu_q, cu_k, max_seqlen_q, softmax_scale)
         with torch.no_grad():
-            k1, cu_k1, max_k1 = _compress_keys(k, cu_k, config.k1_kernel_size, config.k1_stride)
+            k1, cu_k1, max_k1 = _compress_keys(
+                k, cu_k, config.k1_kernel_size, config.k1_stride, decode_cu_q=cu_q if _decode else None,
+            )
             k2, cu_k2, _ = _compress_keys(k, cu_k, config.k2_kernel_size, config.k2_stride)
             scores = stage1(
                 q, k1, k2, cu_q, cu_k1, cu_k2, max_seqlen_q, config.k1_stride, config.k2_stride,
@@ -737,7 +704,9 @@ def infllmv2_attention(
                 scores, cu_q, cu_k1, max_seqlen_q, config.k1_kernel_size, config.k1_stride, config.block_size,
                 config.init_blocks, config.local_blocks, cu_k, max_seqlen_k, _valid_only=True,
             )
-            selected = select_blocks(blocks, cu_q, config.topk, config.block_size, cu_k)
+            selected = select_blocks(
+                blocks, cu_q, config.topk, config.block_size, cu_k, max_q=1 if _decode else None,
+            )
         return sparse_attention(
             q, k, v, selected, cu_q, cu_k, max_seqlen_q, config.block_size, softmax_scale, config.causal,
         )
