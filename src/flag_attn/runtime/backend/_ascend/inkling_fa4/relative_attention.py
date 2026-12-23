@@ -8,6 +8,64 @@ import triton.language as tl
 
 
 @triton.jit
+def _rel_attn_paged_contig_causal128_kernel(
+    q_ptr, k_ptr, v_ptr, rel_ptr, out_ptr, block_table_ptr,
+    cache_seqlens_ptr, cu_seqlens_q_ptr,
+    SOFTMAX_SCALE: tl.constexpr,
+    NUM_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    REL_EXTENT: tl.constexpr, PAGES: tl.constexpr,
+    INTERLEAVE_M: tl.constexpr = False,
+    NUM_Q_BLOCKS: tl.constexpr = 0,
+    ACC_IN_DOT: tl.constexpr = False,
+    Q_PRE_SCALE: tl.constexpr = False,
+):
+    _rel_attn_paged_contig_kernel(
+        q_ptr, k_ptr, v_ptr, rel_ptr, out_ptr, block_table_ptr,
+        cache_seqlens_ptr, cu_seqlens_q_ptr,
+        NUM_HEADS, NUM_KV_HEADS, 128, 128, BLOCK_M, BLOCK_N, 128,
+        REL_EXTENT, 16, PAGES, SOFTMAX_SCALE, True,
+        True, False, 0, False, 0, INTERLEAVE_M, NUM_Q_BLOCKS, ACC_IN_DOT, Q_PRE_SCALE,
+    )
+
+
+@triton.jit
+def _rel_attn_paged_contig_kernel(
+    q_ptr, k_ptr, v_ptr, rel_ptr, out_ptr, block_table_ptr,
+    cache_seqlens_ptr, cu_seqlens_q_ptr,
+    NUM_HEADS: tl.constexpr, NUM_KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr, VALUE_HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
+    REL_EXTENT: tl.constexpr, BLOCK_SIZE: tl.constexpr, PAGES: tl.constexpr,
+    SOFTMAX_SCALE: tl.constexpr, BIAS_ALL_IN_RANGE: tl.constexpr,
+    CAUSAL: tl.constexpr, HAS_LEFT: tl.constexpr, WINDOW_LEFT: tl.constexpr,
+    HAS_RIGHT: tl.constexpr, WINDOW_RIGHT: tl.constexpr,
+    INTERLEAVE_M: tl.constexpr = False,
+    NUM_Q_BLOCKS: tl.constexpr = 0,
+    ACC_IN_DOT: tl.constexpr = False,
+    Q_PRE_SCALE: tl.constexpr = False,
+):
+    _rel_attn_paged_kernel(
+        q_ptr, k_ptr, v_ptr, rel_ptr, out_ptr, out_ptr, out_ptr,
+        block_table_ptr, cache_seqlens_ptr, cu_seqlens_q_ptr,
+        NUM_HEADS * HEAD_DIM, HEAD_DIM, 1,
+        BLOCK_SIZE * NUM_KV_HEADS * HEAD_DIM,
+        NUM_KV_HEADS * HEAD_DIM, HEAD_DIM, 1,
+        BLOCK_SIZE * NUM_KV_HEADS * VALUE_HEAD_DIM,
+        NUM_KV_HEADS * VALUE_HEAD_DIM, VALUE_HEAD_DIM, 1,
+        NUM_HEADS * REL_EXTENT, REL_EXTENT, 1,
+        NUM_HEADS * VALUE_HEAD_DIM, VALUE_HEAD_DIM, 1,
+        0, 0, 0, 0, 0, 0,
+        PAGES, 1, SOFTMAX_SCALE,
+        NUM_HEADS, NUM_HEADS // NUM_KV_HEADS, BIAS_ALL_IN_RANGE,
+        HEAD_DIM, VALUE_HEAD_DIM, BLOCK_M, BLOCK_N, BLOCK_D,
+        REL_EXTENT, BLOCK_SIZE, CAUSAL, HAS_LEFT, WINDOW_LEFT,
+        HAS_RIGHT, WINDOW_RIGHT, 1, False, False, INTERLEAVE_M, NUM_Q_BLOCKS,
+        ACC_IN_DOT, Q_PRE_SCALE,
+    )
+
+
+@triton.jit
 def _rel_attn_paged_kernel(
     q_ptr,
     k_ptr,
@@ -63,10 +121,21 @@ def _rel_attn_paged_kernel(
     num_splits,
     SPLIT_KV: tl.constexpr,
     PAGE_LOAD: tl.constexpr = False,
+    INTERLEAVE_M: tl.constexpr = False,
+    NUM_Q_BLOCKS: tl.constexpr = 0,
+    ACC_IN_DOT: tl.constexpr = False,
+    Q_PRE_SCALE: tl.constexpr = False,
 ):
     """Process one query tile and head over a clipped KV split."""
     pid_m = tl.program_id(0)
     pid_sh = tl.program_id(1)
+    if INTERLEAVE_M:
+        # For one sequence, issue every head for each query tile and start
+        # with the longest causal tiles. The mapping is a permutation of the
+        # original grid for any query tile count.
+        linear = tl.program_id(0) + NUM_Q_BLOCKS * tl.program_id(1)
+        pid_m = NUM_Q_BLOCKS - 1 - linear // NUM_HEADS
+        pid_sh = linear % NUM_HEADS
     pid_split = tl.program_id(2)
     seq = pid_sh // NUM_HEADS
     head = pid_sh - seq * NUM_HEADS
@@ -97,6 +166,9 @@ def _rel_attn_paged_kernel(
         mask=row_valid[:, None] & mask_d[None, :],
         other=0.0,
     )
+    if Q_PRE_SCALE:
+        tl.static_assert(BLOCK_M > 1)
+        q_tile = (q_tile.to(tl.float32) * softmax_scale).to(q_tile.dtype)
 
     if SPLIT_KV:
         per_split = (k_len + num_splits - 1) // num_splits
@@ -182,7 +254,10 @@ def _rel_attn_paged_kernel(
                     q_vec = tl.sum(q_tile.to(tl.float32), axis=0)
                     scores = tl.sum(k_tile.to(tl.float32) * q_vec[None, :], axis=1)[None, :] * softmax_scale
                 else:
-                    scores = tl.dot(q_tile, tl.trans(k_tile)).to(tl.float32) * softmax_scale
+                    if Q_PRE_SCALE:
+                        scores = tl.dot(q_tile, tl.trans(k_tile)).to(tl.float32)
+                    else:
+                        scores = tl.dot(q_tile, tl.trans(k_tile)).to(tl.float32) * softmax_scale
 
             # Start each bias row at the relative index of the tile's first key.
             bias_start = q_pos - ((iter_hi - 1) - j0)
@@ -226,7 +301,9 @@ def _rel_attn_paged_kernel(
             if CAUSAL and (not BIAS_ALL_IN_RANGE or (BLOCK_M > 1 and phase == 0)):
                 keep = keep & (n[None, :] <= q_pos[:, None])
             if HAS_LEFT:
-                keep = keep & (n[None, :] >= q_pos[:, None] - WINDOW_LEFT)
+                # Only tiles overlapping [kv_lo, kv_lo + BLOCK_M) can have keys < q_pos - WINDOW_LEFT.
+                if (j0 + BLOCK_N > kv_span - BLOCK_M) or (not BIAS_ALL_IN_RANGE):
+                    keep = keep & (n[None, :] >= q_pos[:, None] - WINDOW_LEFT)
             if HAS_RIGHT:
                 keep = keep & (n[None, :] <= q_pos[:, None] + WINDOW_RIGHT)
             scores = tl.where(keep, scores, -float("inf"))
@@ -265,9 +342,16 @@ def _rel_attn_paged_kernel(
                 weighted_v = tl.trans(probabilities) * v_tile.to(tl.float32)
                 acc = acc * alpha[:, None] + tl.sum(weighted_v, axis=0)[None, :]
             else:
-                acc = acc * alpha[:, None] + tl.dot(
-                    probabilities.to(v_tile.dtype), v_tile, out_dtype=tl.float32
-                )
+                if ACC_IN_DOT:
+                    # Keep the rescaled running output in the Cube accumulator.
+                    acc = tl.dot(
+                        probabilities.to(v_tile.dtype), v_tile,
+                        acc * alpha[:, None], out_dtype=tl.float32,
+                    )
+                else:
+                    acc = acc * alpha[:, None] + tl.dot(
+                        probabilities.to(v_tile.dtype), v_tile, out_dtype=tl.float32
+                    )
             m_i = m_new
 
     if SPLIT_KV:
