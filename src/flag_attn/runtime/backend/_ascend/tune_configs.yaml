@@ -50,3 +50,44 @@ gka_fused_recurrent_simple_gla_fwd_kernel:
   - META: {}
     num_warps: 4
     num_stages: 1
+
+mesa_net_chunk_fwd_kernel_h:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+
+mesa_net_chunk_bwd_kernel_dh:
+  - META: {BK: 64, BV: 64}
+    num_warps: 4
+    num_stages: 1
+
+mesa_net_l2norm_row_kernel:
+  - META: {}
+    num_warps: 4
+
+mesa_net_l2norm_bwd_row_kernel:
+  - META: {}
+    num_warps: 4
+
+mesa_net_l2norm_fwd_kernel:
+  - META: {BT: 64}
+    num_warps: 4
+
+mesa_net_l2norm_bwd_kernel:
+  - META: {BT: 64}
+    num_warps: 4
+
+mesa_net_h_kv_bwd_intra_kernel_dkv:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+
+mesa_net_h_kv_bwd_intra_kernel_dq:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+
+mesa_net_h_kk_bwd_intra_kernel:
+  - META: {}
+    num_warps: 4
+    num_stages: 1

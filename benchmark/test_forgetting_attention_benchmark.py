@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compare the selected Forgetting Attention backend with ACP using device events."""
+"""Compare the selected Forgetting Attention backend with ACP using backend timing."""
 from __future__ import annotations
 
 import math
@@ -20,24 +20,59 @@ import statistics
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 try:
     from benchmark.recording import benchmark_metric, record_benchmark_result
 except ModuleNotFoundError:  # Execution from the benchmark directory.
     from recording import benchmark_metric, record_benchmark_result
 
-from baseline.parallel_forgetting_attn import CASES as BENCHMARK_CASES
 from flag_attn.testing import backend as test_backend
 from flag_attn.testing.forgetting import (
     ForgettingCase,
-    assert_bitwise,
-    call_official,
     call_optimized,
     case_id,
     make_inputs,
 )
 
-DEFAULT_CASES = [ForgettingCase(*row) for row in BENCHMARK_CASES]
+DEFAULT_CASES = [
+    ForgettingCase(*row) for row in (
+        ("S001", 1, 63, 63, 1, 1, 64, "float16", 1.0),
+        ("S003", 3, 1024, 1024, 8, 2, 60, "float16", 0.1),
+        ("S011", 4, 4096, 4096, 32, 32, 64, "bfloat16", 1.3),
+        ("S024", 4, 4096, 4096, 32, 32, 128, "bfloat16", 1.3),
+        ("S031", 2, 1, 1, 8, 8, 64, "bfloat16", 1.3),
+        ("S034", 2, 65, 65, 8, 8, 64, "bfloat16", 1.3),
+        ("S064", 4, 1020, 2098, 2, 2, 64, "bfloat16", 1.3),
+    )
+]
+
+
+def official_native():
+    """Load the author implementation and adapt benchmark inputs to its API."""
+    if not test_backend.is_nvidia():
+        return None
+    try:
+        from forgetting_transformer import forgetting_attention
+    except (ImportError, OSError, RuntimeError):
+        return None
+
+    def official_acp(q, k, v, gate, *, scale, threshold):
+        d = q.shape[-1]
+        padded = 1 << (d - 1).bit_length()
+        if d != padded:
+            q, k, v = (F.pad(t, (0, padded - d)) for t in (q, k, v))
+        groups = q.shape[2] // k.shape[2]
+        if groups != 1:
+            k, v = (t.repeat_interleave(groups, dim=2) for t in (k, v))
+        out = forgetting_attention(
+            q, k, v, gate, head_first=False, seq_start=None,
+            sm_scale=scale, adaptive_threshold=threshold,
+        )
+        return out if d == padded else out[..., :d].contiguous()
+
+    return official_acp
+
 
 pytestmark = [
     pytest.mark.parallel_forgetting_attn,
@@ -45,26 +80,14 @@ pytestmark = [
 ]
 
 
-def event_samples(fn, warmup, rep):
+def benchmark_samples(fn, warmup, rep):
     if warmup < 1 or rep < 1:
-        raise ValueError("warmup and rep must both be positive iteration counts")
-    if not hasattr(test_backend.device_fn, "Event"):
-        return [test_backend.do_bench(fn, warmup=warmup, rep=rep, return_mode="median")]
-    for _ in range(warmup):
-        fn()
-    test_backend.device_fn.synchronize()
-    pairs = []
-    for _ in range(rep):
-        begin = test_backend.device_fn.Event(enable_timing=True)
-        end = test_backend.device_fn.Event(enable_timing=True)
-        begin.record()
-        fn()
-        end.record()
-        pairs.append((begin, end))
-    test_backend.device_fn.synchronize()
-    samples = [a.elapsed_time(b) for a, b in pairs]
+        raise ValueError("warmup and rep must both be positive millisecond budgets")
+    samples = test_backend.do_bench(fn, warmup=warmup, rep=rep, return_mode="all")
+    if not isinstance(samples, (list, tuple)):
+        samples = [samples]
     if not all(math.isfinite(x) and x > 0 for x in samples):
-        raise RuntimeError("invalid device event timing")
+        raise RuntimeError("invalid benchmark timing")
     return samples
 
 
@@ -74,13 +97,16 @@ def benchmark_case(case, warmup=40, rep=400, rounds=3, seed=0):
         raise ValueError("rounds must be positive")
     inputs = make_inputs(case, seed)
     providers = {"flag_attn": lambda: call_optimized(inputs, case)}
-    compare_official = test_backend.device in {"cuda", "musa"}
+    official = official_native()
+    compare_official = official is not None
     if compare_official:
-        expected = call_official(inputs, case)
-        assert_bitwise(call_optimized(inputs, case), expected)
-        assert_bitwise(call_optimized(inputs, case), expected)
+        def official_call():
+            return official(*inputs, scale=case.scale, threshold=-10.0)
+
+        expected = official_call()
+        torch.testing.assert_close(call_optimized(inputs, case).float(), expected.float(), atol=0.01, rtol=0.01)
         del expected
-        providers["official"] = lambda: call_official(inputs, case)
+        providers["official"] = official_call
     measurements = []
     for index in range(rounds):
         order = list(providers)
@@ -88,14 +114,14 @@ def benchmark_case(case, warmup=40, rep=400, rounds=3, seed=0):
             order.reverse()
         result = {"round": index, "provider_order": order}
         for name in order:
-            values = event_samples(providers[name], warmup, rep)
+            values = benchmark_samples(providers[name], warmup, rep)
             result[name] = {"median_ms": statistics.median(values), "samples_ms": values}
         measurements.append(result)
     baseline = statistics.median(r["official"]["median_ms"] for r in measurements) if compare_official else None
     candidate = statistics.median(r["flag_attn"]["median_ms"] for r in measurements)
     return {"case": case, "baseline": ("official_acp" if case.reference_kind == "native" else "official_acp_adapted") if compare_official else None,
             "latency_base": baseline, "latency": candidate, "speedup": baseline / candidate if baseline is not None else None,
-            "accuracy": "bitwise_pass" if compare_official else "not_checked", "rounds": measurements}
+            "accuracy": "close_pass" if compare_official else "not_checked", "rounds": measurements}
 
 
 def print_row(row):

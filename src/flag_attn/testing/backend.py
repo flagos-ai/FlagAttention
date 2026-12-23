@@ -23,6 +23,7 @@ device_fn = runtime.torch_device_fn
 # overrides this restriction; a CUDA-compatible vendor retains the generic API.
 _CUDA_GENERIC_OPERATORS = {
     "parallel_moba",
+    "inkling_fa4_rel_attention",
     "infllmv2_attention",
     "infllmv2_decode",
     "diffkv_attention",
@@ -92,13 +93,13 @@ def graph_available():
 
 
 def do_bench(fn, warmup=25, rep=100, quantiles=None, return_mode="mean", grad_to_none=None):
-    """Preserve NVIDIA's Triton protocol; use backend events on other devices.
+    """Use Triton timing on NVIDIA, Ascend, T-Head, MetaX, MThreads, and Hygon. Use backend events elsewhere.
 
     Without device events, synchronized wall time is reported. Such latency
     includes host dispatch and must not be presented as kernel-only timing.
     Compilation runs before timing. warmup and rep are millisecond budgets.
     """
-    if is_nvidia():
+    if is_available() and runtime.device.vendor_name in {"nvidia", "ascend", "thead", "metax", "mthreads", "hygon"}:
         from triton.testing import do_bench as triton_do_bench
 
         return triton_do_bench(

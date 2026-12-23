@@ -1589,8 +1589,8 @@ def test_prefill_fp8_per_token_head_scales():
     page = int(data.block_table[0, 0])
     expected = torch.empty_like(actual)
     for head in range(2):
-        keys = data.kv_cache[page, head, :, :HEAD_DIM].float()
-        values = data.kv_cache[page, head, :, HEAD_DIM:].float()
+        keys = _reference_float(data.kv_cache[page, head, :, :HEAD_DIM])
+        values = _reference_float(data.kv_cache[page, head, :, HEAD_DIM:])
         keys *= k_scale[head, page * BLOCK:(page + 1) * BLOCK, None]
         values *= v_scale[head, page * BLOCK:(page + 1) * BLOCK, None]
         q = data.q[:, head * 8:(head + 1) * 8].float()

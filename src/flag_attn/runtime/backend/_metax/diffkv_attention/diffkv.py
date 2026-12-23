@@ -32,6 +32,7 @@ from typing import Any, Final, Literal, cast
 import torch
 import triton
 import triton.language as tl
+from triton.runtime import driver
 
 from .api import (
     DEFAULT_BLOCK_SIZE as _DEFAULT_BLOCK_SIZE,
@@ -1366,7 +1367,7 @@ def kernel_unified_attention_diffkv(
                         + local_head_start
                         + local_head
                     )
-                    segm_ids = tl.arange(0, NUM_SEGMENTS_PER_SEQ)
+                    segm_ids = tl.arange(0, triton.next_power_of_2(NUM_SEGMENTS_PER_SEQ))
                     fused_scalar_offset = (
                         seq_idx.to(tl.int64)
                         * (num_query_heads * NUM_SEGMENTS_PER_SEQ)
@@ -1479,11 +1480,10 @@ def kernel_reduce_segments_diffkv(
         )
     seq_len = tl.load(seq_lens_ptr + seq_idx)
 
-    tiles_per_segment = tl.cdiv(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
+    tiles_per_segment = tl.maximum(1, tl.cdiv(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE))
     act_num_segments = tl.cdiv(seq_len, tiles_per_segment * TILE_SIZE)
-    segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
-        [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
-    )
+    segm_ids = tl.arange(0, triton.next_power_of_2(NUM_SEGMENTS_PER_SEQ))
+    segm_mask = segm_ids < act_num_segments
     dim_mask = tl.where(tl.arange(0, HEAD_SIZE_V_PADDED) < HEAD_SIZE_V, 1, 0).to(
         tl.int1
     )
@@ -1491,10 +1491,11 @@ def kernel_reduce_segments_diffkv(
     segm_offset = (
         query_token_idx.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ)
         + query_head_idx * NUM_SEGMENTS_PER_SEQ
-        + tl.arange(0, NUM_SEGMENTS_PER_SEQ)
+        + segm_ids
     )
     segm_max = tl.load(segm_max_ptr + segm_offset, mask=segm_mask, other=float("-inf"))
     overall_max = tl.max(segm_max)
+    overall_max = tl.where(overall_max == -float("inf"), 0.0, overall_max)
 
     segm_expsum = tl.load(segm_expsum_ptr + segm_offset, mask=segm_mask, other=0.0)
     segm_expsum = segm_expsum * tl.exp(segm_max - overall_max)
@@ -1504,7 +1505,7 @@ def kernel_reduce_segments_diffkv(
         query_token_idx.to(tl.int64)
         * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_V_PADDED)
         + query_head_idx * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_V_PADDED)
-        + tl.arange(0, NUM_SEGMENTS_PER_SEQ)[:, None] * HEAD_SIZE_V_PADDED
+        + segm_ids[:, None] * HEAD_SIZE_V_PADDED
         + tl.arange(0, HEAD_SIZE_V_PADDED)[None, :]
     )
     segm_output = tl.load(
@@ -1555,11 +1556,10 @@ def kernel_reduce_segments_diffkv_async(
         )
     seq_len = tl.load(seq_lens_ptr + seq_idx)
 
-    tiles_per_segment = tl.cdiv(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
+    tiles_per_segment = tl.maximum(1, tl.cdiv(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE))
     act_num_segments = tl.cdiv(seq_len, tiles_per_segment * TILE_SIZE)
-    segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
-        [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
-    )
+    segm_ids = tl.arange(0, triton.next_power_of_2(NUM_SEGMENTS_PER_SEQ))
+    segm_mask = segm_ids < act_num_segments
     dim_mask = tl.where(tl.arange(0, HEAD_SIZE_V_PADDED) < HEAD_SIZE_V, 1, 0).to(
         tl.int1
     )
@@ -1567,13 +1567,13 @@ def kernel_reduce_segments_diffkv_async(
     segm_offset = (
         query_token_idx.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ)
         + query_head_idx * NUM_SEGMENTS_PER_SEQ
-        + tl.arange(0, NUM_SEGMENTS_PER_SEQ)
+        + segm_ids
     )
     segm_output_offset = (
         query_token_idx.to(tl.int64)
         * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_V_PADDED)
         + query_head_idx * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_V_PADDED)
-        + tl.arange(0, NUM_SEGMENTS_PER_SEQ)[:, None] * HEAD_SIZE_V_PADDED
+        + segm_ids[:, None] * HEAD_SIZE_V_PADDED
         + tl.arange(0, HEAD_SIZE_V_PADDED)[None, :]
     )
     # Preserve the original reducer layout with a standard Triton load.
@@ -1588,6 +1588,7 @@ def kernel_reduce_segments_diffkv_async(
 
     segm_max = tl.load(segm_max_ptr + segm_offset, mask=segm_mask, other=float("-inf"))
     overall_max = tl.max(segm_max)
+    overall_max = tl.where(overall_max == -float("inf"), 0.0, overall_max)
     segm_expsum = tl.load(segm_expsum_ptr + segm_offset, mask=segm_mask, other=0.0)
     segm_expsum = segm_expsum * tl.exp(segm_max - overall_max)
     overall_expsum = tl.sum(segm_expsum)
@@ -2090,3 +2091,551 @@ def _unified_attention_diffkv(
             IS_DECODE=use_decode_fastpath,
             **reducer_kwargs,
         )
+
+
+# -----------------------------------------------------------------------------
+# Paged decode for 192-wide Q/K and 128-wide V
+# -----------------------------------------------------------------------------
+
+@triton.jit
+def _full_tile(
+    K, V, table, start, length, q_lo, q_hi, row_max, normalizer, acc, scale2,
+    K_PAGE: tl.constexpr, K_TOKEN: tl.constexpr, K_DIM: tl.constexpr,
+    V_PAGE: tl.constexpr, V_TOKEN: tl.constexpr, V_DIM: tl.constexpr,
+    PAGE: tl.constexpr, N: tl.constexpr, TAIL: tl.constexpr,
+    TRANSPOSE_QK: tl.constexpr = False, WIDE: tl.constexpr = True,
+):
+    # Gather once per physical page and share its base across the tokens in it.
+    pages = start // PAGE + tl.arange(0, N // PAGE)
+    if TAIL:
+        physical = tl.load(table + pages, pages * PAGE < length, 0)
+    else:
+        physical = tl.load(table + pages)
+    if WIDE:
+        physical = physical.to(tl.int64)
+    slots = tl.arange(0, PAGE)
+    k_rows = tl.reshape(physical[:, None] * K_PAGE + slots[None, :] * K_TOKEN, (N,))
+    v_rows = tl.reshape(physical[:, None] * V_PAGE + slots[None, :] * V_TOKEN, (N,))
+    d = tl.arange(0, 128)
+    hi = 128 + tl.arange(0, 64)
+    if TAIL:
+        valid = start + tl.arange(0, N) < length
+        k_lo = tl.load(K + d[:, None] * K_DIM + k_rows[None, :], valid[None, :], 0)
+        k_hi = tl.load(K + hi[:, None] * K_DIM + k_rows[None, :], valid[None, :], 0)
+        values = tl.load(V + v_rows[:, None] + d[None, :] * V_DIM, valid[:, None], 0)
+    else:
+        k_lo = tl.load(K + d[:, None] * K_DIM + k_rows[None, :])
+        k_hi = tl.load(K + hi[:, None] * K_DIM + k_rows[None, :])
+        values = tl.load(V + v_rows[:, None] + d[None, :] * V_DIM)
+    if TRANSPOSE_QK:
+        scores = tl.trans(tl.dot(tl.trans(k_hi), tl.trans(q_hi),
+                                 tl.dot(tl.trans(k_lo), tl.trans(q_lo)))) * scale2
+    else:
+        scores = tl.dot(q_hi, k_hi, tl.dot(q_lo, k_lo)) * scale2
+    if TAIL:
+        scores = tl.where(valid[None, :], scores, -float("inf"))
+    new_max = tl.maximum(row_max, tl.max(scores, 1))
+    weights = tl.exp2(scores - new_max[:, None])
+    rescale = tl.exp2(row_max - new_max)
+    normalizer = normalizer * rescale + tl.sum(weights, 1)
+    acc = tl.dot(tl.trans(values), tl.trans(weights.to(values.dtype)), acc * rescale[None, :])
+    return new_max, normalizer, acc
+
+
+@triton.jit
+def _decode(
+    Q, K, V, lengths, tables, dest, lse, scale, table_stride,
+    Q_BATCH: tl.constexpr, Q_HEAD: tl.constexpr, Q_DIM: tl.constexpr,
+    K_PAGE: tl.constexpr, K_TOKEN: tl.constexpr, K_HEAD: tl.constexpr, K_DIM: tl.constexpr,
+    V_PAGE: tl.constexpr, V_TOKEN: tl.constexpr, V_HEAD: tl.constexpr, V_DIM: tl.constexpr,
+    HQ: tl.constexpr, GROUP: tl.constexpr, PAGE: tl.constexpr, WINDOW: tl.constexpr,
+    N: tl.constexpr, SPLITS: tl.constexpr,
+):
+    batch, kv_head = tl.program_id(0), tl.program_id(1)
+    split = tl.program_id(2) if SPLITS > 1 else 0
+    length = tl.load(lengths + batch)
+    table = tables + batch.to(tl.int64) * table_stride
+    rows = tl.arange(0, 16)
+    heads = kv_head * GROUP + rows
+    q_rows = batch.to(tl.int64) * Q_BATCH + heads * Q_HEAD
+    d = tl.arange(0, 128)
+    hi = 128 + tl.arange(0, 64)
+    q_lo = tl.load(Q + q_rows[:, None] + d[None, :] * Q_DIM, rows[:, None] < GROUP, 0)
+    q_hi = tl.load(Q + q_rows[:, None] + hi[None, :] * Q_DIM, rows[:, None] < GROUP, 0)
+    k = K + kv_head * K_HEAD
+    v = V + kv_head * V_HEAD
+    dest_row = (batch.to(tl.int64) * HQ + heads) * SPLITS + split
+
+    if WINDOW > 0 or SPLITS > 1:
+        # A window may start mid-page; full-attention splits start on a tile boundary.
+        first_token = tl.maximum(0, length - WINDOW) if WINDOW > 0 else split * N
+        tokens = first_token + tl.arange(0, N)
+        valid = tokens < length
+        pages = tl.load(table + tokens // PAGE, valid, 0).to(tl.int64)
+        k_rows = pages * K_PAGE + (tokens % PAGE) * K_TOKEN
+        v_rows = pages * V_PAGE + (tokens % PAGE) * V_TOKEN
+        k_lo = tl.load(k + k_rows[:, None] + d[None, :] * K_DIM, valid[:, None], 0)
+        k_hi = tl.load(k + k_rows[:, None] + hi[None, :] * K_DIM, valid[:, None], 0)
+        values = tl.load(v + v_rows[:, None] + d[None, :] * V_DIM, valid[:, None], 0)
+        scores = tl.dot(q_hi, tl.trans(k_hi), tl.dot(q_lo, tl.trans(k_lo))) * scale
+        scores = tl.where(valid[None, :], scores, -float("inf"))
+        active = first_token < length
+        row_max = tl.where(active, tl.max(scores, 1), 0.0)
+        weights = tl.exp(scores - row_max[:, None])
+        normalizer = tl.where(active, tl.sum(weights, 1), 1.0)
+        acc = tl.dot(tl.trans(values), tl.trans(weights.to(values.dtype)))
+        if SPLITS > 1:
+            logsum = tl.where(active, row_max * 1.4426950408889634 + tl.log2(normalizer), -float("inf"))
+            tl.store(lse + dest_row, logsum, rows < GROUP)
+    else:
+        row_max = tl.full((16,), -float("inf"), tl.float32)
+        normalizer = tl.full((16,), 0.0, tl.float32)
+        acc = tl.full((128, 16), 0.0, tl.float32)
+        scale2 = scale * 1.4426950408889634
+        for block in tl.range(0, length // N, num_stages=1):
+            row_max, normalizer, acc = _full_tile(
+                k, v, table, block * N, length, q_lo, q_hi, row_max, normalizer, acc, scale2,
+                K_PAGE, K_TOKEN, K_DIM, V_PAGE, V_TOKEN, V_DIM, PAGE, N, False,
+            )
+        if length % N != 0:
+            row_max, normalizer, acc = _full_tile(
+                k, v, table, length // N * N, length, q_lo, q_hi, row_max, normalizer, acc, scale2,
+                K_PAGE, K_TOKEN, K_DIM, V_PAGE, V_TOKEN, V_DIM, PAGE, N, True,
+            )
+        normalizer = tl.where(normalizer > 0, normalizer, 1.0)
+    result = tl.trans(acc) / normalizer[:, None]
+    tl.store(dest + dest_row[:, None] * 128 + d[None, :], result, rows[:, None] < GROUP)
+
+
+@triton.jit
+def _merge(partials, lse, out, SPLITS: tl.constexpr):
+    head = tl.program_id(0).to(tl.int64)
+    split_rows = head * SPLITS + tl.arange(0, SPLITS)
+    d = tl.arange(0, 128)
+    log_weights = tl.load(lse + split_rows)
+    largest = tl.max(log_weights, 0)
+    weights = tl.exp2(log_weights - tl.where(largest == -float("inf"), 0.0, largest))
+    values = tl.load(partials + split_rows[:, None] * 128 + d[None, :]).to(tl.float32)
+    total = tl.sum(weights, 0)
+    result = tl.sum(values * weights[:, None], 0) / tl.where(total > 0, total, 1.0)
+    tl.store(out + head * 128 + d, result)
+
+
+@lru_cache(maxsize=128)
+def decode_config(capacity, head_groups, num_sms, window, use_3d, segments):
+    """Return the KV tile and split count; a None tile uses the general kernel."""
+    if window > 0:
+        return max(16, triton.next_power_of_2(window)), 1
+    if not use_3d:
+        # A single CTA streams each KV head. Dense, long grids favor the general kernel.
+        return (32 if head_groups <= num_sms or capacity <= 512 else None), 1
+
+    # Allow four short splits, or enough to fill two waves on a sparse grid.
+    budget = min(128, max(4, triton.next_power_of_2(triton.cdiv(2 * num_sms, head_groups))))
+    if capacity <= 128 * budget:
+        tiles = max(1, triton.cdiv(capacity, 32))
+        splits = min(budget, 1 << (tiles.bit_length() - 1))
+        return max(16, triton.next_power_of_2(triton.cdiv(capacity, splits))), splits
+
+    # Bound serial work in the general split-KV kernel for long contexts.
+    needed = min(128, triton.next_power_of_2(triton.cdiv(capacity, 512)))
+    return None, max(segments, needed)
+
+
+def paged_decode(query, key, value, lengths, tables, out, scale, window, tile, splits):
+    batch, heads, _ = query.shape
+    kv_heads = key.shape[2]
+    if splits > 1:
+        partials = torch.empty((batch, heads, splits, 128), device=query.device, dtype=query.dtype)
+        lse = torch.empty((batch, heads, splits), device=query.device, dtype=torch.float32)
+    else:
+        partials = lse = out
+    grid = (batch, kv_heads, splits) if splits > 1 else (batch, kv_heads)
+    _decode[grid](
+        query, key, value, lengths, tables, partials, lse, scale, tables.stride(0),
+        *query.stride(), *key.stride(), *value.stride(),
+        heads, heads // kv_heads, key.shape[1], window, tile, splits,
+        num_warps=4, num_stages=1,
+    )
+    if splits > 1:
+        _merge[(batch * heads,)](partials, lse, out, splits, num_warps=2)
+    return out
+
+
+# -----------------------------------------------------------------------------
+# C550 decode for packed BF16 KV pages
+# -----------------------------------------------------------------------------
+
+@triton.jit
+def _store_partition(dest, output, logsum, batch, heads, split, dims,
+                     active_heads, batches, SPLITS: tl.constexpr, write_logsum):
+    rows = (batch.to(tl.int64) * 64 + heads) * SPLITS + split
+    tl.store(dest + rows[:, None] * 128 + dims[None, :], output, active_heads[:, None])
+    if SPLITS > 1 and write_logsum:
+        # BF16 partial vectors followed by one FP32 log-normalizer per vector.
+        stats = (dest + batches.to(tl.int64) * 64 * SPLITS * 128).to(
+            tl.pointer_type(tl.float32)
+        )
+        tl.store(stats + rows, logsum, active_heads)
+
+
+@triton.jit
+def _sparse_window(Q, K, V, lengths, tables, out, scale, H: tl.constexpr,
+                   WIDTH: tl.constexpr, WINDOW: tl.constexpr, N: tl.constexpr,
+                   DV: tl.constexpr, WIDE: tl.constexpr, PAIR: tl.constexpr):
+    """One small GQA group, using transposed query tiles directly for K @ Q.T."""
+    b, g = tl.program_id(0), tl.program_id(1)
+    group_size: tl.constexpr = 64 // H
+    parts: tl.constexpr = 128 // (2 * DV if PAIR else DV)
+    head = g // parts
+    col = (g % parts) * (128 // parts)
+    lanes = tl.arange(0, 16)
+    heads = head * group_size + lanes
+    d = tl.arange(0, 64)
+    dv = tl.arange(0, DV)
+    dst = out + (b.to(tl.int64) * 64 + heads[:, None]) * 128 + col + dv[None, :]
+    length = tl.load(lengths + b)
+    if length == 0:
+        tl.store(dst, 0.0, lanes[:, None] < group_size)
+        if PAIR:
+            tl.store(dst + DV, 0.0, lanes[:, None] < group_size)
+        return
+    token = tl.maximum(0, length - WINDOW) + tl.arange(0, N)
+    valid = token < length
+    pages = tl.load(tables + b.to(tl.int64) * WIDTH + token // 16, valid, 0)
+    if WIDE:
+        pages = pages.to(tl.int64)
+    row = pages * (H * 5120) + (token % 16) * 320
+    q = Q + (b.to(tl.int64) * 64 + heads[None, :]) * 192 + d[:, None]
+    q0 = tl.load(q, lanes[None, :] < group_size, 0)
+    q1 = tl.load(q + 64, lanes[None, :] < group_size, 0)
+    q2 = tl.load(q + 128, lanes[None, :] < group_size, 0)
+    k = K + head * 5120 + row[:, None] + d[None, :]
+    k0 = tl.load(k)
+    k1 = tl.load(k + 64)
+    k2 = tl.load(k + 128)
+    scores = tl.dot(k2, q2, tl.dot(k1, q1, tl.dot(k0, q0))) * (scale * 1.4426950408889634)
+    v = V + head * 5120 + row[:, None] + col + dv[None, :]
+    values = tl.where(valid[:, None], tl.load(v), 0.0)
+    if PAIR:
+        values_hi = tl.where(valid[:, None], tl.load(v + DV), 0.0)
+    scores = tl.where(valid[:, None], scores, -float("inf"))
+    weights = tl.exp2(scores - tl.max(scores, 0)[None, :])
+    normalizer = tl.sum(weights, 0)
+    bf_weights = weights.to(values.dtype)
+    acc = tl.dot(tl.trans(values), bf_weights)
+    tl.store(dst, tl.trans(acc) / normalizer[:, None], lanes[:, None] < group_size)
+    if PAIR:
+        acc_hi = tl.dot(tl.trans(values_hi), bf_weights)
+        tl.store(dst + DV, tl.trans(acc_hi) / normalizer[:, None], lanes[:, None] < group_size)
+
+
+
+@triton.jit
+def _short_partition(Q, K, V, lengths, tables, dest, scale, H: tl.constexpr,
+                     WIDTH: tl.constexpr, WINDOW: tl.constexpr, SPLITS: tl.constexpr,
+                     N: tl.constexpr, DV: tl.constexpr, WIDE: tl.constexpr):
+    """One token tile per window or per split. Each program owns DV output columns."""
+    b, group, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    group_size: tl.constexpr = 64 // H
+    parts: tl.constexpr = 128 // DV
+    head = group // parts
+    dims = (group % parts) * DV + tl.arange(0, DV)
+    lanes = tl.arange(0, 16)
+    heads = head * group_size + lanes
+    d = tl.arange(0, 64)
+    length = tl.load(lengths + b)
+    if WINDOW > 0:
+        start = tl.maximum(0, length - WINDOW)
+        end = length
+    else:
+        span: tl.constexpr = triton.cdiv(WIDTH, SPLITS) * 16
+        start = split * span
+        end = tl.minimum(length, start + span)
+    tokens = start + tl.arange(0, N)
+    valid = tokens < end
+    page = tl.load(tables + b.to(tl.int64) * WIDTH + tokens // 16, valid, 0)
+    if WIDE:
+        page = page.to(tl.int64)
+    rows = page * (H * 5120) + (tokens % 16) * 320
+    q = Q + (b.to(tl.int64) * 64 + heads[:, None]) * 192
+    k = K + head * 5120 + rows[:, None]
+    scores = tl.full((N, 16), 0, tl.float32)
+    for block in tl.static_range(3):
+        q_block = tl.load(q + block * 64 + d[None, :], lanes[:, None] < group_size, 0)
+        k_block = tl.load(k + block * 64 + d[None, :], valid[:, None], 0)
+        scores = tl.dot(k_block, tl.trans(q_block), scores)
+    scores = tl.where(valid[:, None], scores * (scale * 1.4426950408889634), -float("inf"))
+    row_max = tl.where(start < end, tl.max(scores, 0), 0.0)
+    weights = tl.exp2(scores - row_max[None, :])
+    normalizer = tl.sum(weights, 0)
+    v = tl.load(V + head * 5120 + rows[:, None] + dims[None, :], valid[:, None], 0)
+    acc = tl.dot(tl.trans(v), weights.to(v.dtype))
+    result = tl.trans(acc) / tl.where(normalizer > 0, normalizer, 1.0)[:, None]
+    _store_partition(dest, result, row_max + tl.log2(normalizer), b, heads, split,
+                     dims, lanes < group_size, tl.num_programs(0), SPLITS, group % parts == 0)
+
+
+@triton.jit
+def _column_tile(k, v, table, start, end, q0, q1, q2, scale2, row_max, z, acc,
+                 H: tl.constexpr, N: tl.constexpr, DV: tl.constexpr,
+                 WIDE: tl.constexpr, TAIL: tl.constexpr):
+    pages = start // 16 + tl.arange(0, N // 16)
+    if TAIL and DV < 128:
+        tokens = start + tl.arange(0, N)
+        physical = tl.load(table + tokens // 16, tokens < end, 0)
+        if WIDE:
+            physical = physical.to(tl.int64)
+        rows = physical * (H * 5120) + (tokens % 16) * 320
+    else:
+        if TAIL:
+            physical = tl.load(table + pages, pages * 16 < end, 0)
+        else:
+            physical = tl.load(table + pages)
+        if WIDE:
+            physical = physical.to(tl.int64)
+        rows = tl.reshape(physical[:, None] * (H * 5120) + tl.arange(0, 16)[None, :] * 320, (N,))
+    d = tl.arange(0, 64)
+    kp = k + rows[:, None] + d[None, :]
+    k0 = tl.load(kp)
+    k1 = tl.load(kp + 64)
+    k2 = tl.load(kp + 128)
+    scores = tl.dot(k2, q2, tl.dot(k1, q1, tl.dot(k0, q0))) * scale2
+    values = tl.load(v + rows[:, None] + tl.arange(0, DV)[None, :])
+    if TAIL:
+        valid = start + tl.arange(0, N) < end
+        scores = tl.where(valid[:, None], scores, -float("inf"))
+        values = tl.where(valid[:, None], values, 0.0)
+    new_max = tl.maximum(row_max, tl.max(scores, 0))
+    weights = tl.exp2(scores - new_max[None, :])
+    rescale = tl.exp2(row_max - new_max)
+    acc = tl.dot(tl.trans(values), weights.to(values.dtype), acc * rescale[None, :])
+    return new_max, z * rescale + tl.sum(weights, 0), acc
+
+
+@triton.jit
+def _column_decode(Q, K, V, lengths, tables, dest, scale, H: tl.constexpr,
+                   WIDTH: tl.constexpr, SPLITS: tl.constexpr, N: tl.constexpr,
+                   DV: tl.constexpr, WIDE: tl.constexpr):
+    b, group, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    group_size: tl.constexpr = 64 // H
+    parts: tl.constexpr = 128 // DV
+    head = group // parts
+    col = group % parts * DV
+    lanes = tl.arange(0, 16)
+    heads = head * group_size + lanes
+    span: tl.constexpr = triton.cdiv(WIDTH, SPLITS) * 16
+    start = split * span
+    end = tl.minimum(tl.load(lengths + b), start + span)
+    if end <= start:
+        _store_partition(dest, tl.full((16, DV), 0.0, tl.float32), -float("inf"),
+                         b, heads, split, col + tl.arange(0, DV), lanes < group_size,
+                         tl.num_programs(0), SPLITS, col == 0)
+        return
+    q = Q + (b.to(tl.int64) * 64 + heads[None, :]) * 192 + tl.arange(0, 64)[:, None]
+    q0 = tl.load(q, lanes[None, :] < group_size, 0)
+    q1 = tl.load(q + 64, lanes[None, :] < group_size, 0)
+    q2 = tl.load(q + 128, lanes[None, :] < group_size, 0)
+    k = K + head * 5120
+    v = V + head * 5120 + col
+    table = tables + b.to(tl.int64) * WIDTH
+    scale2 = scale * 1.4426950408889634
+    row_max = tl.full((16,), -float("inf"), tl.float32)
+    z = tl.full((16,), 0.0, tl.float32)
+    acc = tl.full((DV, 16), 0.0, tl.float32)
+    tiles = (end - start) // N
+    for i in tl.range(0, tiles, num_stages=1):
+        row_max, z, acc = _column_tile(k, v, table, start + i * N, end, q0, q1, q2,
+                                      scale2, row_max, z, acc, H, N, DV, WIDE, False)
+    if start + tiles * N < end:
+        row_max, z, acc = _column_tile(k, v, table, start + tiles * N, end, q0, q1,
+                                      q2, scale2, row_max, z, acc, H, N, DV, WIDE, True)
+    result = tl.trans(acc) / z[:, None]
+    _store_partition(dest, result, row_max + tl.log2(z), b, heads, split,
+                     col + tl.arange(0, DV), lanes < group_size, tl.num_programs(0),
+                     SPLITS, col == 0)
+
+
+@triton.jit
+def _pipelined_decode(Q, K, V, lengths, tables, dest, scale, H: tl.constexpr,
+                      WIDTH: tl.constexpr, SPLITS: tl.constexpr, N: tl.constexpr,
+                      WIDE: tl.constexpr, UNROLL: tl.constexpr, GROUP_SPLITS: tl.constexpr):
+    head = tl.program_id(0)
+    if GROUP_SPLITS:
+        split, b, batches = tl.program_id(1), tl.program_id(2), tl.num_programs(2)
+    else:
+        b, split, batches = tl.program_id(1), tl.program_id(2), tl.num_programs(1)
+    group_size: tl.constexpr = 64 // H
+    lanes = tl.arange(0, 16)
+    heads = head * group_size + lanes
+    d = tl.arange(0, 128)
+    q = Q + (b.to(tl.int64) * 64 + heads[:, None]) * 192
+    q_lo = tl.load(q + d[None, :], lanes[:, None] < group_size, 0)
+    q_hi = tl.load(q + 128 + tl.arange(0, 64)[None, :], lanes[:, None] < group_size, 0)
+    k, v = K + head * 5120, V + head * 5120
+    table = tables + b.to(tl.int64) * WIDTH
+    span: tl.constexpr = triton.cdiv(WIDTH, SPLITS) * 16
+    start = split * span
+    end = tl.minimum(tl.load(lengths + b), start + span)
+    scale2 = scale * 1.4426950408889634
+    row_max = tl.full((16,), -float("inf"), tl.float32)
+    z = tl.full((16,), 0.0, tl.float32)
+    acc = tl.full((128, 16), 0.0, tl.float32)
+    # Full splits have a compile-time trip count and need no masks or tail branch.
+    if span % N == 0 and end == start + span:
+        for i in tl.range(0, span // N, num_stages=2, loop_unroll_factor=UNROLL):
+            row_max, z, acc = _full_tile(k, v, table, start + i * N, end, q_lo, q_hi,
+                                        row_max, z, acc, scale2, H * 5120, 320, 1,
+                                        H * 5120, 320, 1, 16, N, False, True, WIDE)
+    else:
+        tiles = tl.maximum(0, end - start) // N
+        for i in tl.range(0, tiles, num_stages=2, loop_unroll_factor=UNROLL):
+            row_max, z, acc = _full_tile(k, v, table, start + i * N, end, q_lo, q_hi,
+                                        row_max, z, acc, scale2, H * 5120, 320, 1,
+                                        H * 5120, 320, 1, 16, N, False, True, WIDE)
+        if start + tiles * N < end:
+            row_max, z, acc = _full_tile(k, v, table, start + tiles * N, end, q_lo, q_hi,
+                                        row_max, z, acc, scale2, H * 5120, 320, 1,
+                                        H * 5120, 320, 1, 16, N, True, True, WIDE)
+    result = tl.trans(acc) / tl.where(z > 0, z, 1.0)[:, None]
+    _store_partition(dest, result, row_max + tl.log2(z), b, heads, split, d,
+                     lanes < group_size, batches, SPLITS, True)
+
+
+@triton.jit
+def _merge_partitions(partials, out, SPLITS: tl.constexpr):
+    head = tl.program_id(0).to(tl.int64)
+    split = tl.arange(0, triton.next_power_of_2(SPLITS))
+    rows = head * SPLITS + split
+    d = tl.arange(0, 128)
+    stats = (partials + tl.num_programs(0).to(tl.int64) * SPLITS * 128).to(
+        tl.pointer_type(tl.float32)
+    )
+    lse = tl.load(stats + rows, split < SPLITS, -float("inf"))
+    maximum = tl.max(lse, 0)
+    weights = tl.exp2(lse - tl.where(maximum == -float("inf"), 0.0, maximum))
+    normalizer = tl.sum(weights, 0)
+    values = tl.load(partials + rows[:, None] * 128 + d[None, :],
+                     split[:, None] < SPLITS, 0.0).to(tl.float32)
+    result = tl.sum(values * weights[:, None], 0) / tl.where(normalizer > 0, normalizer, 1.0)
+    tl.store(out + head * 128 + d, result)
+
+
+def _split_count(capacity, groups, window, path, sms):
+    if window > 0 or path == "2d":
+        return 1
+    if groups <= 8:
+        return min(256, triton.next_power_of_2(triton.cdiv(capacity, 128)))
+    if groups >= sms // 2 and capacity <= 512:
+        return min(2, triton.next_power_of_2(triton.cdiv(capacity, 256)))
+    if groups >= sms and capacity > 2048:
+        # Match independent KV partitions to whole waves of C550 multiprocessors.
+        waves = min(16, max(4, triton.next_power_of_2(triton.cdiv(capacity, 1024))))
+        return max(2, sms * waves // groups)
+    if groups <= 64 and capacity <= 2048:
+        return triton.next_power_of_2(triton.cdiv(capacity, 64))
+    if groups > 64:
+        tokens_per_split = 256 if capacity <= 2048 else 1024
+        return min(16, max(2, triton.next_power_of_2(triton.cdiv(capacity, tokens_per_split))))
+    budget = triton.next_power_of_2(triton.cdiv(2048, groups))
+    return min(budget, max(8, triton.next_power_of_2(triton.cdiv(capacity, 512))))
+
+
+@lru_cache(maxsize=256)
+def _launch_plan(batch, heads, width, window, path, wide, device):
+    """Compile for the active device. Cache code and launch geometry only."""
+    groups = batch * heads
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    splits = _split_count(width * 16, groups, window, path, sms)
+    span = triton.cdiv(width, splits) * 16
+    options = dict(num_warps=4, num_stages=1)
+    short_split = splits > 1 and groups >= sms // 2 and span <= 256
+    if window > 0 or span <= 128 or short_split:
+        kernel = _short_partition
+        tokens = window if window > 0 else span
+        tile = max(16, triton.next_power_of_2(tokens))
+        if groups <= 8:
+            columns = 32 if window > 0 else 64
+        else:
+            columns = 64 if window > 0 else 128
+        fast_window = window > 0 and groups <= 64
+        pair = fast_window and groups > 8
+        if fast_window:
+            kernel = _sparse_window
+            params = (heads, width, window, tile, columns, wide, pair)
+        else:
+            params = (heads, width, window, splits, tile, columns, wide)
+        grid = (batch, heads * (128 // (2 * columns if pair else columns)), splits)
+    elif groups <= 64 and splits == 1:
+        kernel = _column_decode
+        columns = 32 if groups <= 8 else (64 if groups <= 32 else 128)
+        options["num_warps"] = 8 if columns == 128 else 4
+        params = (heads, width, splits, 128, columns, wide)
+        grid = (batch, heads * (128 // columns), splits)
+    else:
+        kernel = _pipelined_decode
+        tile = 64 if splits == 1 else 32
+        options = dict(num_warps=tile // 16, num_stages=2, pipeline="cpasync")
+        unroll = 4 if splits == 1 or groups >= sms else 2
+        group_splits = splits > 1 and groups >= sms
+        params = (heads, width, splits, tile, wide, unroll, group_splits)
+        grid = (heads, splits, batch) if group_splits else (heads, batch, splits)
+    bf, idx = torch.bfloat16, torch.int32
+    first = kernel.warmup(bf, bf, bf, idx, idx, bf, 1.0, *params, grid=grid, **options)[grid]
+    merge = None
+    if splits > 1:
+        reduce_grid = (batch * 64, 1, 1)
+        merge = _merge_partitions.warmup(bf, bf, splits, grid=reduce_grid, num_warps=2)[reduce_grid]
+    return first, params, merge, splits
+
+
+@lru_cache(maxsize=None)
+def _is_c550(device):
+    return "C550" in torch.cuda.get_device_name(device).upper()
+
+
+def _run(q, inputs, scale, window, path, batch, heads, width, wide, device):
+    first, params, merge, splits = _launch_plan(batch, heads, width, window, path, wide, device)
+    out = q.new_empty((batch, 64, 128))
+    dest = out if merge is None else q.new_empty((batch * 64 * splits * 130,))
+    stream = driver.active.get_current_stream(device)
+    first(*inputs, dest, 192 ** -0.5 if scale is None else float(scale),
+          *params, stream=stream)
+    if merge is not None:
+        merge(dest, out, splits, stream=stream)
+    return out
+
+
+def try_packed_decode(q, k, v, lengths, tables, scale, window, path):
+    if (q.dtype != torch.bfloat16 or q.ndim != 3 or k.ndim != 4 or
+            tables.ndim != 2 or not q.is_cuda):
+        return None
+    batch, q_heads, dim = q.shape
+    pages, page_size, heads, k_dim = k.shape
+    table_batch, width = tables.shape
+    strides = (heads * 5120, 320, 5120, 1)
+    if (q_heads != 64 or dim != 192 or not 0 < batch <= 65535 or
+            page_size != 16 or k_dim != 192 or heads not in (4, 8) or
+            v.shape != (pages, 16, heads, 128) or lengths.shape != (batch,) or
+            table_batch != batch or not 0 < width < 2 ** 26 or
+            not q.is_contiguous() or k.stride() != strides or v.stride() != strides or
+            k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16 or
+            lengths.dtype != torch.int32 or tables.dtype != torch.int32 or
+            not lengths.is_contiguous() or not tables.is_contiguous()):
+        return None
+    device = q.get_device()
+    if (device != k.get_device() or device != v.get_device() or
+            device != lengths.get_device() or device != tables.get_device() or not _is_c550(device)):
+        return None
+    # warmup(dtype, ...) specializes for aligned pointers. Sliced tensors can be unaligned.
+    q_ptr, k_ptr, v_ptr = q.data_ptr(), k.data_ptr(), v.data_ptr()
+    len_ptr, table_ptr = lengths.data_ptr(), tables.data_ptr()
+    if (q_ptr | k_ptr | v_ptr | len_ptr | table_ptr) & 15:
+        return None
+    # Reuse these addresses for this launch. The caller retains all five tensors.
+    inputs = (q_ptr, k_ptr, v_ptr, len_ptr, table_ptr)
+    wide = pages * strides[0] > 2 ** 31 - 1
+    if device != torch.cuda.current_device():
+        with torch.cuda.device(device):
+            return _run(q, inputs, scale, window, path, batch, heads, width, wide, device)
+    return _run(q, inputs, scale, window, path, batch, heads, width, wide, device)

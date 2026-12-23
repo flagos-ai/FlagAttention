@@ -313,7 +313,6 @@ def _pytorch_reference(panel, mtp: int, quant_type: str) -> torch.Tensor:
     return torch.stack(outputs).reshape(batch * mtp, num_head_q, HEAD_DIM)
 
 
-@pytest.mark.hy3_attention
 @pytest.mark.skipif(not _supports_sm90_fp8_backend(), reason="requires FP8 storage and an available accelerator")
 @pytest.mark.parametrize("num_batch", [1, 16, 200], ids=lambda value: f"batch{value}")
 @pytest.mark.parametrize("num_seq_q", SUPPORTED_TEST_MTP, ids=lambda value: f"mtp{value}")

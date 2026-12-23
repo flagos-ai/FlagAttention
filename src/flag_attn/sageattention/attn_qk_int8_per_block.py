@@ -17,14 +17,45 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_attn import runtime
+from flag_attn.FLA.utils import is_nvidia_hopper_device
+
 @triton.jit
-def _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
-                    K_ptrs, K_scale_ptr, V_ptrs, stride_kn, stride_vn,
-                    start_m, mask_ptrs, stride_maskn,
-                    BLOCK_M: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_N: tl.constexpr,
-                    STAGE: tl.constexpr, offs_m: tl.constexpr, offs_n: tl.constexpr,
-                    ):
+def _attn_fwd_inner(
+    acc,
+    l_i,
+    m_i,
+    q,
+    q_scale,
+    qo_len,
+    kv_len,
+    K_ptrs,
+    K_scale_ptr,
+    V_ptrs,
+    stride_kn,
+    stride_vn,
+    start_m,
+    mask_ptrs,
+    stride_maskn,
+    BLOCK_M: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    STAGE: tl.constexpr,
+    FUSE_PV_ACC: tl.constexpr,
+    FULL_TILES: tl.constexpr,
+    SPLIT_SUM: tl.constexpr,
+    offs_m: tl.constexpr,
+    offs_n: tl.constexpr,
+):
     lo, hi = 0, kv_len
+    if STAGE == 1:
+        hi = start_m * BLOCK_M
+    elif STAGE == 2:
+        lo = tl.multiple_of(start_m * BLOCK_M, BLOCK_M)
+        hi = tl.minimum((start_m + 1) * BLOCK_M, kv_len)
+        K_ptrs += lo * stride_kn
+        K_scale_ptr += lo // BLOCK_N
+        V_ptrs += lo * stride_vn
     for start_n in range(lo, hi, BLOCK_N):
         start_n = tl.multiple_of(start_n, BLOCK_N)
         mask_block = None
@@ -38,33 +69,48 @@ def _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
                 mask_block = tl.load(mask_ptrs + start_n * stride_maskn, mask=(offs_m[:, None] < qo_len) & (offs_n[None, :] < kv_len - start_n), other=-1.0e6)
         if not skip:
             k_mask = offs_n[None, :] < (kv_len - start_n)
-            k = tl.load(K_ptrs, mask=k_mask)
+            k = tl.load(K_ptrs) if FULL_TILES else tl.load(K_ptrs, mask=k_mask)
             k_scale = tl.load(K_scale_ptr)
 
             qk = tl.dot(q, k).to(tl.float32) * (q_scale * k_scale)
 
-            if mask_block is not None:
+            if STAGE == 2:
+                causal_mask = k_mask & (offs_m[:, None] >= start_n + offs_n[None, :])
+                qk += tl.where(causal_mask, 0, float("-inf"))
+            elif mask_block is not None:
                 if mask_block.dtype == tl.int1:
                     qk = qk + tl.where(mask_block, 0, -1.0e6)
                 else:
                     qk = qk + mask_block
-            else:
+            elif STAGE != 1:
                 qk += tl.where(k_mask, 0, -1.0e6)
 
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
             qk = qk - m_ij[:, None]
             p = tl.math.exp2(qk)
-            l_ij = tl.sum(p, 1)
+            if SPLIT_SUM:
+                # Keep eight FP32 partial sums per row across KV tiles.
+                l_ij = tl.sum(tl.reshape(p, (BLOCK_M, BLOCK_N // 8, 8)), 1)
+            else:
+                l_ij = tl.sum(p, 1)
 
             alpha = tl.math.exp2(m_i - m_ij)
-            l_i = l_i * alpha + l_ij
+            if SPLIT_SUM:
+                l_i = l_i * alpha[:, None] + l_ij
+            else:
+                l_i = l_i * alpha + l_ij
 
             acc = acc * alpha[:, None]
 
-            v = tl.load(V_ptrs, mask = offs_n[:, None] < (kv_len - start_n))
+            v = tl.load(V_ptrs) if FULL_TILES else tl.load(
+                V_ptrs, mask=offs_n[:, None] < (kv_len - start_n), other=0.0
+            )
             p = p.to(tl.float16)
 
-            acc += tl.dot(p, v, out_dtype=tl.float16)
+            if FUSE_PV_ACC:
+                acc = tl.dot(p, v, acc)
+            else:
+                acc += tl.dot(p, v, out_dtype=tl.float16)
             m_i = m_ij
         K_ptrs += BLOCK_N * stride_kn
         K_scale_ptr += 1
@@ -72,20 +118,48 @@ def _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
     return acc, l_i, m_i
 
 @triton.jit
-def _attn_fwd(Q, K, V, Q_scale, K_scale, Out, mask, Lse,
-              stride_qz, stride_qh, stride_qn,
-              stride_kz, stride_kh, stride_kn,
-              stride_vz, stride_vh, stride_vn,
-              stride_oz, stride_oh, stride_on,
-              stride_maskz, stride_maskh, stride_maskm, stride_maskn,
-              qo_len, kv_len, H: tl.constexpr, num_kv_groups: tl.constexpr,
-              HEAD_DIM: tl.constexpr,
-              BLOCK_M: tl.constexpr,
-              BLOCK_N: tl.constexpr,
-              STAGE: tl.constexpr,
-              RETURN_LSE: tl.constexpr,
-              ):
+def _attn_fwd(
+    Q,
+    K,
+    V,
+    Q_scale,
+    K_scale,
+    Out,
+    mask,
+    Lse,
+    stride_qz,
+    stride_qh,
+    stride_qn,
+    stride_kz,
+    stride_kh,
+    stride_kn,
+    stride_vz,
+    stride_vh,
+    stride_vn,
+    stride_oz,
+    stride_oh,
+    stride_on,
+    stride_maskz,
+    stride_maskh,
+    stride_maskm,
+    stride_maskn,
+    qo_len,
+    kv_len,
+    H: tl.constexpr,
+    num_kv_groups: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    STAGE: tl.constexpr,
+    FUSE_PV_ACC: tl.constexpr,
+    HOPPER_DENSE: tl.constexpr,
+    RETURN_LSE: tl.constexpr,
+):
     start_m = tl.program_id(0)
+
+    if HOPPER_DENSE:
+        stride_kn = HEAD_DIM
+        stride_vn = HEAD_DIM
 
     off_z = tl.program_id(2).to(tl.int64)
     off_h = tl.program_id(1).to(tl.int64)
@@ -108,7 +182,13 @@ def _attn_fwd(Q, K, V, Q_scale, K_scale, Out, mask, Lse,
         mask_ptrs = mask + (off_z * stride_maskz + off_h * stride_maskh) + offs_m[:, None] * stride_maskm + offs_n[None, :] * stride_maskn
 
     m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
-    l_i = tl.zeros([BLOCK_M], dtype=tl.float32) + 1.0
+    # The first pass covers the causal prefix or all non-causal keys.
+    full_tiles: tl.constexpr = STAGE == 3 or HOPPER_DENSE
+    split_sum: tl.constexpr = STAGE == 3 and HOPPER_DENSE
+    if split_sum:
+        l_i = tl.zeros([BLOCK_M, 8], dtype=tl.float32)
+    else:
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32) + 1.0
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
 
     q = tl.load(Q_ptrs, mask = offs_m[:, None] < qo_len)
@@ -116,8 +196,16 @@ def _attn_fwd(Q, K, V, Q_scale, K_scale, Out, mask, Lse,
     acc, l_i, m_i = _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len, K_ptrs, K_scale_ptr, V_ptrs, stride_kn, stride_vn,
                                     start_m, mask_ptrs, stride_maskn,
                                     BLOCK_M, HEAD_DIM, BLOCK_N,
-                                    4 - STAGE, offs_m, offs_n
+                                    4 - STAGE, FUSE_PV_ACC, full_tiles, split_sum, offs_m, offs_n
                                     )
+    if STAGE == 3:
+        acc, l_i, m_i = _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
+                                        K_ptrs, K_scale_ptr, V_ptrs, stride_kn, stride_vn,
+                                        start_m, mask_ptrs, stride_maskn,
+                                        BLOCK_M, HEAD_DIM, BLOCK_N,
+                                        2, FUSE_PV_ACC, False, split_sum, offs_m, offs_n)
+    if split_sum:
+        l_i = tl.sum(l_i, 1)
     acc = acc / l_i[:, None]
     tl.store(O_block_ptr, acc.to(Out.type.element_ty), mask = (offs_m[:, None] < qo_len))
 
@@ -127,10 +215,17 @@ def _attn_fwd(Q, K, V, Q_scale, K_scale, Out, mask, Lse,
         tl.store(lse_ptrs, l_i, mask = (offs_m < qo_len))
 
 def forward(q, k, v, q_scale, k_scale, tensor_layout="HND", attn_mask=None,
-            output_dtype=torch.float16, return_lse=False, maxnreg=None):
+            output_dtype=torch.float16, return_lse=False, maxnreg=None, is_causal=True):
+    """Run block-quantized attention; causal self-attention is enabled by default.
+
+    As in upstream SageAttention, causal attention requires equal Q/K lengths
+    and cannot be combined with an explicit attention mask.
+    """
+    if is_causal and attn_mask is not None:
+        raise ValueError("is_causal cannot be combined with attn_mask")
     BLOCK_M = 128
     BLOCK_N = 64
-    stage = 1
+    stage = 3 if is_causal else 1
 
     o = torch.empty(q.shape, dtype=output_dtype, device=q.device)
 
@@ -153,6 +248,9 @@ def forward(q, k, v, q_scale, k_scale, tensor_layout="HND", attn_mask=None,
     else:
         raise ValueError(f"tensor_layout {tensor_layout} not supported")
 
+    if is_causal and qo_len != kv_len:
+        raise ValueError("Q and K sequence lengths must be equal for causal attention")
+
     if attn_mask is not None:
         stride_bz_mask, stride_h_mask, stride_m_mask, stride_n_mask = attn_mask.stride(0), attn_mask.stride(1), attn_mask.stride(2), attn_mask.stride(3)
     else:
@@ -173,6 +271,23 @@ def forward(q, k, v, q_scale, k_scale, tensor_layout="HND", attn_mask=None,
             raise ValueError("maxnreg must be positive")
         launch_options["maxnreg"] = maxnreg
 
+    hopper = (
+        attn_mask is None and head_dim == 128 and maxnreg is None and v.dtype == torch.float16
+        and runtime.device.vendor_name == "nvidia" and is_nvidia_hopper_device(q.device.index)
+    )
+    num_warps = 4 if head_dim == 64 else 8
+    num_stages = 4 if is_causal or head_dim == 128 else 3
+    hopper_causal = hopper and is_causal
+    hopper_dense = (
+        hopper and min(qo_len, kv_len) >= 1024 and kv_len % BLOCK_N == 0
+        and stride_seq_k == stride_seq_v == head_dim
+    )
+    if hopper_causal:
+        num_warps, num_stages = 4, 3
+    elif hopper_dense:
+        # Retain the non-causal FP16 block dot and FP32 running sum.
+        num_warps = 4
+
     _attn_fwd[grid](
         q, k, v, q_scale, k_scale, o, attn_mask, lse,
         stride_bz_q, stride_h_q, stride_seq_q,
@@ -183,9 +298,8 @@ def forward(q, k, v, q_scale, k_scale, tensor_layout="HND", attn_mask=None,
         qo_len, kv_len,
         h_qo, num_kv_groups,
         BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, HEAD_DIM=HEAD_DIM_K,
-        STAGE=stage, RETURN_LSE=return_lse,
-        num_warps=4 if head_dim == 64 else 8,
-        num_stages=3 if head_dim == 64 else 4,
+        STAGE=stage, FUSE_PV_ACC=hopper_causal, HOPPER_DENSE=hopper_dense, RETURN_LSE=return_lse,
+        num_warps=num_warps, num_stages=num_stages,
         **launch_options)
 
     return o, lse

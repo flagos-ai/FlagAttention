@@ -19,6 +19,7 @@ from __future__ import annotations
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "chunk_gdn2": (".FLA.gdn2", "chunk_gdn2"),
     "fused_attnres": (".FLA.attnres", "fused_attnres"),
     "diffkv_attention": (".diffkv.diffkv_attention", "diffkv_attention"),
     "chunk_gla": (".FLA.gated_linear_attention", "chunk_gla"),
@@ -37,6 +38,8 @@ _OPERATOR_EXPORTS = {
     "parallax_attn_with_kvcache": (".FLA.parallax.decode", "parallax_attn_with_kvcache"),
     "inkling_fa4_rel_attention": (".inkling_fa4.inkling_fa4_rel_attention", "inkling_fa4_rel_attention"),
     "SPARSE_BLOCK_SIZE": (".minimax_sparse_attention.index_topk", "SPARSE_BLOCK_SIZE"),
+    "infllmv2_attention": (".infllmv2", "infllmv2_attention"),
+    "infllmv2_decode": (".infllmv2", "infllmv2_decode"),
     "minimax_m3_index_decode": (".minimax_sparse_attention.index_topk", "minimax_m3_index_decode"),
     "minimax_m3_index_decode_score": (
         ".minimax_sparse_attention.index_topk",
@@ -61,6 +64,10 @@ _OPERATOR_EXPORTS = {
     "chunk_log_linear_attn": (
         ".FLA.log_linear_attn.log_linear_attn",
         "chunk_log_linear_attn",
+    ),
+    "parallel_path_attn": (
+        ".FLA.path_attn.parallel",
+        "parallel_path_attn",
     ),
     "chunk_gka": (".FLA.gka", "chunk_gka"),
     "fused_recurrent_gka": (".FLA.gka", "fused_recurrent_gka"),

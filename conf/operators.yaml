@@ -99,7 +99,7 @@ ops:
       - alpha: 'unreleased'
     tests:
       - tests/flag_attn/test_gated_delta_rule.py
-    benchmark: benchmark/test_gated_delta_rule_benchmark.py
+    benchmark: benchmark/test_chunk_gated_delta_rule.py
   - id: chunk_gdn2
     description: Verify chunked GDN2 recurrence and state continuation through the public API.
     for:
@@ -281,7 +281,7 @@ ops:
       - tests/flag_attn/test_minimax_sparse_attention.py::test_decode_topk_k16_bf16
       - tests/flag_attn/test_minimax_sparse_attention.py::test_decode_topk_identity_out_and_score_out_bf16
       - tests/flag_attn/test_minimax_sparse_attention.py::test_decode_fp8
-    benchmark: benchmark/test_minimax_sparse_attention_benchmark.py
+    benchmark: benchmark/test_minimax_m3_sparse_attn.py
   - id: parallel_moba
     description: Run variable-length parallel MoBA attention.
     for:
@@ -498,6 +498,22 @@ ops:
       - tests/flag_attn/test_infllmv2_attention.py::test_decode_varlen_matches_reference
       - tests/flag_attn/test_infllmv2_attention.py::test_invalid_decode_batch_is_rejected
     benchmark: benchmark/test_infllmv2_attention_benchmark.py
+  - id: parallel_path_attn
+    description: Run parallel PaTH Attention forward, backward, variable-length, and KV-cache key transformation.
+    for:
+      - parallel_path_attn
+    labels:
+      - fused
+      - FLA
+      - Attention
+      - NoCPU
+    kind:
+      - Attention
+    stages:
+      - alpha: 'unreleased'
+    tests:
+      - tests/flag_attn/test_path_attn.py
+    benchmark: benchmark/test_path_attn_benchmark.py
   - id: chunk_gka
     description: Run chunked and recurrent Gated KalmaNet (GKA) prefill, backward, and decode.
     for:
@@ -514,3 +530,19 @@ ops:
     tests:
       - tests/flag_attn/test_gka.py
     benchmark: benchmark/test_gka_benchmark.py
+  - id: chunk_mesa_net
+    description: Run chunked MesaNet prefill, backward, and one-step CG decoding.
+    for:
+      - chunk_mesa_net
+      - mesa_net_decoding_one_step
+    labels:
+      - fused
+      - FLA
+      - NoCPU
+    kind:
+      - Attention
+    stages:
+      - alpha: 'unreleased'
+    tests:
+      - tests/flag_attn/test_mesa_net.py
+    benchmark: benchmark/test_mesa_net_benchmark.py

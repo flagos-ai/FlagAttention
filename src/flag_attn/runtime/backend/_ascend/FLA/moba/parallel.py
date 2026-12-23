@@ -17,8 +17,6 @@
 import torch
 
 from .attention import (
-    _attention_launch_config,
-    _routed_rows_per_descriptor,
     _fused_merge_softmax_triton,
     _routed_sparse_attention_triton,
     _triton_varlen_backward,
@@ -27,8 +25,8 @@ from .attention import (
 )
 from .routing import (
     _build_dense_chunk_metadata_triton,
-    _build_sparse_routes_device_triton,
     _build_sparse_routes_triton,
+    _compact_routes,
     _compute_chunk_means_triton,
     _compute_dense_chunk_means_triton,
     _compute_selected_chunks_batched_streaming_triton,
@@ -240,25 +238,6 @@ class MixedAttention(torch.autograd.Function):
         return dq, dk, dv, None, dmq, dmkv, None, None, None, None, None, None, None
 
 
-def _dense_chunk_ends(
-    cu_seqlens: torch.Tensor,
-    max_chunks_per_sequence: int,
-    chunk_size: int,
-) -> torch.Tensor:
-    """End token of every dense chunk slot, built on the device."""
-    batch_size = cu_seqlens.numel() - 1
-    slots = torch.arange(
-        batch_size * max_chunks_per_sequence,
-        device=cu_seqlens.device,
-        dtype=torch.int32,
-    )
-    batches = slots // max_chunks_per_sequence
-    local_chunks = slots - batches * max_chunks_per_sequence
-    sequence_start = cu_seqlens[batches]
-    sequence_end = cu_seqlens[batches + 1]
-    return torch.minimum(sequence_start + (local_chunks + 1) * chunk_size, sequence_end)
-
-
 def _moba_attn_varlen_inference(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -319,7 +298,8 @@ def _moba_attn_varlen_inference(
         max_chunks_per_sequence,
         historical_topk,
     )
-    block_m = _routed_rows_per_descriptor(head_dim, q.device)
+    # The next slot starts at the current end, including padded slots.
+    chunk_ends = cu_chunk[1:].view(-1, max_chunks_per_sequence)
     bytes_per_rank = seqlen * num_q_heads * head_dim * q.element_size()
     ranks_per_pass = max(
         1,
@@ -335,19 +315,12 @@ def _moba_attn_varlen_inference(
     for rank_start in range(0, historical_topk, ranks_per_pass):
         rank_end = min(rank_start + ranks_per_pass, historical_topk)
         rank_chunks = selected_chunks[rank_start:rank_end]
-        (
-            query_indices,
-            route_positions,
-            expert_offsets,
-            descriptor_experts,
-            descriptor_starts,
-        ) = _build_sparse_routes_device_triton(
+        query_indices, route_positions, _, expert_offsets = _compact_routes(
             rank_chunks,
-            valid_historical.numel(),
+            valid_historical.numel() * num_q_heads,
             num_q_heads,
             seqlen,
-            block_m,
-            _dense_chunk_ends(cu_seqlens, max_chunks_per_sequence, moba_chunk_size),
+            chunk_ends,
         )
         route_out, route_lse = _routed_sparse_attention_triton(
             q,
@@ -355,10 +328,7 @@ def _moba_attn_varlen_inference(
             v,
             query_indices,
             expert_offsets,
-            descriptor_experts,
-            descriptor_starts,
-            cu_seqlens,
-            max_chunks_per_sequence,
+            cu_chunk,
             moba_chunk_size,
         )
         _fused_merge_softmax_triton(

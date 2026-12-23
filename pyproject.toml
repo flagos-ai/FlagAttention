@@ -50,12 +50,23 @@ ascend = [
 ]
 
 nvidia = [
+    "sageattention @ git+https://github.com/thu-ml/SageAttention.git@eed55afe8c3213a2e32a7d6aec150fd79d6e49f5",
+    "forgetting-transformer @ git+https://github.com/zhixuan-lin/forgetting-transformer.git@883f260c636e87971339749b0d8310004794a5cc",  # Official Forgetting Attention ACP benchmark
     "flash-linear-attention[cuda]>=0.6.0",  # GDN2, GLA, AttnRes, Parallax prefill, Wall, Log-Linear
     "hpc-ops @ git+https://github.com/Tencent/hpc-ops.git@cf749c826bba95decaf5519620892469a2334569",  # HY3
     # Use the shared CuTe stack below, not Parallax's cutedsl extra with old pins.
     "parallax-kernel @ git+https://github.com/Yifei-Zuo/Parallax.git@987102538da4c831a0b6f2dde03ce3251182a7cf",  # Parallax decode
     "flash-moba @ git+https://github.com/mit-han-lab/flash-moba.git@39d9ac043b271d046a2181a9991e99a26b67bca1",  # MoBA
     "flash-attn-4[cu13] @ git+https://github.com/Dao-AILab/flash-attention.git@54b044c8cf897dfcc2577a665559d1bfda0bfc80#subdirectory=flash_attn/cute",  # Inkling FA4
+    "infllm-v2 @ git+https://github.com/OpenBMB/infllmv2_cuda_impl.git@b7a6ee93cde560e13a4a59060b9554f0a829c4d9",  # InfLLM-V2
+]
+
+mthreads = [
+    "mate==0.2.4; python_version == '3.10'",
+    "apache-tvm-ffi==0.1.9.post3+musa.1; python_version == '3.10'",
+    "mate==0.2.8.post2; python_version == '3.12'",
+    "apache-tvm-ffi==0.1.11.post1+musa.1; python_version == '3.12'",
+    "ml-dtypes==0.5.3; python_version == '3.12'",
 ]
 
 [tool.uv]
@@ -65,7 +76,20 @@ exclude-dependencies = [
     "torch",
     "triton",
 ]
-no-build-isolation-package = ["flash-moba", "hpc-ops"]
+no-build-isolation-package = ["flash-moba", "hpc-ops", "infllm-v2", "sageattention"]
+
+[tool.uv.extra-build-variables]
+# Work around the CUTLASS compatibility issue with CUDA 13.
+infllm-v2 = { NVCC_PREPEND_FLAGS = "-DCUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL" }
+
+[[tool.uv.index]]
+name = "mthreads"
+url = "https://dl.mthreads.com/repo/api/pypi/pypi/simple"
+explicit = true
+
+[tool.uv.sources]
+mate = { index = "mthreads", extra = "mthreads" }
+apache-tvm-ffi = { index = "mthreads", extra = "mthreads" }
 
 [project.urls]
 homepage = "https://github.com/FlagOpen/FlagAttention"
@@ -87,9 +111,6 @@ include = [
 ]
 namespaces = false
 
-[tool.setuptools.package-data]
-"flag_attn.runtime.backend._nvidia.hopper.hpc_ops_attention.prefill" = ["*.cu"]
-
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
 testpaths = [
@@ -105,7 +126,7 @@ pythonpath = [
 markers = [
     "fused_recurrent_gated_delta_rule_packed_decode: packed gated delta rule tests and benchmarks",
     "fused_recurrent_gated_delta_rule_fwd: recurrent gated delta rule tests and benchmarks",
-    "hy3_attention: Hy3 prefill and BF16/FP8 static/dynamic decode tests and benchmarks",
+    "hy3_attention: Hy3 FP8 prefill and BF16 dynamic decode (MTP=1) tests and benchmarks",
     "fused_attnres: fused attention residual tests and benchmarks",
     "parallel_forgetting_attn: ACP-enabled forgetting attention tests and benchmarks",
     "parallel_parallax: Parallax prefill and decode tests and benchmarks",
@@ -117,12 +138,14 @@ markers = [
     "chunk_gdn2: chunked GDN2 tests and benchmarks",
     "chunk_gla: chunked gated linear attention tests and benchmarks",
     "chunk_gka: chunked and fused recurrent Gated KalmaNet (GKA) tests and benchmarks",
+    "chunk_mesa_net: chunked MesaNet prefill, backward, and one-step decoding tests and benchmarks",
     "chunk_kda: Kimi Delta Attention",
     "chunk_kda_enflame: inventory alias for Enflame Kimi Delta Attention tests and benchmark",
     "minimax_m3_sparse_attn: MiniMax M3 prefill, decode, and top-k tests and benchmarks",
     "parallel_moba: parallel MoBA tests and benchmarks",
     "parallel_nsa: native sparse attention selection, compression, and full pipeline",
     "parallel_wall_attn: Wall-Attention correctness and performance tests",
+    "parallel_path_attn: PaTH Attention correctness and performance tests",
     "sage_attention: SageAttention tests and benchmarks",
     "gpu: requires CUDA GPU",
     "performance: performance benchmark",

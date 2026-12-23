@@ -15,8 +15,7 @@ except ImportError:
     TensorDescriptor = None
 
 from flag_attn.forgetting.launch import record_launch
-from flag_attn.forgetting.naive import get_fwd_config
-from flag_attn.forgetting.parallel import _generic_parallel_forgetting_attn, _validate
+from flag_attn.forgetting.parallel import _generic_parallel_forgetting_attn, _validate, get_fwd_config
 from flag_attn.runtime import torch_device_fn
 
 
@@ -145,7 +144,7 @@ def _fwd_kernel(
                             (keys[:, None] < KV_LEN) & (dims[None, :] < HEAD_DIM), 0)
         key_gate = tl.load(prefix + keys * stride_prefix_n, keys < KV_LEN, 0)
         if BLOCK_M == 1:
-            scores = tl.sum((q.T * key).to(tl.float32), 0, keep_dims=True)
+            scores = tl.sum(q.T.to(tl.float32) * key.to(tl.float32), 0, keep_dims=True)
         else:
             scores = tl.dot(q, key, input_precision="ieee")
         scores = scores * (scale * log2e) + (gate[:, None] - key_gate[None, :]) * log2e

@@ -32,16 +32,18 @@ try:
     from benchmark.recording import BenchmarkRecorder
 except ModuleNotFoundError:
     from recording import BenchmarkRecorder
-try:
-    if not test_backend.is_nvidia():
-        raise ImportError("external FLA CUDA comparison unavailable")
-    from fla.ops.parallax import parallel_parallax as fla_parallel_parallax
-except ImportError as exc:
-    FLA_IMPORT_ERROR = exc
-else:
-    FLA_IMPORT_ERROR = None
-
 from flag_attn import parallel_parallax
+
+
+def _load_fla_baseline():
+    """Load the optional FLA baseline without restricting the device vendor."""
+    try:
+        from fla.ops.parallax import parallel_parallax as op
+    except Exception as exc:
+        return None, f"FLA parallel_parallax unavailable: {type(exc).__name__}: {exc}"
+    if not callable(op):
+        return None, "FLA parallel_parallax unavailable: parallel_parallax is not callable"
+    return op, None
 
 
 pytestmark = pytest.mark.parallel_parallax
@@ -512,6 +514,7 @@ def _benchmark_case(
     case: ParallaxCase,
     dtype: torch.dtype,
     phase: str,
+    baseline_op: Callable | None,
 ) -> PhaseBenchmarkResult:
     (
         q,
@@ -540,10 +543,10 @@ def _benchmark_case(
             return torch.autograd.grad(output, tensors, grad_output)
 
     def run_fla_fwd():
-        return run_fwd(fla_parallel_parallax)
+        return run_fwd(baseline_op)
 
     def run_fla_fwd_bwd():
-        return run_fwd_bwd(fla_parallel_parallax)
+        return run_fwd_bwd(baseline_op)
 
     def run_flag_attn_fwd():
         return run_fwd(parallel_parallax)
@@ -560,7 +563,7 @@ def _benchmark_case(
     else:
         raise ValueError(f"Unsupported benchmark phase: {phase}")
 
-    if FLA_IMPORT_ERROR is not None:
+    if baseline_op is None:
         return _bench_single(flag_attn_fn)
 
     _validate_pair(
@@ -652,6 +655,7 @@ def _run_phase_table(
     title: str,
     fla_column: str,
     flag_attn_column: str,
+    baseline_op: Callable | None,
     record_property=None,
 ) -> None:
     _print_header(
@@ -672,6 +676,7 @@ def _run_phase_table(
                 case=case,
                 dtype=dtype,
                 phase=phase,
+                baseline_op=baseline_op,
             )
             _print_result(
                 case=case,
@@ -696,15 +701,23 @@ def _run_phase_table(
     not test_backend.supports_operator("parallel_parallax"),
     reason=test_backend.skip_reason("parallel_parallax"),
 )
-def test_perf_parallel_parallax(record_property, monkeypatch) -> None:
+def test_perf_parallel_parallax(record_property, monkeypatch, pytestconfig) -> None:
+    # The NV baseline covers forward and decode only. Never compare a
+    # combined forward/backward measurement against a forward-only latency.
+    run_fwd_bwd = (
+        test_backend.runtime.device.vendor_name != "ascend"
+        and not pytestconfig.getoption("--base-data")
+    )
     if "TRITON_F32_DEFAULT" not in os.environ:
         monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
     torch.manual_seed(42)
     iter_unit = "ms/sample" if Config.mode.value == "kernel" else "calls/sample"
 
+    baseline_op, baseline_reason = _load_fla_baseline()
+
     print("\n[parallel_parallax benchmark]")
-    if FLA_IMPORT_ERROR is not None:
-        print(f"optional FLA baseline unavailable; running FlagAttention only: {FLA_IMPORT_ERROR}")
+    if baseline_op is None:
+        print(f"optional FLA baseline unavailable; running FlagAttention only: {baseline_reason}")
 
     print(
         f"device={test_backend.get_device_name()} "
@@ -713,7 +726,7 @@ def test_perf_parallel_parallax(record_property, monkeypatch) -> None:
         f"iter={Config.repetition} {iter_unit}"
     )
 
-    if FLA_IMPORT_ERROR is None:
+    if baseline_op is not None:
         print(f"measurement_order = mirrored ABBA/BAAB; samples/provider = {BALANCED_MEASUREMENT_CYCLES * 2}")
     else:
         print(f"samples/provider = {BALANCED_MEASUREMENT_CYCLES * 2}")
@@ -721,9 +734,9 @@ def test_perf_parallel_parallax(record_property, monkeypatch) -> None:
         print("timing = Triton per-invocation device timing; warmup/iter are per-sample millisecond budgets")
     else:
         print("timing = CUDA Event batch elapsed time / calls per sample; latency values are milliseconds")
-    if FLA_IMPORT_ERROR is None:
+    if baseline_op is not None:
         print("baseline = FLA; speedup = FLA latency / FlagAttention latency; >1 means FlagAttention is faster")
-    if test_backend.runtime.device.vendor_name != "ascend":
+    if run_fwd_bwd:
         print("fwd+bwd = forward + backward; all providers use their public API")
 
     _run_phase_table(
@@ -731,14 +744,16 @@ def test_perf_parallel_parallax(record_property, monkeypatch) -> None:
         title="[Forward]",
         fla_column="FLA-fwd(ms)",
         flag_attn_column="FlagAttention-fwd(ms)",
+        baseline_op=baseline_op,
         record_property=record_property,
     )
 
-    if test_backend.runtime.device.vendor_name != "ascend":
+    if run_fwd_bwd:
         _run_phase_table(
             phase="fwd_bwd",
             title="[Forward + Backward]",
             fla_column="FLA-fwdbwd(ms)",
             flag_attn_column="FlagAttention-fwdbwd(ms)",
+            baseline_op=baseline_op,
             record_property=record_property,
         )

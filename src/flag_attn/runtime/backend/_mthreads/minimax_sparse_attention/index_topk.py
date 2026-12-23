@@ -13,18 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Triton kernels for MiniMax M3 lightning-indexer block scoring + top-k.
+"""Score 128-token index pages and select blocks for MiniMax M3 sparse attention.
 
-Index queries score each 128-token block of index keys (max over the block),
-then the top-k blocks (plus forced init/local blocks) are selected per query
-token. Adapted to vLLM's paged KV cache: the KV page size is forced to equal the
-sparse block size (128), so one sparse block maps to exactly one page.
-
-Index-K cache layout (vLLM): ``(num_blocks, 128, idx_head_dim)`` (single head).
-
-Only the paths MiniMax M3 uses are implemented: score_type="max", index value
-disabled (score-only indexer), single shared index head. The selected block ids
-feed the block-sparse attention kernels in ``sparse_attn``.
+Each query uses the maximum key score per page. Initial and local pages
+are given priority before selecting the remaining blocks.
 """
 
 import os
@@ -34,28 +26,14 @@ import triton
 import triton.language as tl
 from triton.errors import TritonError
 
-from .utils import current_platform, has_triton_tle, round_up
-
-if has_triton_tle(3, 6, 0):
-    try:
-        import triton.experimental.tle.language as tle
-
-        _HAS_TLE = True
-    except ImportError:
-        tle = None
-        _HAS_TLE = False
-else:
-    tle = None
-    _HAS_TLE = False
+from flag_attn.utils import has_triton_tle, round_up
 
 
 # One sparse block == one KV page.
 SPARSE_BLOCK_SIZE = 128
 
 
-# ---------------------------------------------------------------------------
 # Bitonic top-k helpers (layout-agnostic).
-# ---------------------------------------------------------------------------
 @triton.jit
 def _compare_and_swap(x, ids, flip, i: tl.constexpr, n_dims: tl.constexpr):
     n_outer: tl.constexpr = x.numel >> n_dims
@@ -95,14 +73,8 @@ def _bitonic_merge(x, ids, stage: tl.constexpr, order: tl.constexpr, n_dims: tl.
     return x, ids
 
 
-# ---------------------------------------------------------------------------
-# Index block-score kernel (paged). score[h, token, block] = max over the
-# 128-token block of (idx_q . index_k), causal-masked. BLOCK_SIZE_K == 128 so
-# each K-tile is exactly one page (BLOCKS_PER_K_BLOCK == 1).
-# ---------------------------------------------------------------------------
-# since prefill metadata is sliced from mixed batch metadata, seq_lens and prefix_lens
-# might lose pointer alignment, which trigger Triton recompiles. we don't actually
-# need pointer alignment for those tensors anyway because we do scalar load.
+# Sliced sequence metadata can have varying alignment. These scalar loads
+# do not need a separate specialization for each alignment.
 @triton.jit(do_not_specialize_on_alignment=["seq_lens", "prefix_lens"])
 def _index_block_score_kernel(
     q_ptr,  # idx_q: [total_q, num_idx_heads, head_dim]
@@ -153,26 +125,21 @@ def _index_block_score_kernel(
     off_q = tl.arange(0, BLOCK_SIZE_Q) + pid_q * BLOCK_SIZE_Q + prefix_len
     off_k = tl.arange(0, BLOCK_SIZE_K)
     off_d = tl.arange(0, head_dim)
-    # Block table row for this request.
     bt_row = block_table_ptr + pid_b * stride_bt_b
     # Causal window: only blocks up to the last query token's position.
     hi = min(seq_len, prefix_len + (pid_q + 1) * BLOCK_SIZE_Q)
-    for i in tl.range(0, hi, BLOCK_SIZE_K):
+    # Each CTA owns disjoint score columns, so page splits need no reduction.
+    for i in tl.range(tl.program_id(2) * BLOCK_SIZE_K, hi, tl.num_programs(2) * BLOCK_SIZE_K):
         blk = i // BLOCK_SIZE_K
         page = tl.load(bt_row + blk).to(tl.int64)
         pos = i + off_k
-        # index-K for this page: [BLOCK_SIZE_D, BLOCK_SIZE_K] (transposed)
-        # we don't need masked load for K, because KV cache ensures
-        # allocation is multiple of BLOCK_SIZE_K.
-        # for tokens beyond seqlen, they will be masked in qk later.
+        # The cache allocates full pages. Mask invalid positions in the logits.
         k = tl.load(
             ik_cache_ptr + page * stride_ik_blk + off_k[None, :] * stride_ik_pos + off_d[:, None] * stride_ik_d,
         )
         qk = tl.dot(q, k)
-        # apply causal mask as needed
         if q_start < i + BLOCK_SIZE_K:
             qk = tl.where(off_q[:, None] >= pos[None, :], qk, float("-inf"))
-        # one sparse block per K-tile -> max over the 128 positions
         score = tl.max(qk, axis=1)  # [BLOCK_SIZE_Q]
         s_ptrs = (
             score_ptr
@@ -184,13 +151,7 @@ def _index_block_score_kernel(
         tl.store(s_ptrs, score, mask=q_store_mask)
 
 
-# ---------------------------------------------------------------------------
-# Top-k selection over per-token block scores (layout-agnostic). block_size_q
-# is 1 for M3, so top-k is computed per query token.
-# ---------------------------------------------------------------------------
-# since prefill metadata is sliced from mixed batch metadata, prefix_lens
-# might lose pointer alignment, which trigger Triton recompiles. we don't actually
-# need pointer alignment for those tensors anyway because we do scalar load.
+# Bitonic fallback for rows unsupported by the streaming and radix selectors.
 @triton.heuristics({"BLOCK_SIZE_T": lambda args: triton.next_power_of_2(args["topk"])})
 @triton.autotune(
     configs=[
@@ -282,19 +243,8 @@ def _topk_index_kernel_fallback(
     tl.store(ti_ptrs, topk_idx.to(ti_ptrs.dtype.element_ty), mask=store_mask)
 
 
-# ---------------------------------------------------------------------------
-# Streaming Top-K adapted to MSA prefill semantics.
-#
-# The reference implementation is ``FlagTree/python/tutorials/tle/03-topk.py``
-# and operates on a uniform 2-D [M, N] tensor.  This adapted kernel keeps the
-# MSA row mapping, per-query causal length, forced init/local blocks, NaN
-# handling, output layout, and -1 padding.  Only the row-local selection engine
-# is replaced by the packed-key ``tl.topk`` + ``tl.bitonic_merge`` algorithm.
-#
-# This path intentionally remains separate from ``_topk_index_kernel_fallback``
-# so unsupported shapes preserve the previous behavior.  The streaming
-# implementation uses only standard Triton APIs; it does not depend on TLE.
-# ---------------------------------------------------------------------------
+# Adapted from FlagTree/python/tutorials/tle/03-topk.py. Pack scores with
+# inverted block IDs so smaller IDs win ties in the streaming selection.
 @triton.jit
 def _streaming_topk_fpval_to_key(x_bits):
     sign_bit = tl.full(x_bits.shape, 0x80000000, dtype=tl.uint32)
@@ -364,9 +314,7 @@ def _topk_index_kernel_streaming(
     off_t = tl.arange(0, BLOCK_SIZE_T)
     ti_ptrs = ti_ptr + (block_start + pid_q) * stride_ti_n + pid_h * stride_ti_h + off_t * stride_ti_t
 
-    # When N <= K every visible block must be selected.  The normal streaming
-    # path also returns these ids in ascending order, so this is exactly the
-    # same output without loading or sorting scores.
+    # When all visible pages fit, return their IDs without sorting.
     if valid_blocks <= topk:
         topk_idx = tl.where(off_t < valid_blocks, off_t, -1)
         tl.store(ti_ptrs, topk_idx.to(ti_ptrs.dtype.element_ty))
@@ -374,8 +322,7 @@ def _topk_index_kernel_streaming(
 
     off_k = tl.arange(0, BLOCK_SIZE_K)
 
-    # Start from the last (possibly partial) tile.  All preceding tiles are
-    # full, matching the order used by the source streaming kernel.
+    # Start with the partial tile so all remaining tiles are full.
     num_tiles = tl.cdiv(valid_blocks, BLOCK_SIZE_K)
     tile_start = (num_tiles - 1) * BLOCK_SIZE_K
     block_idx = tile_start + off_k
@@ -431,9 +378,7 @@ def _topk_index_kernel_streaming(
         packed = (score_key.to(tl.uint64) << 16) | index_key.to(tl.uint64)
         acc = tl.maximum(acc, tl.topk(packed, BLOCK_SIZE_T))
 
-    # Match the source streaming implementation's output convention: rotate
-    # the index key into the high bits, then sort selected blocks by ascending
-    # logical block id.
+    # Sort the selected block IDs in ascending order.
     acc = (acc << 48) | (acc >> 16)
     acc = tl.sort(acc, descending=True)
     selected_index_key = (acc >> 48).to(tl.uint32)
@@ -444,14 +389,8 @@ def _topk_index_kernel_streaming(
     tl.store(ti_ptrs, topk_idx.to(ti_ptrs.dtype.element_ty))
 
 
-# ---------------------------------------------------------------------------
-# TLE shared-memory Radix Select for wide Prefill rows.
-#
-# This adapts ``FlagTree/python/tutorials/tle/03-topk.py`` to MSA metadata.
-# Unlike the tutorial's atomic output compaction, the final pass scans block ids
-# in ascending order and uses prefix sums.  Equal scores therefore use the same
-# smaller-block-id tie-break as the packed-key streaming path.
-# ---------------------------------------------------------------------------
+# Radix selection uses a shared histogram, then scans IDs in ascending
+# order so ties match the streaming path.
 @triton.jit
 def _load_prefill_topk_score(
     score_row,
@@ -483,7 +422,8 @@ def _load_prefill_topk_score(
     return score, valid
 
 
-if _HAS_TLE:
+if has_triton_tle(3, 6, 0, required_api=("gpu.alloc", "gpu.local_ptr", "gpu.smem")):
+    import triton.experimental.tle.language as tle
 
     @triton.jit(do_not_specialize_on_alignment=["prefix_lens"])
     def _topk_index_kernel_radix_tle(
@@ -528,8 +468,7 @@ if _HAS_TLE:
         off_t = tl.arange(0, BLOCK_SIZE_T)
         output_row = ti_ptr + (block_start + pid_q) * stride_ti_n + pid_h * stride_ti_h
 
-        # Per-row Identity path.  It is particularly important for early
-        # Prefill queries, whose causal range has not yet grown beyond K.
+        # Early causal rows can return all visible pages without a histogram.
         if valid_blocks <= topk:
             topk_idx = tl.where(off_t < valid_blocks, off_t, -1)
             tl.store(
@@ -545,7 +484,6 @@ if _HAS_TLE:
         one = tl.full([BLOCK_SIZE_K], 1, tl.int32)
         n_tiles = tl.cdiv(valid_blocks, BLOCK_SIZE_K)
 
-        # The histogram is CTA-local, exactly as in the TLE tutorial.
         smem_counts = tle.gpu.alloc(
             [RADIX_SIZE],
             dtype=tl.int32,
@@ -602,11 +540,8 @@ if _HAS_TLE:
             desired_mask = desired_mask | (radix_mask_u32 << digit_pos)
             k_to_find = k_to_find - counts_gt
 
-        # At this point ``desired`` is the exact threshold key and
-        # ``k_to_find`` is how many threshold-equal elements are still needed.
-        # Scan once in ascending block-id order, emitting all greater keys and
-        # the first equal keys.  This combines the tutorial's two collection
-        # passes and makes ties deterministic.
+        # Emit scores above the threshold and take the first k_to_find ties
+        # in ascending block order.
         written = tl.full((), 0, dtype=tl.int32)
         equal_seen = tl.full((), 0, dtype=tl.int32)
         for tile in tl.range(0, n_tiles):
@@ -641,13 +576,8 @@ else:
     _topk_index_kernel_radix_tle = None
 
 
-# ---------------------------------------------------------------------------
-# Decode index-score kernel (split-K over seq blocks). Decode batches are
-# flattened request-major, with a runtime query length used to map each query
-# token back to its request metadata. Chunk counts depend only on shape
-# constants so the grid is fixed within a cuda graph. The score scale is omitted
-# because decode only consumes block ordering.
-# ---------------------------------------------------------------------------
+# Decode batches are request-major. Split pages across a shape-dependent
+# grid and omit the common score scale, which cannot change the ranking.
 @triton.jit(do_not_specialize=["num_kv_chunks", "decode_query_len"])
 def _decode_index_score_kernel(
     q_ptr,  # idx_q: [total_q, num_idx_heads, head_dim]
@@ -673,7 +603,6 @@ def _decode_index_score_kernel(
     BLOCK_SIZE_K: tl.constexpr,  # == SPARSE_BLOCK_SIZE (128)
     BLOCK_SIZE_Q: tl.constexpr,
     num_kv_chunks,
-    USE_PDL: tl.constexpr,
 ):
     BLOCK_SIZE_HQ: tl.constexpr = num_idx_heads * BLOCK_SIZE_Q
     pid_r = tl.program_id(0)
@@ -684,20 +613,15 @@ def _decode_index_score_kernel(
     q_mask = q_offsets < decode_query_len
     q_ids = pid_r * decode_query_len + q_offsets
 
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
-
     seq_len = tl.load(seq_lens + pid_r)
     query_pos = seq_len - decode_query_len + q_offsets
-    # Full-CG padding uses zero-length request rows. Clamp to an empty
-    # attention range instead of letting padded rows produce negative lengths.
+    # Padded requests have zero length and no visible keys.
     kv_len = tl.maximum(query_pos + 1, 0)
     num_blocks_q = (kv_len + BLOCK_SIZE_K - 1) // BLOCK_SIZE_K
     kv_len_max = tl.max(tl.where(q_mask, kv_len, 0), axis=0)
     num_blocks = (kv_len_max + BLOCK_SIZE_K - 1) // BLOCK_SIZE_K
 
-    # block-aligned fixed-count split: grid independent of seq_len (cuda graph).
+    # Keep the grid independent of runtime sequence lengths.
     chunk_size_blocks = (num_blocks + num_kv_chunks - 1) // num_kv_chunks
     chunk_start_block = pid_c * chunk_size_blocks
     chunk_end_block = tl.minimum(chunk_start_block + chunk_size_blocks, num_blocks)
@@ -706,7 +630,7 @@ def _decode_index_score_kernel(
     off_k = tl.arange(0, BLOCK_SIZE_K)  # positions within a 128-block
     off_d = tl.arange(0, head_dim)
     bt_row = block_table_ptr + pid_r * stride_bt_b
-    # Force-select init (1e30) and local (1e29, higher priority) blocks.
+    # Local blocks override the initial-block score where the ranges overlap.
     local_start = tl.maximum(0, num_blocks_q - local_blocks)
     # Query vectors for all index heads in a small spec-decode block.
     q = tl.load(
@@ -718,16 +642,15 @@ def _decode_index_score_kernel(
         page = tl.load(bt_row + blk).to(tl.int64)
         pos = blk * BLOCK_SIZE_K + off_k
         pos_mask = pos[:, None] < kv_len[None, :]
-        # we don't need masked load for K, because KV cache ensures
-        # allocation is multiple of BLOCK_SIZE_K.
-        # for tokens beyond seqlen, they will be masked in qk later.
+        # Read the full page and mask tokens beyond the causal boundary below.
         k = tl.load(
             ik_cache_ptr + page * stride_ik_blk + off_k[:, None] * stride_ik_pos + off_d * stride_ik_d,
         )  # [N,D]
-        # fp32 accumulation is required for the fp8 (e4m3) index cache: q/k are
-        # loaded in their stored dtype (bf16 or e4m3) and the MMA accumulates in
-        # fp32 so the per-block max score is exact for the fp8 indexer too.
-        kq = tl.dot(k, q, out_dtype=tl.float32)  # [N,HQ]
+        # A single query is a matrix-vector product. Avoid a mostly empty MMA tile.
+        if BLOCK_SIZE_HQ == 1:
+            kq = tl.sum(k.to(tl.float32) * tl.trans(q).to(tl.float32), axis=1)[:, None]
+        else:
+            kq = tl.dot(k, q, out_dtype=tl.float32)  # [N,HQ]
         kq = tl.where(pos_mask & q_mask[None, :], kq, float("-inf"))
         score = tl.max(kq, axis=0)  # [HQ]
         is_visible_block = blk < num_blocks_q
@@ -741,10 +664,8 @@ def _decode_index_score_kernel(
         )
 
 
-# ---------------------------------------------------------------------------
 # Decode top-k: identity for N <= K, otherwise per-chunk partial top-k plus a
 # merge. Forced init/local blocks are already encoded in the scores.
-# ---------------------------------------------------------------------------
 @triton.jit(do_not_specialize=["decode_query_len"])
 def _decode_topk_identity_kernel(
     ti_final_ptr,  # [num_idx_heads, total_q, topk]
@@ -756,17 +677,12 @@ def _decode_topk_identity_kernel(
     stride_tif_b,
     stride_tif_t,
     BLOCK_SIZE_T: tl.constexpr,
-    USE_PDL: tl.constexpr,
 ):
     """Emit every visible block when the padded maximum cannot exceed K."""
     pid_b = tl.program_id(0)
     pid_h = tl.program_id(1)
     req_id = pid_b // decode_query_len
     q_offset = pid_b - req_id * decode_query_len
-
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
 
     seq_len = tl.load(seq_lens + req_id)
     query_pos = seq_len - decode_query_len + q_offset
@@ -791,9 +707,7 @@ def _decode_topk_identity_kernel(
         triton.Config({"BLOCK_SIZE_K": 128}, num_warps=4, num_stages=3),
         triton.Config({"BLOCK_SIZE_K": 64}, num_warps=2, num_stages=2),
     ],
-    # chunk_blocks changes with sequence length and the requested number of
-    # partial Top-K chunks.  Tune each workload independently instead of
-    # reusing the configuration selected by the first topk=16 shape.
+    # The reduction width also depends on sequence length and split count.
     key=["topk", "chunk_blocks"],
 )
 @triton.jit(do_not_specialize=["chunk_blocks", "decode_query_len"])
@@ -819,7 +733,6 @@ def _topk_index_partial_kernel(
     stride_ti_t,
     BLOCK_SIZE_K: tl.constexpr,
     BLOCK_SIZE_T: tl.constexpr,
-    USE_PDL: tl.constexpr,
 ):
     tl.static_assert(topk < BLOCK_SIZE_K)
     pid_b = tl.program_id(0)  # flattened query-token id
@@ -828,13 +741,9 @@ def _topk_index_partial_kernel(
     req_id = pid_b // decode_query_len
     q_offset = pid_b - req_id * decode_query_len
 
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-
     seq_len = tl.load(seq_lens + req_id)
     query_pos = seq_len - decode_query_len + q_offset
-    # Full-CG padding uses zero-length request rows. Clamp to an empty
-    # attention range instead of letting padded rows produce negative lengths.
+    # Padded requests have zero length and no visible keys.
     kv_len = tl.maximum(query_pos + 1, 0)
     num_blocks = (kv_len + block_size - 1) // block_size
 
@@ -874,9 +783,6 @@ def _topk_index_partial_kernel(
             topk_score, topk_idx = _bitonic_merge(topk_score_new, topk_idx_new.to(tl.int32), n_dims, True, n_dims)
         else:
             topk_score, topk_idx = _bitonic_merge(topk_score, topk_idx.to(tl.int32), n_dims, True, n_dims)
-
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
 
     # Extract first BLOCK_SIZE_T entries (top-K of this chunk after the sort).
     topk_mask_extract = tl.arange(0, BLOCK_SIZE_K // BLOCK_SIZE_T) == 0
@@ -928,21 +834,15 @@ def _topk_index_merge_kernel(
     num_topk_chunks,
     BLOCK_SIZE_K: tl.constexpr,
     BLOCK_SIZE_T: tl.constexpr,
-    USE_PDL: tl.constexpr,
 ):
     pid_b = tl.program_id(0)  # flattened query-token id
     pid_h = tl.program_id(1)
     req_id = pid_b // decode_query_len
     q_offset = pid_b - req_id * decode_query_len
 
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
-
     seq_len = tl.load(seq_lens + req_id)
     query_pos = seq_len - decode_query_len + q_offset
-    # Full-CG padding uses zero-length request rows. Clamp to an empty
-    # attention range instead of letting padded rows produce negative lengths.
+    # Padded requests have zero length and no visible keys.
     kv_len = tl.maximum(query_pos + 1, 0)
     num_blocks = (kv_len + block_size - 1) // block_size
 
@@ -981,9 +881,7 @@ def _topk_index_merge_kernel(
     tl.store(tif_ptrs, topk_idx_final.to(ti_final_ptr.dtype.element_ty), mask=store_mask)
 
 
-# ---------------------------------------------------------------------------
 # Python wrappers
-# ---------------------------------------------------------------------------
 @torch.no_grad()
 def minimax_m3_index_score(
     idx_q: torch.Tensor,  # [total_q, num_idx_heads, head_dim]
@@ -1014,7 +912,10 @@ def minimax_m3_index_score(
         device=idx_q.device,
     )
     BLOCK_SIZE_Q = 64
-    grid_score = (triton.cdiv(max_query_len, BLOCK_SIZE_Q), batch * num_idx_heads)
+    query_tiles = triton.cdiv(max_query_len, BLOCK_SIZE_Q)
+    row_tiles = query_tiles * batch * num_idx_heads
+    page_splits = max(1, min(max_block, 1024 // max(1, row_tiles)))
+    grid_score = (query_tiles, batch * num_idx_heads, page_splits)
     _index_block_score_kernel[grid_score](
         idx_q,
         index_kv_cache,
@@ -1043,7 +944,7 @@ def minimax_m3_index_score(
 
 def _supports_prefill_selector_input(score: torch.Tensor, topk: int) -> bool:
     """Common correctness boundary for the optimized Prefill selectors."""
-    if score.device.type != "cuda":
+    if score.device.type != "musa":
         return False
     if score.dtype != torch.float32 or score.ndim != 3:
         return False
@@ -1058,7 +959,7 @@ def _can_use_radix_prefill_topk(
     max_query_len: int,
 ) -> bool:
     """Use Radix for a short Prefill chunk over a wide existing context."""
-    if not _HAS_TLE or _topk_index_kernel_radix_tle is None:
+    if _topk_index_kernel_radix_tle is None:
         return False
     if not _supports_prefill_selector_input(score, topk):
         return False
@@ -1117,9 +1018,7 @@ def _streaming_prefill_launch_config(
     topk: int,
 ) -> tuple[int, int]:
     """Choose Streaming resources from MSA's padded max-block dimension."""
-    # MSA rows have different valid_blocks, but they share this padded upper
-    # bound.  Cap the normal tile at 1024 as in TLE, then enlarge only when K
-    # itself needs more lanes.  No synthetic kernel argument is required.
+    # Cap the tile at 1024 unless topk itself requires more lanes.
     block_size = max(
         64,
         topk,
@@ -1157,7 +1056,7 @@ def minimax_m3_index_topk(
 
     When ``out`` is provided (a ``[num_idx_heads, >=total_q, topk]`` buffer), the
     result is written into ``out[:, :total_q, :]`` instead of a fresh tensor --
-    used to keep the top-k output at a stable address for cudagraph capture.
+    used to keep the top-k output at a stable address for graph capture.
     """
     num_idx_heads = score.shape[0]
     batch = cu_seqlens_q.shape[0] - 1
@@ -1207,9 +1106,7 @@ def minimax_m3_index_topk(
             )
             return topk_idx
         except TritonError:
-            # Some CUDA/Triton combinations expose the TLE module but cannot
-            # lower this shared-memory kernel.  Remember the failed compile
-            # configuration so later calls do not repeatedly pay that cost.
+            # Avoid retrying a failed radix specialization on every call.
             _FAILED_RADIX_CONFIGS.add((block_size_k, topk))
             path = "streaming" if _can_use_streaming_prefill_topk(score, topk) else "fallback"
 
@@ -1246,7 +1143,7 @@ def minimax_m3_index_decode_score(
     max_decode_query_len: int,
     score_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Decode index block-score (split-K, cudagraph-safe); no top-k.
+    """Decode index block-score (split-K, graph-safe); no top-k.
 
     Returns score [num_kv_heads, total_q, >=max_block] (fp32; init/local blocks
     forced to 1e30/1e29). When ``score_out`` is given the scores are written into
@@ -1259,26 +1156,13 @@ def minimax_m3_index_decode_score(
     assert decode_query_len <= max_decode_query_len
     assert total_q == seq_lens.shape[0] * decode_query_len
     max_block = triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE)
-    use_pdl = current_platform.is_arch_support_pdl()
-    # `launch_pdl` is a Triton runtime kwarg only some backends accept (CUDA
-    # SM9+); this ROCm Triton rejects it even when False ("Keyword argument
-    # launch_pdl was specified but unrecognised"). Only pass it when PDL is
-    # actually supported -- on ROCm use_pdl is always False, so it's omitted.
-    pdl_kwargs: dict[str, bool | int] = {}
-    if use_pdl:
-        pdl_kwargs.update({"launch_pdl": True})
-    # TP=1 spec decode scores a wide 4-head x 4-position query tile per K block;
-    # reduce stages to ease memory/register pressure. Keep no-spec and TP=4
-    # single-head codegen unchanged.
-    score_kwargs = pdl_kwargs.copy()
+    score_kwargs: dict[str, int] = {}
+    # Wider speculative decode tiles need fewer stages to limit register pressure.
     if num_idx_heads > 1 and max_decode_query_len > 1:
         score_kwargs.update({"num_warps": 4, "num_stages": 2})
 
-    # Defaults tuned for the qlen=1, single-index-head decode path. Preserve the
-    # original launch policy for wider multi-head/spec-decode workloads unless
-    # the caller explicitly sets an environment override.
     use_single_query_defaults = num_idx_heads == 1 and max_decode_query_len == 1
-    default_score_warps = "4" if use_single_query_defaults else None
+    default_score_warps = "8" if use_single_query_defaults else None
     default_score_stages = "4" if use_single_query_defaults else None
     configured_score_warps = os.getenv("FLAG_ATTN_INDEX_SCORE_NUM_WARPS", default_score_warps)
     if configured_score_warps is not None:
@@ -1304,16 +1188,14 @@ def minimax_m3_index_decode_score(
             dtype=torch.float32,
             device=idx_q.device,
         )
-    # split-K over seq blocks; chunk count depends only on shape constants so
-    # the grid is fixed within a cuda graph.
-    TARGET_GRID = 512
-    MAX_NUM_KV_CHUNKS = 256
+    # Use shape bounds so graph replay can reuse the same grid.
+    TARGET_GRID = 4096 if use_single_query_defaults else 512
+    MAX_NUM_KV_CHUNKS = 1024 if use_single_query_defaults else 256
     # Use the configured max decode length to avoid Triton recompiles when
     # switching between qlen=1 and spec-decode verification batches.
     BLOCK_SIZE_Q = triton.next_power_of_2(max_decode_query_len)
     score_ctas_per_chunk = seq_lens.shape[0]
-    default_score_chunks = "512" if use_single_query_defaults else None
-    configured_score_chunks = os.getenv("FLAG_ATTN_INDEX_SCORE_CHUNKS", default_score_chunks)
+    configured_score_chunks = os.getenv("FLAG_ATTN_INDEX_SCORE_CHUNKS")
     if configured_score_chunks is None:
         target = max(
             1,
@@ -1329,6 +1211,7 @@ def minimax_m3_index_decode_score(
             raise ValueError(
                 "FLAG_ATTN_INDEX_SCORE_CHUNKS must be one of " "32, 64, 128, 256, 512; " f"got {num_kv_chunks}"
             )
+    num_kv_chunks = max(1, min(max_block, num_kv_chunks))
     grid_score = (seq_lens.shape[0], num_kv_chunks)
     _decode_index_score_kernel[grid_score](
         idx_q,
@@ -1354,7 +1237,6 @@ def minimax_m3_index_decode_score(
         BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
         BLOCK_SIZE_Q=BLOCK_SIZE_Q,
         num_kv_chunks=num_kv_chunks,
-        USE_PDL=use_pdl,
         **score_kwargs,
     )
     return score
@@ -1377,11 +1259,11 @@ def minimax_m3_index_decode(
     score_out: torch.Tensor | None = None,
     precomputed_score: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Decode index block-score + dispatched top-k (cudagraph-safe).
+    """Decode index block-score + dispatched top-k (graph-safe).
 
     Returns topk_idx [num_kv_heads, total_q, topk] (0-indexed block ids, -1 pad).
     When ``out`` ([num_kv_heads, >=total_q, topk]) is given, writes into
-    ``out[:, :total_q, :]`` (stable address for cudagraph) instead of allocating.
+    ``out[:, :total_q, :]`` (stable address for graph capture) instead of allocating.
     When ``score_out`` ([num_kv_heads, total_q, >=max_block]) is given, the block
     scores are written into it (read back by the top-k) instead of a fresh
     tensor -- used to share a unified score buffer with the prefill side. Reads
@@ -1396,10 +1278,6 @@ def minimax_m3_index_decode(
     assert total_q == seq_lens.shape[0] * decode_query_len
     batch = total_q
     max_block = triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE)
-    use_pdl = current_platform.is_arch_support_pdl()
-    pdl_kwargs: dict[str, bool | int] = {}
-    if use_pdl:
-        pdl_kwargs.update({"launch_pdl": True})
 
     block_size_t = triton.next_power_of_2(topk)
     if max_block <= topk:
@@ -1428,8 +1306,6 @@ def minimax_m3_index_decode(
                 max_decode_query_len,
                 score_out=score_out,
             )
-        identity_use_pdl = use_pdl and score_out is not None
-        identity_pdl_kwargs = pdl_kwargs if identity_use_pdl else {}
         _decode_topk_identity_kernel[(batch, num_idx_heads)](
             topk_idx,
             seq_lens,
@@ -1440,8 +1316,6 @@ def minimax_m3_index_decode(
             topk_idx.stride(1),
             topk_idx.stride(2),
             BLOCK_SIZE_T=block_size_t,
-            USE_PDL=identity_use_pdl,
-            **identity_pdl_kwargs,
         )
         return topk_idx
 
@@ -1481,7 +1355,7 @@ def minimax_m3_index_decode(
             device=idx_q.device,
         )
 
-    # Chunk count is shape-constant (cudagraph-safe), capped so the merge sorts
+    # Chunk count is shape-constant (graph-safe), capped so the merge sorts
     # pow2(num_topk_chunks * pow2(topk)) candidates.
     TOPK_TARGET_GRID = 64
     configured_topk_chunks = int(os.getenv("FLAG_ATTN_INDEX_TOPK_CHUNKS", "4"))
@@ -1527,8 +1401,6 @@ def minimax_m3_index_decode(
         topk_idx_partial.stride(1),
         topk_idx_partial.stride(2),
         topk_idx_partial.stride(3),
-        USE_PDL=use_pdl,
-        **pdl_kwargs,
     )
     _topk_index_merge_kernel[(batch, num_idx_heads)](
         topk_score_partial,
@@ -1550,7 +1422,5 @@ def minimax_m3_index_decode(
         topk_idx.stride(1),
         topk_idx.stride(2),
         num_topk_chunks=num_topk_chunks,
-        USE_PDL=use_pdl,
-        **pdl_kwargs,
     )
     return topk_idx

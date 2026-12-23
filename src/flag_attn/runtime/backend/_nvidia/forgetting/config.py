@@ -42,4 +42,4 @@ def get_fwd_config(B, H, M, N, D, causal):
     return (BLOCK_M, BLOCK_N, num_stages, num_warps)
 
 
-from flag_attn.forgetting.naive import _generic_fwd_config
+from flag_attn.forgetting.parallel import _generic_fwd_config

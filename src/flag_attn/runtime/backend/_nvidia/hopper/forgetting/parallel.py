@@ -8,7 +8,7 @@ Hq % Hkv == 0 and D in {16, 32, 60, 64, 100, 128}.
 Use torch.inference_mode(), head_first=False and seq_start=None.
 The TLE path requires a compatible Triton 3.6 / FlagTree compiler. M > 1 uses
 explicit TMA + WGMMA; M = 1 uses TMA + vector reductions to preserve
-reference rounding. No backward, CUDA Graph or cached attention output.
+FP32 QK products. No backward, CUDA Graph or cached attention output.
 
 The Torch 2.10 prefix specialization matches its accumulation tree.
 Other Torch versions retain torch.cumsum and require fresh validation.
@@ -308,7 +308,7 @@ if TLE_AVAILABLE:
                 nxt=(it+1)%SLOTS
                 tle.gpu.copy(KDESC,ks.slot(nxt),[BN,D],[b*N+start+BN,hk*D],barrier=kb[nxt])
                 tle.gpu.copy(VDESC,vs.slot(nxt),[BN,D],[b*N+start+BN,hk*D],barrier=vb[nxt])
-            product=tle.gpu.set_layout((q[None,:]*k).to(dtype).to(tl.float32),PV_LAYOUT)
+            product=tle.gpu.set_layout(q[None,:].to(tl.float32)*k.to(tl.float32),PV_LAYOUT)
             score=tl.sum(product,1)[:,None]*scale
             # A nonzero masked filler avoids CSE with the D-wide zero accumulator.
             # Invalid logits are replaced by -inf below, so this filler is unobservable.

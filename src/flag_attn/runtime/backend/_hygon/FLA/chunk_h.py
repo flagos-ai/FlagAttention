@@ -369,32 +369,34 @@ def chunk_fwd_kernel_h_v2_cumsum(
     i_k, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
     NT = tl.cdiv(T, BT)
+    FULL_TILES: tl.constexpr = V == 64 and K == 64
+    CHECK: tl.constexpr = () if FULL_TILES else (0, 1)
     bos = i_b * T
-    i_v = 0
     b_h0 = tl.zeros([BK, BV], dtype=tl.float32)
-    b_h1 = tl.zeros([BK, BV], dtype=tl.float32)
+    if V > BV:
+        b_h1 = tl.zeros([BK, BV], dtype=tl.float32)
     for i_t in range(NT):
         o_h = ((i_b * NT + i_t) * H + i_h).to(tl.int64) * K * V
         p_h0 = tl.make_block_ptr(h + o_h, (K, V), (V, 1), (i_k * BK, 0), (BK, BV), (1, 0))
-        p_h1 = tl.make_block_ptr(h + o_h, (K, V), (V, 1), (i_k * BK, BV), (BK, BV), (1, 0))
-        tl.store(p_h0, b_h0.to(p_h0.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(p_h0, b_h0.to(p_h0.dtype.element_ty), boundary_check=CHECK)
+        if V > BV:
+            p_h1 = tl.make_block_ptr(h + o_h, (K, V), (V, 1), (i_k * BK, BV), (BK, BV), (1, 0))
+            tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), boundary_check=CHECK)
 
         p_k = tl.make_block_ptr(k + (bos * H + i_h) * K, (K, T), (1, H * K), (i_k * BK, i_t * BT), (BK, BT), (0, 1))
         p_g = tl.make_block_ptr(g + (bos * H + i_h) * K, (K, T), (1, H * K), (i_k * BK, i_t * BT), (BK, BT), (0, 1))
         p_gk_out = tl.make_block_ptr(gk_out + (bos * H + i_h) * K, (K, T), (1, H * K), (i_k * BK, i_t * BT), (BK, BT), (0, 1))
         p_v0 = tl.make_block_ptr(v + (bos * H + i_h) * V, (T, V), (H * V, 1), (i_t * BT, 0), (BT, BV), (1, 0))
-        p_v1 = tl.make_block_ptr(v + (bos * H + i_h) * V, (T, V), (H * V, 1), (i_t * BT, BV), (BT, BV), (1, 0))
 
-        b_g = tl.load(p_g, boundary_check=(0, 1)).to(tl.float32)
+        b_g = tl.load(p_g, boundary_check=CHECK).to(tl.float32)
         b_gk = tl.cumsum(b_g, axis=1) * 1.4426950216
-        tl.store(p_gk_out, b_gk.to(p_gk_out.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(p_gk_out, b_gk.to(p_gk_out.dtype.element_ty), boundary_check=CHECK)
         # Reuse the tile-local cumulative decay; keep publishing gk_out above.
-        last_col = min((i_t + 1) * BT, T) - 1 - i_t * BT
+        last_col = BT - 1 if FULL_TILES else min((i_t + 1) * BT, T) - 1 - i_t * BT
         b_gk_last = tl.sum(
             tl.where(tl.arange(0, BT)[None, :] == last_col, b_gk, 0.0), axis=1
         )
-        b_k = tl.load(p_k, boundary_check=(0, 1))
+        b_k = tl.load(p_k, boundary_check=CHECK)
         b_k = (b_k * exp2(b_gk_last[:, None] - b_gk)).to(b_k.dtype)
         if STORE_KBAR:
             p_kbar = tl.make_block_ptr(
@@ -405,14 +407,16 @@ def chunk_fwd_kernel_h_v2_cumsum(
                 (BK, BT),
                 (0, 1),
             )
-            tl.store(p_kbar, b_k.to(p_kbar.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(p_kbar, b_k.to(p_kbar.dtype.element_ty), boundary_check=CHECK)
         decay = exp2(b_gk_last)[:, None]
         b_h0 *= decay
-        b_h1 *= decay
-        b_v0 = tl.load(p_v0, boundary_check=(0, 1))
-        b_v1 = tl.load(p_v1, boundary_check=(0, 1))
+        b_v0 = tl.load(p_v0, boundary_check=CHECK)
         b_h0 += tl.dot(b_k, b_v0)
-        b_h1 += tl.dot(b_k, b_v1)
+        if V > BV:
+            p_v1 = tl.make_block_ptr(v + (bos * H + i_h) * V, (T, V), (H * V, 1), (i_t * BT, BV), (BT, BV), (1, 0))
+            b_v1 = tl.load(p_v1, boundary_check=CHECK)
+            b_h1 *= decay
+            b_h1 += tl.dot(b_k, b_v1)
 
 @triton.heuristics(
     {
@@ -679,13 +683,15 @@ def chunk_fwd_h(
         and not state_v_first
         and not states_in_fp32
         and cu_seqlens is None
-        and V >= 256
+        and (V >= 256 or (V == 128 and tune_wide_gla and k_pretransformed))
     )
 
     if use_v2:
         # A wider V group and one pipeline stage reduce the split scan time on BW1000.
-        BV = 128 if tune_wide_gla else 64
-        launch_options = {"num_warps": 8, "num_stages": 1} if tune_wide_gla else {}
+        BV = 128 if tune_wide_gla and V >= 256 else 64
+        launch_options = (
+            {"num_warps": 4, "num_stages": 1} if tune_wide_gla else {}
+        )
         grid_v2 = lambda meta: (
             triton.cdiv(K, meta["BK"]),
             triton.cdiv(V, 2 * meta["BV"]),
@@ -753,7 +759,9 @@ def chunk_fwd_h_fused_cumsum(
     # without the register pressure observed with BK=64. These are the
     # measured production tiles; runtime tile overrides are intentionally not
     # exposed.
-    if V >= 512:
+    if K == V == 64:
+        BK, BV, num_warps = 16, 64, 4
+    elif V >= 512:
         # On BW, BK=32 with eight warps is faster than widening BK to 64:
         # it preserves occupancy while parallelizing the long K reduction.
         BK, BV, num_warps = 32, 64, 8
@@ -785,6 +793,7 @@ def chunk_fwd_h_fused_cumsum(
         BV=BV,
         STORE_KBAR=use_pretransformed_k,
         num_warps=num_warps,
+        num_stages=1 if K == V and K in (64, 128) else 2,
     )
     if n_groups > 1:
         chunk_fwd_kernel_h_v2[(triton.cdiv(K, BK), n_groups - 1, B * H)](

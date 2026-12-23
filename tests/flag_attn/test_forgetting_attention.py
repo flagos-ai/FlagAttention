@@ -24,12 +24,72 @@ from flag_attn.testing import backend as test_backend
 from flag_attn.testing.forgetting import (
     ForgettingCase,
     assert_bitwise,
-    call_official,
     call_optimized,
     case_id,
     make_inputs,
 )
 from flag_attn.utils import has_triton_tle
+
+
+def _torch_acp_reference(inputs, case, threshold=-10.0, scale=None):
+    """PyTorch causal Forgetting Attention using ACP key-block pruning."""
+    q, k, v, gate = inputs
+    b, m, hq, d = q.shape
+    n = k.shape[1]
+    groups = hq // k.shape[2]
+    if groups != 1:
+        k = k.repeat_interleave(groups, dim=2)
+        v = v.repeat_interleave(groups, dim=2)
+    q = q.transpose(1, 2)
+    k = k.transpose(1, 2)
+    q = q.float()
+    k = k.float()
+    v = v.float().transpose(1, 2)
+    prefix = gate.transpose(1, 2).cumsum(-1, dtype=torch.float32)
+    block_m = 1 if m == 1 else 128
+    block_n = 16 if m == 1 else (64 if test_backend.runtime.device.vendor_name == "ascend" or d <= 64 else 128)
+    key_ends = torch.arange(block_n - 1, n + block_n - 1, block_n, device=q.device).clamp_max(n - 1)
+    end_prefix = prefix.index_select(-1, key_ends)
+    output = torch.empty((b, hq, m, d), device=q.device, dtype=torch.float32)
+    sm_scale = case.scale if scale is None else scale
+
+    for query_start in range(0, m, block_m):
+        query_end = min(query_start + block_m, m)
+        positions = n - m + torch.arange(query_start, query_end, device=q.device)
+        anchor = prefix[..., n - m + query_start]
+        first_key = ((anchor[..., None] - end_prefix) < threshold).sum(-1) * block_n
+        key_start = int(first_key.min().item())
+        key_end = min(n, n - m + query_end)
+        keys = torch.arange(key_start, key_end, device=q.device)
+        if m == 1:
+            scores = (
+                q[:, :, query_start:query_end].unsqueeze(-2)
+                * k[:, :, key_start:key_end].unsqueeze(-3)
+            ).sum(-1)
+        else:
+            scores = torch.matmul(q[:, :, query_start:query_end], k[:, :, key_start:key_end].transpose(-1, -2))
+        scores = scores * sm_scale
+        scores = scores + prefix.index_select(-1, positions)[..., :, None] - prefix.index_select(-1, keys)[..., None, :]
+        valid = (keys[None, None, None, :] >= first_key[..., None, None]) & (
+            keys[None, None, None, :] <= positions[None, None, :, None]
+        )
+        scores = scores.masked_fill(~valid, -float("inf"))
+        probabilities = torch.softmax(scores, dim=-1)
+        output[:, :, query_start:query_end] = torch.matmul(probabilities, v[:, :, key_start:key_end])
+    return output.transpose(1, 2).to(inputs[0].dtype)
+
+
+def _assert_matches_torch_acp(actual, expected):
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    assert torch.isfinite(actual).all().item()
+    assert torch.isfinite(expected).all().item()
+    reference = expected.float()
+    difference = actual.float() - reference
+    error_rms = difference.square().mean().sqrt().item()
+    reference_rms = reference.square().mean().sqrt().item()
+    error_ratio = error_rms / (reference_rms + 1e-8)
+    assert error_ratio < 0.005, f"relative RMS error {error_ratio:.6f} exceeds 0.005"
 
 
 def _case(
@@ -98,13 +158,14 @@ pytestmark = [
 @pytest.mark.parametrize("case", CASES, ids=case_id)
 @pytest.mark.parametrize("seed", [0, 1])
 @torch.inference_mode()
-def test_forgetting_attention_matches_official(case, seed):
+def test_forgetting_attention_matches_torch_acp(case, seed):
     inputs = make_inputs(case, seed)
-    expected = call_official(inputs, case)
+    expected = _torch_acp_reference(inputs, case)
     cold = call_optimized(inputs, case)
     warm = call_optimized(inputs, case)
-    assert_bitwise(cold, expected)
-    assert_bitwise(warm, expected)
+    _assert_matches_torch_acp(cold, expected)
+    _assert_matches_torch_acp(warm, expected)
+    assert_bitwise(cold, warm)
 
 
 @pytest.mark.parametrize(
@@ -138,14 +199,15 @@ def test_forgetting_attention_launch_reuse(dtype):
     case = _reuse_case(dtype)
     inputs = make_inputs(case, 37)
     for threshold, scale in [(-10.0, 1), (-5.0, 1.0), (-10.0, 0.125), (0.0, 0.125)]:
-        assert_bitwise(call_optimized(inputs, case, threshold, scale),
-                       call_official(inputs, case, threshold, scale))
+        output = call_optimized(inputs, case, threshold, scale)
+        assert_bitwise(output, call_optimized(inputs, case, threshold, scale))
+        _assert_matches_torch_acp(output, _torch_acp_reference(inputs, case, threshold, scale))
     fresh = tuple(t.clone() for t in inputs)
-    assert_bitwise(call_optimized(fresh, case), call_official(fresh, case))
+    _assert_matches_torch_acp(call_optimized(fresh, case), _torch_acp_reference(fresh, case))
     fresh[0].mul_(0.5)
     fresh[2].neg_()
     fresh[3].mul_(1.125)
-    assert_bitwise(call_optimized(fresh, case), call_official(fresh, case))
+    _assert_matches_torch_acp(call_optimized(fresh, case), _torch_acp_reference(fresh, case))
 
 
 @pytest.mark.parametrize("offset", [0, 1, 2, 3])
@@ -157,7 +219,7 @@ def test_forgetting_attention_gate_alignment(offset):
     shifted = storage[offset:].view_as(gate)
     shifted.copy_(gate)
     inputs = (q, k, v, shifted)
-    assert_bitwise(call_optimized(inputs, case), call_official(inputs, case))
+    _assert_matches_torch_acp(call_optimized(inputs, case), _torch_acp_reference(inputs, case))
 
 
 @torch.inference_mode()
@@ -169,9 +231,9 @@ def test_forgetting_attention_nondefault_stream():
         stream = test_backend.device_fn.Stream()
         with test_backend.device_fn.stream(stream):
             inputs = make_inputs(case, 8)
-            expected = call_official(inputs, case)
+            expected = _torch_acp_reference(inputs, case)
             out = call_optimized(inputs, case)
-            assert_bitwise(out, expected)
+            _assert_matches_torch_acp(out, expected)
         stream.synchronize()
 
 
