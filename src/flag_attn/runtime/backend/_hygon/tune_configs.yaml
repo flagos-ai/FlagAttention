@@ -192,6 +192,15 @@ parallel_parallax_fwd_kernel:
 - {META: {BK: 256, BS: 128}, num_warps: 8, num_stages: 1}
 - {META: {BK: 256, BS: 128}, num_warps: 8, num_stages: 2}
 
+# BW1000 sliding-window inference. SHAPE = [B, T, H, HQ, D, window_size].
+parallel_parallax_fwd_bw1000_window:
+- {META: {SHAPE: [3, 1024, 2, 8, 128, 64], DTYPE: float16, BK: 128, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {SHAPE: [3, 1024, 2, 8, 128, 64], DTYPE: bfloat16, BK: 128, BS: 32}, num_warps: 4, num_stages: 1}
+- {META: {SHAPE: [2, 2048, 2, 8, 64, 256], DTYPE: float16, BK: 64, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {SHAPE: [2, 2048, 2, 8, 64, 256], DTYPE: bfloat16, BK: 64, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {SHAPE: [2, 1024, 2, 2, 64, 200], DTYPE: float16, BK: 64, BS: 64}, num_warps: 4, num_stages: 1}
+- {META: {SHAPE: [2, 1024, 2, 2, 64, 200], DTYPE: bfloat16, BK: 64, BS: 32}, num_warps: 4, num_stages: 2}
+
 parallel_parallax_bwd_kernel_dqr_fused:
 - {META: {BK: 16, BS: 64}, num_warps: 4, num_stages: 1}
 - {META: {BK: 16, BS: 64}, num_warps: 4, num_stages: 2}
