@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 
 import torch
 import triton
+from triton.compiler.errors import CompilationError
+from triton.runtime.errors import OutOfResources
 
 from flag_attn.FLA.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from flag_attn.FLA.chunk_o import chunk_fwd_o
@@ -19,56 +22,44 @@ from .fast_launch import begin_forward, end_forward
 from .fused_ascend import (
     AscendRoute,
     _ascend_route_uses_fast_path,
-    _scratch_enabled,
-    fold_ascend,
     fold_headfirst_strided_trim,
-    fold_trim_enabled,
-    fwd_h_o_2pass_ascend,
-    fwd_h_o_ascend,
-    prep_affine_ascend,
-    prep_w_u_ascend,
 )
-from .fwd_h_ascend import chunk_gated_delta_rule_fwd_h_ascend
 from .kkt import chunk_gated_delta_rule_prep
-from .wy_fast_ascend import (
-    chunk_gated_delta_rule_prep_ascend,
-    chunk_local_cumsum_ascend,
-    recompute_w_u_fwd_ascend,
-)
+from .wy_fast_ascend import recompute_w_u_fwd_ascend
 
 _BT_ENV = "FLAG_ATTN_ASCEND_GDN_BT"
 _FAST_ENV = "FLAG_ATTN_ASCEND_GDN_FAST"
 _FUSE_ENV = "FLAG_ATTN_ASCEND_GDN_FUSE"
 _RAW_INVERSE_ENV = "FLAG_ATTN_ASCEND_GDN_RAW_INVERSE"
-_ONEPASS_SMALL_ENV = "FLAG_ATTN_ASCEND_GDN_ONEPASS_SMALL"
 # Job-count threshold for the Raw inverse prep route (an empirical value for
 # this backend): once the chunk/head grid reaches 1024 jobs the exact two-pass
 # scan plus the Raw inverse pays off even for short sequences (NT >= 2).  Below
 # it the Raw prep adds inverse materialisation work that the grid cannot hide.
 _RAW_INVERSE_MIN_JOBS = 1024
 
-# v1 fold trim (only materialise k_e/k_r) needs the Raw prep path and a grid
-# large enough that the extra qe/vb recompute in the affine kernel is
-# amortised; again an empirical job count for this backend.
-_FOLD_TRIM_MIN_JOBS = 2048
-
 _OFF = {"0", "false", "off", "no"}
 
-# Chunk count from which the exact two-pass state scan is preferred over the
-# fused sequential one (an empirical value for this backend).  For NT < 32 the
-# two-pass scan can still pay off on large grids, so the jobs threshold below
-# is OR-ed in; NT=1 keeps the one-pass path because a second pass cannot pay
-# for itself there.
-_TWOPASS_MIN_CHUNKS = 32
-_TWOPASS_MIN_JOBS = 1024
-# The 8-head grid (one 8-head vector tile, under half of the 20 AIC cores)
-# cannot fill a pass-1 wave, so the extra two-pass launch costs more than the
-# short one-pass recurrence it would accelerate. Keep this specific measured
-# head count on the one-pass scan; other grids keep the chunk/jobs thresholds.
-_ONEPASS_SMALL_HEADS = 8
+@lru_cache(maxsize=1)
+def _has_mixed_core_tle() -> bool:
+    """Return True when the Ascend MIX/TLE extensions are available."""
+    try:
+        from triton.experimental import tle
+        from triton.experimental.tle.language.dsa import extract_slice
+        from triton.experimental.tle.language.dsa.ascend import (
+            PIPE,
+            sub_vec_id,
+            sync_block_set,
+            sync_block_wait,
+        )
+        from triton.experimental.tle.language.raw import call
+    except ImportError:
+        return False
+    return all((hasattr(tle, "scope"), PIPE, sub_vec_id,
+                sync_block_set, sync_block_wait, call, extract_slice))
+
+
 def _use_fused() -> bool:
-    """Fused (fold+prep_w_u+fwd_h_o) is the default; the staged 5-launch path
-    remains available via ``FLAG_ATTN_ASCEND_GDN_FUSE=0`` as a fallback."""
+    """Permit the fixed-length narrow scans by default."""
     forced = os.environ.get(_FUSE_ENV, "").lower()
     return forced not in _OFF if forced else True
 
@@ -93,95 +84,123 @@ def ascend_chunk_size() -> int:
     return value
 
 
-def _use_fast_path(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
-    if os.environ.get(_FAST_ENV, "1").lower() in _OFF:
-        return False
-    # The fused fold kernel tiles v_beta with the K slice, so it requires
-    # K == V; other widths use the legacy path.
-    return (
-        q.dtype in (torch.bfloat16, torch.float16)
-        and k.shape[-1] <= 128
-        and v.shape[-1] <= 128
-        and k.shape[-1] == v.shape[-1]
-    )
-
-
 def _ascend_wu_tile(dim: int) -> int:
     """Return a dot-compatible power-of-two tile, capped at 128."""
     return min(128, max(16, 1 << (dim - 1).bit_length()))
 
 
-def _expect_raw_inverse(q, k, v, beta, cu_seqlens, chunk_size,
-                        expect_two_pass):
-    if not expect_two_pass or cu_seqlens is not None:
-        return False
-    if int(chunk_size) != 64:
-        return False
-    if os.environ.get(_RAW_INVERSE_ENV, "1").lower() in _OFF:
-        return False
-    nt = -(-q.shape[1] // int(chunk_size))
-    jobs = q.shape[0] * nt * beta.shape[2]
-    return (
-        jobs >= _RAW_INVERSE_MIN_JOBS
-        and k.shape[-1] == v.shape[-1]
-        and 0 < k.shape[-1] <= 128
-        and q.dtype in (torch.bfloat16, torch.float16)
-    )
-
-
 def _select_ascend_route(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    beta: torch.Tensor | None = None,
-    cu_seqlens: torch.LongTensor | None = None,
-    chunk_size: int | None = None,
-    *,
-    g: torch.Tensor | None = None,
-    return_aux: bool = True,
-    head_first_strided: bool = False,
-) -> AscendRoute:
-    """Classify the Ascend GDN forward route in one place."""
+    q, k, v, beta=None, cu_seqlens=None, chunk_size=None, *,
+    g=None, return_aux=True, head_first_strided=False,
+    initial_state=None, output_final_state=True,
+):
+    """Classify the aligned narrow paths and legacy."""
     if beta is None:
         beta = g
     if beta is None:
         raise ValueError("_select_ascend_route requires beta or g")
     bt = int(chunk_size) if chunk_size is not None else ascend_chunk_size()
-    if _use_fast_path(q, k, v):
-        if not _use_fused():
-            return AscendRoute.STAGED
-        nt = -(-q.shape[1] // bt)
-        jobs = q.shape[0] * nt * beta.shape[2]
-        onepass_small = (
-            os.environ.get(_ONEPASS_SMALL_ENV, "1").lower() not in _OFF
-            and bt == 64
-            and q.dtype == torch.bfloat16
-            and k.shape[-1] == v.shape[-1]
-            and 0 < k.shape[-1] <= 128
-            and nt >= 8
-            and nt % 2 == 0
-            and q.shape[0] * beta.shape[2] == _ONEPASS_SMALL_HEADS
+    if (return_aux or cu_seqlens is not None or bt != 64 or
+            not head_first_strided or q.shape[1] % bt or
+            k.shape[-1] != v.shape[-1] or k.shape[-1] not in (64, 128) or
+            q.dtype not in (torch.float16, torch.bfloat16) or g is None or
+            not (q.dtype == k.dtype == v.dtype == g.dtype == beta.dtype) or
+            not q.shape[2] or v.shape[2] % q.shape[2] or
+            os.environ.get(_FAST_ENV, "1").lower() in _OFF or
+            os.environ.get(_RAW_INVERSE_ENV, "1").lower() in _OFF or
+            not _use_fused() or not _has_mixed_core_tle()):
+        return AscendRoute.LEGACY
+    nheads = q.shape[0] * v.shape[2]
+    nt = q.shape[1] // bt
+    jobs = nheads * nt
+    if jobs < _RAW_INVERSE_MIN_JOBS or jobs % 4:
+        return AscendRoute.LEGACY
+    if k.shape[-1] == 128:
+        if q.dtype == torch.float16 and (initial_state is not None or not output_final_state
+                                         or nheads > 256 or nheads % 2 or v.shape[2] % 8
+                                         or jobs < 2048):
+            return AscendRoute.LEGACY
+        if q.dtype == torch.bfloat16 and nt < 32:
+            return AscendRoute.LEGACY
+    return AscendRoute.FP16_SAFE_SCAN if q.dtype == torch.float16 else AscendRoute.BF16_RAW_SCAN
+
+
+def _fwd_legacy_varlen_capture(
+    q, k, v, g, beta, scale, initial_state, output_final_state, cu_seqlens, bt,
+):
+    """Give the legacy kernels device-built chunk indices on a static grid."""
+    if cu_seqlens.numel() < 2:
+        raise ValueError("cu_seqlens must contain at least two offsets")
+
+    from flag_attn.FLA.chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
+    from flag_attn.FLA.chunk_o import chunk_fwd_kernel_o
+    from flag_attn.FLA.gated_delta_rule.wy_fast import recompute_w_u_fwd_kernel
+
+    from .fast_launch import fast_launch
+    from .kkt import _chunk_gated_delta_rule_prep_kernel
+    from .wy_fast_ascend import _recompute_w_u_kernel
+
+    B, T, Hg, K = k.shape
+    H, V = v.shape[-2:]
+    nseq = cu_seqlens.numel() - 1
+    # The extra row per sequence covers partial chunks for every replay.
+    # Padded jobs point beyond the last sequence's tokens and are masked by
+    # the existing legacy kernels. The state grid covers only real sequences.
+    nc = triton.cdiv(T, bt) + nseq - 1
+    lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+    counts = (lengths + bt - 1) // bt
+    starts = torch.cat((torch.zeros_like(cu_seqlens[:1]), counts)).cumsum(dim=0)
+    slots = torch.arange(nc, dtype=cu_seqlens.dtype, device=q.device)
+    owners = torch.searchsorted(starts[1:], slots, right=True).clamp_max(nseq - 1)
+    indices = torch.stack((owners, slots - starts.index_select(0, owners)), dim=1)
+
+    g_cum = torch.empty_like(g, dtype=torch.float32)
+    scores = torch.zeros((B, T, H, bt), device=q.device, dtype=k.dtype)
+    _chunk_gated_delta_rule_prep_kernel[(nc, H)](
+        g, g_cum, k, beta, scores, cu_seqlens, indices,
+        T, H, Hg, K, bt, max(1, bt.bit_length() - 2), True,
+    )
+    w = k.new_empty(B, T, H, K)
+    u = torch.empty_like(v)
+    if (q.dtype in (torch.bfloat16, torch.float16)
+            and max(K, V) > 128 and K in (64, 128, 256) and 0 < V <= 256):
+        fast_launch(_recompute_w_u_kernel, (nc, H), 4, 2)(
+            k, v, beta.float(), w, u, scores, g_cum, cu_seqlens, indices,
+            T, H, Hg, K, V, bt, _ascend_wu_tile(K), _ascend_wu_tile(V), True,
         )
-        two_pass_env = os.environ.get("FLAG_ATTN_ASCEND_GDN_TWOPASS", "")
-        if two_pass_env:
-            expect_two_pass = two_pass_env.lower() not in _OFF
-        else:
-            expect_two_pass = (
-                cu_seqlens is None
-                and (
-                    nt >= _TWOPASS_MIN_CHUNKS
-                    or (nt >= 2 and jobs >= _TWOPASS_MIN_JOBS)
-                )
-                and not onepass_small
-            )
-        if expect_two_pass and cu_seqlens is None:
-            return AscendRoute.TWO_PASS
-        return AscendRoute.FUSED
-    return AscendRoute.LEGACY
+    else:
+        recompute_w_u_fwd_kernel[(nc, H)](
+            k=k, v=v, beta=beta, w=w, u=u, A=scores, g=g_cum,
+            cu_seqlens=cu_seqlens, chunk_indices=indices, T=T, H=H, Hg=Hg,
+            K=K, V=V, BT=bt, BK=64, BV=128 if V == 128 else 64,
+        )
+    h = k.new_empty(B, nc, H, K, V)
+    v_new = torch.empty_like(v)
+    final_state = (
+        k.new_empty(nseq, H, K, V, dtype=torch.float32) if output_final_state else None
+    )
+    chunk_gated_delta_rule_fwd_kernel_h_blockdim64[
+        lambda meta: (triton.cdiv(V, meta["BV"]), nseq * H)
+    ](
+        k=k, v=u, w=w, v_new=v_new, g=g_cum, gk=None, h=h,
+        h0=initial_state, ht=final_state, cu_seqlens=cu_seqlens,
+        chunk_offsets=starts, T=T, H=H, Hg=Hg, K=K, V=V, BT=bt, N=nseq,
+    )
+    o = torch.empty_like(v)
+    chunk_fwd_kernel_o[lambda meta: (triton.cdiv(V, meta["BV"]), nc, H)](
+        q, k, v_new, h, g_cum, o, cu_seqlens, indices,
+        K ** -0.5 if scale is None else scale, T=T, H=H, Hg=Hg, K=K, V=V, BT=bt,
+    )
+    return g_cum, o, scores, final_state
 
 
 def _fwd_legacy(q, k, v, g, beta, scale, initial_state, output_final_state,
                 cu_seqlens, bt, *, return_aux=False, route=None):
+    if route is None:
+        route = _select_ascend_route(
+            q, k, v, beta, cu_seqlens, bt, g=g,
+            return_aux=return_aux, head_first_strided=False,
+        )
     g_cum, A = chunk_gated_delta_rule_prep(
         g=g,
         k=k,
@@ -204,7 +223,7 @@ def _fwd_legacy(q, k, v, g, beta, scale, initial_state, output_final_state,
         # packed-varlen W/U (including chunk-index
         # lookup) and independent K/V tails; round each tile up to a valid
         # power of two (capped at 128) so e.g. V=192 uses masked 128-wide
-        # tiles.  The <=128 bf16 fused path never reaches here.
+        # tiles.
         w, u = recompute_w_u_fwd_ascend(
             k=k,
             v=v,
@@ -284,128 +303,42 @@ def _fwd_legacy(q, k, v, g, beta, scale, initial_state, output_final_state,
     return g_cum, o, A, final_state
 
 
-def _fwd_fast(q, k, v, g, beta, scale, initial_state, output_final_state,
-              cu_seqlens, bt, head_first_strided=False, write_a=True,
-              write_g_cum=True, *, route=None):
-    # One vector-only pass produces the chunk-local cumsum and an fp32 copy of
-    # ``beta``; the fp32 copy matters because 2D gathers of bf16 data are much
-    # slower than fp32 gathers on this backend (see wy_fast_ascend.py).
-    if route is not AscendRoute.STAGED:
-        # The normal path uses vector folds -> prep (KKT/Newton+w/u+A) ->
-        # state scan + output. Long fixed sequences fuse prep with the affine
-        # precompute below, removing the W/U GM round trip, the A reload, and
-        # one launch. A is still written because this function returns it.
-        #
-        # v1 fold trim: on BF16 fixed-length Raw-prep grids (jobs >= 2048) the
-        # strided fold only materialises k_e/k_r; qe/vb are recomputed inside
-        # the Raw affine kernel from q/v and the small fp32 factor buffers,
-        # which removes the GM traffic of writing and reloading them.  FP16
-        # keeps the full fold.
-        nt = -(-g.shape[1] // bt)
-        jobs = q.shape[0] * nt * beta.shape[2]
-        expect_raw = _expect_raw_inverse(
-            q, k, v, beta, cu_seqlens, bt, route is AscendRoute.TWO_PASS,
-        )
-        trim = (
-            expect_raw
-            and head_first_strided
-            and fold_trim_enabled()
-            and q.dtype == torch.bfloat16
-            and jobs >= _FOLD_TRIM_MIN_JOBS
-        )
-        trim_ctx = None
-        if trim:
-            g_cum, ke, kr, trim_ctx = fold_headfirst_strided_trim(
-                g, q, k, v, beta, bt,
-            )
-            qe = vb = None
-        else:
-            g_cum, qe, ke, kr, vb = fold_ascend(
-                g, q, k, v, beta, cu_seqlens, bt,
-                head_first_strided=head_first_strided,
-            )
-        if route is AscendRoute.TWO_PASS:
-            if expect_raw:
-                # This route is chosen for workloads with at least 1024
-                # independent chunk/head jobs (see _RAW_INVERSE_MIN_JOBS).
-                # Below that the fused prep wins because Raw adds inverse
-                # materialization work; one-pass and varlen keep fused prep.
-                if trim_ctx is not None:
-                    from .raw_inverse_prep import (
-                        raw_inverse_prep_affine_trim_ascend,
-                    )
+def _fwd_fast(q, k, v, g, beta, scale, initial_state, output_final_state, bt, route):
+    from .fused_scan_ascend import repair_unsafe_heads
 
-                    qe2, au, cu, mw, a_masked = (
-                        raw_inverse_prep_affine_trim_ascend(
-                            *trim_ctx, ke, kr, bt, output_dtype=q.dtype
-                        )
-                    )
-                else:
-                    from .raw_inverse_prep import (
-                        raw_inverse_prep_affine_ascend,
-                    )
+    if route is AscendRoute.FP16_SAFE_SCAN:
+        from .fused_ascend import factor_headfirst_strided
+        from .fused_scan_safe_ascend import fused_scan_safe_ascend
 
-                    qe2, au, cu, mw, a_masked = raw_inverse_prep_affine_ascend(
-                        qe, ke, kr, vb, bt, output_dtype=q.dtype
-                    )
-            else:
-                qe2, au, cu, mw, a_masked = prep_affine_ascend(
-                    qe, ke, kr, vb, bt, output_dtype=q.dtype
-                )
-            o, final_state = fwd_h_o_2pass_ascend(
-                qe2, au, cu, mw, g_cum, scale, initial_state,
-                output_final_state, bt,
-            )
-            return g_cum, o, a_masked, final_state
-        w, u, a_masked = prep_w_u_ascend(
-            qe, ke, kr, vb, cu_seqlens, bt, output_dtype=q.dtype
+        g_cum, e1, b1, be1, w1, factor_t, rep, g1, sf = factor_headfirst_strided(
+            g, q, k, v, beta, bt, defer_kernel=True, need_g_cum=False,
         )
-        o, final_state = fwd_h_o_ascend(
-            qe, a_masked, kr, w, u, g_cum, scale, initial_state,
-            output_final_state, cu_seqlens, bt,
+        scan = fused_scan_safe_ascend(
+            q, k, v, e1, b1, factor_t, rep, bt, scale,
+            initial_state, output_final_state, output_dtype=q.dtype,
+            be1=be1, w1=w1, g1=g1, sf=sf, write_a=False,
+            fused_factor=(g, beta),
         )
-        return g_cum, o, a_masked, final_state
-    g_cum, beta32 = chunk_local_cumsum_ascend(
-        g, beta=beta, cu_seqlens=cu_seqlens, chunk_size=bt
+    else:
+        from .fused_scan_ascend import fused_scan_raw_ascend
+
+        g_cum, ke, kr, ctx = fold_headfirst_strided_trim(
+            g, q, k, v, beta, bt, chunk_major=True,
+            precompute_kkt=k.shape[-1] == 128, need_g_cum=False,
+        )
+        q0, v0, e1, b1, factor_t, rep, g1, sf = ctx[:8]
+        scan = fused_scan_raw_ascend(
+            q0, v0, e1, b1, factor_t, rep, ke, kr, bt, scale,
+            initial_state, output_final_state, output_dtype=q.dtype,
+            write_a=False, precomputed_l=ctx[8] if len(ctx) > 8 else None,
+        )
+    if scan is None:
+        return None
+    o, final_state, a_masked = scan[:3]
+    repair_unsafe_heads(
+        q, k, v, g, beta, sf, o, final_state, initial_state, scale,
     )
-    g_cum, A = chunk_gated_delta_rule_prep_ascend(
-        g=g,
-        k=k,
-        beta=beta32,
-        cu_seqlens=cu_seqlens,
-        chunk_size=bt,
-        output_dtype=k.dtype,
-        g_cum=g_cum,
-    )
-    w, u = recompute_w_u_fwd_ascend(
-        k=k,
-        v=v,
-        beta=beta32,
-        A=A,
-        g_cumsum=g_cum,
-        cu_seqlens=cu_seqlens,
-    )
-    h, v_new, final_state = chunk_gated_delta_rule_fwd_h_ascend(
-        k=k,
-        w=w,
-        u=u,
-        g=g_cum,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        chunk_size=bt,
-        cu_seqlens=cu_seqlens,
-    )
-    o = chunk_fwd_o_ascend(
-        q=q,
-        k=k,
-        v=v_new,
-        h=h,
-        g=g_cum,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_size=bt,
-    )
-    return g_cum, o, A, final_state
+    return g_cum, o, a_masked, final_state
 
 
 def chunk_gated_delta_rule_fwd(
@@ -451,7 +384,7 @@ def _chunk_gated_delta_rule_fwd(
     """Only the two-result API may elide the auxiliary gate and score outputs."""
     if cu_seqlens is not None:
         # Loads use unit stride. A new view also invalidates identity-based
-        # chunk metadata in the staged and legacy fallbacks after copy_.
+        # legacy chunk metadata after copy_.
         cu_seqlens = cu_seqlens.contiguous().view(-1)
     if initial_state is not None and not initial_state.is_contiguous():
         # Ascend scan/prep kernels load h0 through fixed contiguous (K,V),(V,1)
@@ -466,19 +399,32 @@ def _chunk_gated_delta_rule_fwd(
             route = _select_ascend_route(
                 q, k, v, beta, cu_seqlens, chunk_size, g=g,
                 return_aux=return_aux, head_first_strided=head_first_strided,
+                initial_state=initial_state, output_final_state=output_final_state,
             )
+        result = None
         if _ascend_route_uses_fast_path(route):
-            g_cum, o, A, final_state = _fwd_fast(
-                q, k, v, g, beta, scale, initial_state, output_final_state,
-                cu_seqlens, chunk_size, head_first_strided, write_a=return_aux,
-                write_g_cum=return_aux, route=route,
-            )
-        else:
-            legacy_bt = min(chunk_size, 32)
-            g_cum, o, A, final_state = _fwd_legacy(
+            try:
+                result = _fwd_fast(
+                    q, k, v, g, beta, scale, initial_state, output_final_state,
+                    chunk_size, route,
+                )
+            except (CompilationError, OutOfResources):
+                pass
+            if result is None:
+                route = AscendRoute.LEGACY
+                q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+                g, beta = g.contiguous(), beta.contiguous()
+        if result is None:
+            if k.shape[-1] == v.shape[-1] and k.shape[-1] in (64, 128, 256):
+                # Bound the legacy KKT's reciprocal gate at exp(80) for g=-5.
+                legacy_bt = min(chunk_size, 16)
+            else:
+                legacy_bt = min(chunk_size, 32)
+            result = _fwd_legacy(
                 q, k, v, g, beta, scale, initial_state, output_final_state,
                 cu_seqlens, legacy_bt, return_aux=return_aux, route=route,
             )
+        g_cum, o, A, final_state = result
     finally:
         end_forward()
     return g_cum, o, A, final_state, None, None, None

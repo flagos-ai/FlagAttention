@@ -300,6 +300,8 @@ class _KeyedLaunch:
             with _CACHE_LOCK:
                 entry = site.keyed.get(cache_key, _MISSING)
                 if entry is _MISSING:
+                    if len(site.keyed) >= 128:
+                        site.keyed.pop(next(iter(site.keyed)))
                     site.keyed[cache_key] = (
                         prepared if prepared is not None else False
                     )

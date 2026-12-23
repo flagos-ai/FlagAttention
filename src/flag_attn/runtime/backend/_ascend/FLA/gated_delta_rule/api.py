@@ -171,6 +171,7 @@ def chunk_gated_delta_rule(
     route = _select_ascend_route(
         q_seq, k_seq, v_seq, beta_seq, cu_seqlens, chunk_size, g=g_seq,
         return_aux=False, head_first_strided=strided_layout,
+        initial_state=initial_state, output_final_state=output_final_state,
     )
     head_first_strided = (
         strided_layout and _ascend_route_uses_strided_layout(route)
