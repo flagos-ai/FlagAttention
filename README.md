@@ -358,6 +358,8 @@ The `--output` file keeps only the original FlagGems-compatible case or operator
 
 ## Benchmarks
 
+See the [operator benchmark results](./FlagAttention.md) in the repository root.
+
 Available benchmark entry points are registered alongside their operators in [`conf/operators.yaml`](./conf/operators.yaml); not every inventory entry has a benchmark. Run them through the scheduler or directly, depending on the file:
 
 ```sh
