@@ -12,32 +12,50 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PyTorch CUDA SDPA baseline for the SageAttention pytest benchmark."""
+"""Official SageAttention FP16 CUDA baseline, including Q/K quantization."""
 
 import torch
-import torch.nn.functional as F
 
 
 OP_NAME = "sage_attention"
 DTYPES = [torch.bfloat16]
 IS_INPLACE = False
 
-SHAPES = (
-    (4, 32, 1024, 128),
-    (4, 32, 2048, 128),
-    (4, 32, 4096, 128),
-)
+NATIVE_UNAVAILABLE_REASON = None
+
+SHAPES = tuple((4, 32, length, 128) for length in (1024, 2048, 4096, 8192, 16384, 32768))
+
+# Match the benchmark explicitly: automatic dispatch uses FP8 PV on Hopper.
+REFERENCE_OPTIONS = {
+    "tensor_layout": "HND",
+    "qk_quant_gran": "per_warp",
+    "pv_accum_dtype": "fp16+fp32",
+    "smooth_k": False,
+    "smooth_v": False,
+    "return_lse": False,
+    "is_causal": False,
+}
 
 
 def native():
-    op = getattr(F, "scaled_dot_product_attention", None)
-    if op is None:
+    global NATIVE_UNAVAILABLE_REASON
+    try:
+        from sageattention import core
+        from sageattention.core import sageattn_qk_int8_pv_fp16_cuda
+    except (ImportError, OSError) as exc:
+        NATIVE_UNAVAILABLE_REASON = repr(exc)
         return None
 
-    def sdpa_forward(q, k, v, *, output_dtype):
-        return op(q, k, v, dropout_p=0.0, is_causal=False).to(output_dtype)
+    if not core.SM80_ENABLED:
+        NATIVE_UNAVAILABLE_REASON = "SageAttention FP16 CUDA extension (SM80) unavailable"
+        return None
 
-    return sdpa_forward
+    NATIVE_UNAVAILABLE_REASON = None
+
+    def sage_forward(q, k, v, *, output_dtype):
+        return sageattn_qk_int8_pv_fp16_cuda(q, k, v, **REFERENCE_OPTIONS).to(output_dtype)
+
+    return sage_forward
 
 
 def grid():
@@ -68,8 +86,7 @@ def config(binding, dtype):
             "q": dict(input_tensor),
             "k": dict(input_tensor),
             "v": dict(input_tensor),
-            "dropout_p": {"scalar": 0.0},
-            "is_causal": {"scalar": False},
+            **{name: {"scalar": value} for name, value in REFERENCE_OPTIONS.items()},
             "output_dtype": {"scalar": str(dtype)},
         },
         "outputs": {"output": {"shape": list(binding), "dtype": str(dtype)}},
