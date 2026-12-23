@@ -89,17 +89,62 @@ def _ascend_wu_tile(dim: int) -> int:
     return min(128, max(16, 1 << (dim - 1).bit_length()))
 
 
+def _wide256_eligible(q, k, v, g, beta, chunk_size, cu_seqlens, *, return_aux):
+    """Single wide2 eligibility predicate shared by routing and legacy."""
+    if g is None or beta is None:
+        return False
+    return (
+        not return_aux
+        and os.environ.get(_FAST_ENV, "1").lower() not in _OFF
+        and cu_seqlens is None
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.dtype == k.dtype == v.dtype == g.dtype == beta.dtype
+        and q.ndim == k.ndim == v.ndim == 4
+        and g.ndim == beta.ndim == 3
+        and q.shape[-1] == 256
+        and k.shape[-1] == 256
+        and v.shape[-1] == 256
+        and tuple(q.shape) == tuple(k.shape)
+        and int(chunk_size) == 64
+        and q.shape[1] > 0
+        and q.shape[1] % (8 * 64) == 0
+        and q.shape[0] == k.shape[0] == v.shape[0] == g.shape[0] == beta.shape[0]
+        and q.shape[1] == k.shape[1] == v.shape[1] == g.shape[1] == beta.shape[1]
+        and q.shape[2] == k.shape[2] == v.shape[2] == 32
+        and tuple(g.shape) == (q.shape[0], q.shape[1], v.shape[2])
+        and tuple(beta.shape) == (q.shape[0], q.shape[1], v.shape[2])
+        and _has_mixed_core_tle()
+    )
+
+
+def _wide256_error(q, k, v, chunk_size, cu_seqlens, *, return_aux, route=None):
+    fast_on = os.environ.get(_FAST_ENV, "1").lower() not in _OFF
+    route_text = f", route={route.value}" if route is not None else ""
+    return ValueError(
+        "Ascend wide2 forward requires K=V=256, BT=64, 32 matching q/k/v heads, T>0 with T%512==0, "
+        "cu_seqlens=None, fp16/bf16 dtype, return_aux=False, "
+        "FLAG_ATTN_ASCEND_GDN_FAST enabled, and mixed-core TLE support; "
+        f"got K={k.shape[-1]}, V={v.shape[-1]}, BT={chunk_size}, "
+        f"T={q.shape[1]}, dtype={q.dtype}, "
+        f"cu_seqlens={'set' if cu_seqlens is not None else 'None'}, "
+        f"return_aux={return_aux}, fast_enabled={fast_on}, "
+        f"mixed_core={_has_mixed_core_tle()}{route_text}"
+    )
+
+
 def _select_ascend_route(
     q, k, v, beta=None, cu_seqlens=None, chunk_size=None, *,
     g=None, return_aux=True, head_first_strided=False,
     initial_state=None, output_final_state=True,
 ):
-    """Classify the aligned narrow paths and legacy."""
+    """Classify the packed wide path, the aligned narrow paths, and legacy."""
     if beta is None:
         beta = g
     if beta is None:
         raise ValueError("_select_ascend_route requires beta or g")
     bt = int(chunk_size) if chunk_size is not None else ascend_chunk_size()
+    if _wide256_eligible(q, k, v, g, beta, bt, cu_seqlens, return_aux=return_aux):
+        return AscendRoute.WIDE256
     if (return_aux or cu_seqlens is not None or bt != 64 or
             not head_first_strided or q.shape[1] % bt or
             k.shape[-1] != v.shape[-1] or k.shape[-1] not in (64, 128) or
@@ -200,6 +245,44 @@ def _fwd_legacy(q, k, v, g, beta, scale, initial_state, output_final_state,
         route = _select_ascend_route(
             q, k, v, beta, cu_seqlens, bt, g=g,
             return_aux=return_aux, head_first_strided=False,
+        )
+    if route is AscendRoute.WIDE256:
+        if not _wide256_eligible(
+            q, k, v, g, beta, bt, cu_seqlens, return_aux=return_aux
+        ):
+            raise _wide256_error(
+                q, k, v, bt, cu_seqlens,
+                return_aux=return_aux, route=route,
+            )
+        from .wide_ascend import (
+            repair_wide2_unsafe_heads,
+            wide2_fwd_h_o_ascend,
+            wide2_prep_wu_ascend,
+        )
+
+        (
+            beta32, ex, fac, w, u, a_out, A, q_scaled, sf
+        ) = wide2_prep_wu_ascend(
+            q, k, v, g, beta, bt, scale=scale,
+        )
+        del beta32  # prep consumed it; release before allocating scan scratch
+        o, final_state = wide2_fwd_h_o_ascend(
+            q, k, w, u, ex, fac, a_out, initial_state,
+            output_final_state, bt, q_scaled=q_scaled,
+        )
+        repair_scale = scale if scale is not None else k.shape[-1] ** -0.5
+        repair_wide2_unsafe_heads(
+            q, k, v, g, beta, sf, o, final_state, initial_state, repair_scale,
+        )
+        return None, o, A, final_state
+    if bt == 64:
+        raise _wide256_error(
+            q, k, v, bt, cu_seqlens,
+            return_aux=return_aux, route=route,
+        )
+    if cu_seqlens is not None and torch.npu.is_current_stream_capturing():
+        return _fwd_legacy_varlen_capture(
+            q, k, v, g, beta, scale, initial_state, output_final_state, cu_seqlens, bt,
         )
     g_cum, A = chunk_gated_delta_rule_prep(
         g=g,
@@ -415,7 +498,9 @@ def _chunk_gated_delta_rule_fwd(
                 q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
                 g, beta = g.contiguous(), beta.contiguous()
         if result is None:
-            if k.shape[-1] == v.shape[-1] and k.shape[-1] in (64, 128, 256):
+            if route is AscendRoute.WIDE256:
+                legacy_bt = 64
+            elif k.shape[-1] == v.shape[-1] and k.shape[-1] in (64, 128, 256):
                 # Bound the legacy KKT's reciprocal gate at exp(80) for g=-5.
                 legacy_bt = min(chunk_size, 16)
             else:

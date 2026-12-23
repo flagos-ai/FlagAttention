@@ -99,6 +99,7 @@ _FOLD_STAGES = int(os.environ.get("FLAG_ATTN_ASCEND_GDN_F_STAGES", "2"))
 class AscendRoute(str, Enum):
     """Single source of truth for the Ascend GDN forward route."""
 
+    WIDE256 = "wide256"
     FP16_SAFE_SCAN = "fp16_safe_scan"
     BF16_RAW_SCAN = "bf16_raw_scan"
     LEGACY = "legacy"

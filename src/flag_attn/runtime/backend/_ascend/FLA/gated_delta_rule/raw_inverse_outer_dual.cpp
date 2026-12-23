@@ -31,18 +31,21 @@
 // `extract_slice` (for example 264 of 584 octo rows); the remainder is
 // scratch. Standalone tensors and GM block pointers may be passed directly.
 //
-// Entry points consumed by raw_inverse_dual.py:
+// Entry points (shared translation unit used by raw_inverse_dual.py,
+// wide_ascend.py and fused_scan_safe_ascend.py; keep entry names and mailbox
+// layouts synchronized across all three modules):
 //   - `_mlir_ciface_raw_inverse32_outer_octo`: 8-chain inverse for 4 tiles per
 //     CTA, Python dialect `_raw_inverse32_outer_octo` -> `_octo_inverse_quad`
 //     -> `_inverse64_rawdiag_octo[_ad]_kernel`. Arena [872,32]: A stack rows
 //     0..127, D 128..255, eye 256..287, out 288..871 (584 rows = 264 result +
 //     128 two-bank broadcast + 192 column scratch); Python extracts the 264
 //     result rows as (4,2,33,32).
-//   - `_mlir_ciface_wave_bf/fp/late_bf`: wavefront inverse of 8 jobs per
+//   - `_mlir_ciface_wave_bf/fp/w2/late_bf`: wavefront inverse of 8 jobs per
 //     CTA (4 per AIV) from GM FP32 `l` [jobs,64,64]. Python dialects `_bf`,
 //     `_fp`, `_bf_late` in raw_inverse_dual.py (`_pipe_group`, `_raw_pipe_group`,
 //     `launch_pipe_group`, `launch_raw_pipe_group`, consumed by
-//     fused_scan_ascend.py and fused_scan_safe_ascend.py). UB `mem`
+//     fused_scan_ascend.py and fused_scan_safe_ascend.py) and `_wave_w2` in
+//     wide_ascend.py (`_wide2_wave_group`, `launch_wide2_wave`). UB `mem`
 //     [872,32]: stack rows 0..255 hold four A then four D 32x32 blocks (words
 //     0..4095 become 8x512-word converted halfword pairs), packed result
 //     starts at word 9216 (row 288; 8x1032-word blocks + 192-word gap = 264
@@ -52,6 +55,9 @@
 //     diagonal blocks preloaded as 32x32 UB tiles. Python dialect `_fp_pre`
 //     in fused_scan_safe_ascend.py passes an arena of at least 712 rows,
 //     starting with 4096 conversion words before the inverse data.
+//   - `_mlir_ciface_wide2_prefix32`: in-place [64,32] inclusive prefix over
+//     token rows (SIMD lanes are heads), Python dialect `_prefix32` in
+//     wide_ascend.py (`_wide2_packed_factor`); canonicalizes signed zeros.
 //
 // Wave mailbox constants and sign/conversion invariants
 // -----------------------------------------------------
@@ -70,7 +76,9 @@
 //     it in UB before the recurrence. `wave_bf/fp` convert positive A/D
 //     to BF16/FP16 pairs in the stack for diagonal quadrants, then negate
 //     FP32 A blocks in DIAG so Cube's D@C@(-A) yields the negative lower-left
-//     block.
+//     block. `wave_w2` returns early with FP32 A positive and D negated (no
+//     conversion, no A negation); the wide2 tail negates D back for the
+//     bottom-right diagonal while Cube stores (-D)@C@A directly to OUT.
 //     `wave_late_bf` converts positive A/D to BF16 and skips the FP32 A
 //     negation; the W64 vector tail negates the lower-left block after both
 //     Schur dots. Byte reinterpretation stays in Python (`_store_wave`/tail).
@@ -388,6 +396,12 @@ extern "C" __aiv__ void _mlir_ciface_wave_fp(
     RawMemRef<__ubuf__ uint32_t,2> *mem) {
   wave<false>(l,eye,mem);
 }
+extern "C" __aiv__ void _mlir_ciface_wave_w2(
+    RawMemRef<__gm__ float,2> *l,
+    RawMemRef<__ubuf__ float,2> *eye,
+    RawMemRef<__ubuf__ uint32_t,2> *mem) {
+  wave<false, true>(l,eye,mem);
+}
 extern "C" __aiv__ void _mlir_ciface_wave_late_bf(
     RawMemRef<__gm__ float,2> *l,
     RawMemRef<__ubuf__ float,2> *eye,
@@ -509,4 +523,43 @@ extern "C" __aiv__ void _mlir_ciface_wave_pre_fp(
   vmuls(inverse_a2, inverse_a2, -1.0f, 16, 1,1,8,8);
   vmuls(inverse_a3, inverse_a3, -1.0f, 16, 1,1,8,8);
   pipe_barrier(PIPE_ALL);
+}
+
+// Same four 16-element trees and serial carry as Ascend910B4's 1-D
+// triton_cumsum<float,64>. Lanes are heads, never different time steps.
+extern "C" __aiv__ void _mlir_ciface_wide2_prefix32(
+    RawMemRef<__ubuf__ uint32_t, 2> *packed) {
+  if (packed->sizes[0] != 64 || packed->sizes[1] != 32 ||
+      packed->strides[0] != 32 || packed->strides[1] != 1) {
+    trap();
+    return;
+  }
+  __ubuf__ float *x = (__ubuf__ float *)(packed->aligned + packed->offset);
+  set_mask_norm();
+  set_vector_mask(0, static_cast<uint64_t>(0xffffffffULL));
+  // Wait for the producer's in-place UB write before reading the prefix.
+  pipe_barrier(PIPE_V);
+  // Each right subtree gets the inclusive last value of its left subtree.
+  // Repeats span disjoint subtrees, with row stride 4 (32-byte blocks).
+  #pragma unroll
+  for (int d = 1; d < 16; d *= 2) {
+    #pragma unroll
+    for (int j = 0; j < d; ++j) {
+      __ubuf__ float *dst = x + (d + j) * 32;
+      vadd(dst, x + (d - 1) * 32, dst, 32 / d, 1, 1, 1,
+           8 * d, 8 * d, 8 * d);
+    }
+    pipe_barrier(PIPE_V);
+  }
+  // Canonicalize signed zeros after the tree reduction, matching the
+  // reference inclusive prefix.
+  vadds(x, x, 0.0f, 16, 1, 1, 4, 4);
+  pipe_barrier(PIPE_V);
+  #pragma unroll
+  for (int group = 1; group < 4; ++group) {
+    __ubuf__ float *dst = x + group * 512;
+    vadd(dst, dst - 32, dst, 16, 1, 1, 1, 4, 0, 4);
+    pipe_barrier(PIPE_V);
+  }
+  set_vector_mask(static_cast<uint64_t>(-1), static_cast<uint64_t>(-1));
 }
