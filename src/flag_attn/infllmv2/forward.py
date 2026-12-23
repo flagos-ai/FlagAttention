@@ -141,14 +141,47 @@ def _stage1_kernel(
     block_g: tl.constexpr,
     block_d: tl.constexpr,
     block_n: tl.constexpr,
+    max_q: tl.constexpr = 0,
+    batch_size: tl.constexpr = 0,
 ):
-    q_local_start = tl.program_id(0) * block_q
-    hk = tl.program_id(1)
-    batch = tl.program_id(2)
-    q_start = tl.load(cu_q_ptr + batch)
-    q_end = tl.load(cu_q_ptr + batch + 1)
-    if q_start + q_local_start >= q_end:
-        return
+    if max_q > 0:
+        q_blocks: tl.constexpr = (max_q + block_q - 1) // block_q
+        tasks: tl.constexpr = q_blocks * hkv * batch_size
+        for task in tl.range(tl.program_id(0), tasks, tl.num_programs(0)):
+            q_local_start = task % q_blocks * block_q
+            hk, batch = task // q_blocks % hkv, task // (q_blocks * hkv)
+            q_start = tl.load(cu_q_ptr + batch)
+            q_end = tl.load(cu_q_ptr + batch + 1)
+            if q_start + q_local_start < q_end:
+                _stage1_tile(
+                    q_ptr, k1_ptr, k2_ptr, out_ptr, cu_k1_ptr, cu_k2_ptr,
+                    q_start, q_end, q_local_start, hk, batch, hq, hkv, group, d,
+                    total_q, max_k1, scale, k1_stride, k2_stride, causal,
+                    block_q, block_g, block_d, block_n,
+                )
+    else:
+        # Legacy 3-D caller compatibility (for backends that launch directly).
+        q_local_start = tl.program_id(0) * block_q
+        hk, batch = tl.program_id(1), tl.program_id(2)
+        q_start = tl.load(cu_q_ptr + batch)
+        q_end = tl.load(cu_q_ptr + batch + 1)
+        if q_start + q_local_start < q_end:
+            _stage1_tile(
+                q_ptr, k1_ptr, k2_ptr, out_ptr, cu_k1_ptr, cu_k2_ptr,
+                q_start, q_end, q_local_start, hk, batch, hq, hkv, group, d,
+                total_q, max_k1, scale, k1_stride, k2_stride, causal,
+                block_q, block_g, block_d, block_n,
+            )
+
+
+@triton.jit
+def _stage1_tile(
+    q_ptr, k1_ptr, k2_ptr, out_ptr, cu_k1_ptr, cu_k2_ptr,
+    q_start, q_end, q_local_start, hk, batch, hq: tl.constexpr, hkv: tl.constexpr, group: tl.constexpr,
+    d: tl.constexpr, total_q, max_k1, scale, k1_stride: tl.constexpr, k2_stride: tl.constexpr,
+    causal: tl.constexpr, block_q: tl.constexpr, block_g: tl.constexpr,
+    block_d: tl.constexpr, block_n: tl.constexpr,
+):
     k1_start = tl.load(cu_k1_ptr + batch)
     k1_end = tl.load(cu_k1_ptr + batch + 1)
     k2_start = tl.load(cu_k2_ptr + batch)
@@ -260,8 +293,16 @@ def stage1(
     # Storing them as FP32 only doubles traffic and capacity without retaining
     # additional information.
     out = torch.zeros((hkv, total_q, max_k1), dtype=q.dtype, device=q.device)
-    if max_k1 == 0:
+    if max_k1 == 0 or total_q == 0:
         return out
+    # A sequence can never contain more queries than the entire packed tensor.
+    max_seqlen_q = min(max_seqlen_q, total_q)
+    batch_size = cu_seqlens_q.numel() - 1
+
+    def grid(meta):
+        tasks = triton.cdiv(max_seqlen_q, meta["block_q"]) * hkv * batch_size
+        return (min(tasks, 65535),)
+
     scale = softmax_scale if softmax_scale is not None else d**-0.5
     # Short chunks need the untiled Q=1 grid to expose enough independent CTAs;
     # direct A/B shows Q=4 is about 20% slower at Q=128 even when the kernel
@@ -270,7 +311,7 @@ def stage1(
     tune_key = triton.next_power_of_2(max_seqlen_q)
     if max_seqlen_q < 1024:
         block_q = 1
-        _stage1_kernel.fn[(max_seqlen_q, hkv, cu_seqlens_q.numel() - 1)](
+        _stage1_kernel.fn[grid](
             q,
             k1,
             k2,
@@ -296,14 +337,10 @@ def stage1(
             block_n=128,
             num_warps=4,
             num_stages=2,
+            max_q=max_seqlen_q,
+            batch_size=batch_size,
         )
         return out
-    def grid(meta):
-        return (
-            triton.cdiv(max_seqlen_q, meta["block_q"]),
-            hkv,
-            cu_seqlens_q.numel() - 1,
-        )
     _stage1_kernel[grid](
         q,
         k1,
@@ -326,6 +363,8 @@ def stage1(
         tune_key=tune_key,
         block_g=max(16, triton.next_power_of_2(group)),
         block_d=triton.next_power_of_2(d),
+        max_q=max_seqlen_q,
+        batch_size=batch_size,
     )
     return out
 
@@ -440,25 +479,6 @@ def pool_scores(
 
 
 @triton.jit
-def _topk_float_to_ordered_key(x_bits):
-    sign_bit = tl.full(x_bits.shape, 0x80000000, dtype=tl.uint32)
-    full_mask = tl.full(x_bits.shape, 0xFFFFFFFF, dtype=tl.uint32)
-    return x_bits ^ tl.where((x_bits & sign_bit) != 0, full_mask, sign_bit)
-
-
-@triton.jit
-def _topk_index_to_key(index):
-    max_u16 = tl.full(index.shape, 0xFFFF, dtype=tl.uint32)
-    return max_u16 - index.to(tl.uint32)
-
-
-@triton.jit
-def _topk_key_to_index(index_key):
-    max_u16 = tl.full(index_key.shape, 0xFFFF, dtype=tl.uint32)
-    return (max_u16 - index_key.to(tl.uint32)).to(tl.int32)
-
-
-@triton.jit
 def _select_blocks_streaming_kernel(
     score_ptr,
     out_ptr,
@@ -503,38 +523,30 @@ def _select_blocks_streaming_kernel(
         return
 
     offs_b = tl.arange(0, block_b)
-    num_tiles = tl.cdiv(valid_blocks, block_b)
-    tile_start = (num_tiles - 1) * block_b
-    block_idx = tile_start + offs_b
-    valid = block_idx < valid_blocks
     score_row = score_ptr + hk * total_q * max_blocks + q_index * max_blocks
-    score = tl.load(score_row + block_idx, mask=valid, other=float("-inf")).to(tl.float32)
-    score = tl.where(score == score, score, float("-inf"))
-    score_key = _topk_float_to_ordered_key(score.to(tl.uint32, bitcast=True))
-    index_key = _topk_index_to_key(block_idx)
-    packed = (score_key.to(tl.uint64) << 16) | index_key.to(tl.uint64)
-    packed = tl.where(valid, packed, tl.zeros_like(packed))
-    selected_keys = tl.topk(packed, topk)
-
-    # Merge one sorted TopK list per score tile.  Packing score in the high
-    # bits and the reversed block id in the low bits gives deterministic,
-    # stable ties: equal scores prefer the smaller logical block id.
-    for _ in tl.range(0, num_tiles - 1):
-        selected_keys = tl.bitonic_merge(selected_keys)
-        tile_start -= block_b
+    selected_keys = tl.full((topk,), -0x8000_0000_0000_0000, tl.int64)
+    # The reversed block ID breaks score ties in favor of the smaller block.
+    for tile_start in tl.range(0, valid_blocks, block_b):
         block_idx = tile_start + offs_b
-        score = tl.load(score_row + block_idx).to(tl.float32)
-        score = tl.where(score == score, score, float("-inf"))
-        score_key = _topk_float_to_ordered_key(score.to(tl.uint32, bitcast=True))
-        index_key = _topk_index_to_key(block_idx)
-        packed = (score_key.to(tl.uint64) << 16) | index_key.to(tl.uint64)
-        selected_keys = tl.maximum(selected_keys, tl.topk(packed, topk))
+        valid = block_idx < valid_blocks
+        score = tl.load(score_row + block_idx, valid, other=float("-inf")).to(tl.float32)
+        bits = score.to(tl.int32, bitcast=True)
+        magnitude = bits & 0x7FFFFFFF
+        score_key = tl.where(bits < 0, -1 - magnitude, magnitude)
+        score_key = tl.where(magnitude == 0, 0, score_key)
+        score_key = tl.where(magnitude > 0x7F800000, 0x7FFFFFFF, score_key)
+        keys = (score_key.to(tl.int64) << 16) | (0xFFFF - block_idx).to(tl.int64)
+        keys = tl.where(valid, keys, -0x8000_0000_0000_0000)
+        if topk == 1:
+            selected_keys = tl.maximum(selected_keys, tl.max(keys, axis=0))
+        else:
+            candidates = tl.topk(keys, topk)
+            selected_keys = tl.maximum(tl.bitonic_merge(selected_keys), candidates)
 
-    # Rotate the 16-bit index key above the score key and sort once more so
-    # Stage2 receives the same ascending block-id order as the baseline.
-    selected_keys = (selected_keys << 48) | (selected_keys >> 16)
-    selected_keys = tl.sort(selected_keys, descending=True)
-    selected = _topk_key_to_index((selected_keys >> 48).to(tl.uint32))
+    # The low 16 bits hold the block ID key. Order the IDs for Stage2.
+    selected = 0xFFFF - (selected_keys.to(tl.int32) & 0xFFFF)
+    if topk > 1:
+        selected = tl.sort(selected)
     selected = tl.where(selected < valid_blocks, selected, -1)
     tl.store(out_ptrs, selected)
 
@@ -561,7 +573,7 @@ def select_blocks(
         return out
     max_q = int(torch.max(cu_seqlens_q[1:] - cu_seqlens_q[:-1]).item())
     grid = (max_q, hkv, cu_seqlens_q.numel() - 1)
-    block_b = max(64, topk, triton.next_power_of_2(min(max_blocks, 1024)))
+    block_b = max(64, topk, triton.next_power_of_2(min(max_blocks, 128)))
     num_warps = 2 if block_b <= 64 else (4 if block_b <= 128 else 8)
     _select_blocks_streaming_kernel[grid](
         block_score,
@@ -769,20 +781,20 @@ def _sparse_attention_gqa_kernel(
     l_i = tl.zeros((block_m,), tl.float32)
     acc = tl.zeros((block_m, block_d), tl.float32)
     causal_limit = k_len - q_len + q_local + 1
-    rank_count = topk
-    if causal:
-        # The selector emits every visible block followed by -1 padding while
-        # fewer than TopK blocks exist. Avoid running Tensor-Core work on those
-        # padded ranks (notably the first 4096 tokens of full prefill).
-        rank_count = tl.minimum(topk, (causal_limit + sparse_block - 1) // sparse_block)
+    # Public callers may repeat IDs or interleave padding. Skip only
+    # trailing padding, independent of the causal token bound.
+    ranks = tl.arange(0, triton.next_power_of_2(topk))
+    row = (hk * total_q + q_index) * topk
+    ids = tl.load(selected_ptr + row + ranks, ranks < topk, -1)
+    rank_count = tl.max(tl.where(ids >= 0, ranks + 1, 0), axis=0)
 
     # Use a regular loop rather than static_range: topk=64 should not be fully
     # unrolled into a huge, register-heavy program.
     for rank in tl.range(0, rank_count):
-        block = tl.load(selected_ptr + hk * total_q * topk + q_index * topk + rank)
-        safe_block = tl.maximum(block, 0)
-        pos = safe_block * sparse_block + offs_n
-        n_mask = (block >= 0) & (pos < k_len)
+        block = tl.load(selected_ptr + row + rank)
+        legal = (block >= 0) & (block < tl.cdiv(k_len, sparse_block))
+        pos = tl.where(legal, block, 0) * sparse_block + offs_n
+        n_mask = legal & (pos < k_len)
         if causal:
             n_mask = n_mask & (pos < causal_limit)
 
@@ -875,9 +887,9 @@ def _sparse_attention_gqa_backward_kernel(
 
     for rank in tl.range(0, topk):
         block = tl.load(selected_ptr + hk * total_q * topk + q_index * topk + rank)
-        safe_block = tl.maximum(block, 0)
-        pos = safe_block * sparse_block + offs_n
-        n_mask = (block >= 0) & (pos < k_len)
+        legal = (block >= 0) & (block < tl.cdiv(k_len, sparse_block))
+        pos = tl.where(legal, block, 0) * sparse_block + offs_n
+        n_mask = legal & (pos < k_len)
         if causal:
             n_mask = n_mask & (pos < causal_limit)
         nd_mask = n_mask[:, None] & d_mask[None, :]
