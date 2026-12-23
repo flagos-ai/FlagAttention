@@ -1,8 +1,8 @@
-# FlagAttention 算子测试结果
+# FlagAttention Operator Benchmark Results
 
-> 更新时间：2026-12-24 00:04（UTC+8）
+> Last updated 2026-12-24 00:04 (UTC+8)
 
-| 算子 | 算子标准命名 | BW1000 | MTT S5000 | C550 | BI-V150 | P800 | H800 | PPU-ZW810E | S60 | Ascend910B | H100 | H20 | W7900D | BW1100 | L600 |
+| Operator | Standard Operator Name | BW1000 | MTT S5000 | C550 | BI-V150 | P800 | H800 | PPU-ZW810E | S60 | Ascend910B | H100 | H20 | W7900D | BW1100 | L600 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | flash_attn_with_kvcache | - | / | / | / | / | / | / | / | / | / | / | / | / | / | / |
 | chunk_gdn2 | - | 1.18 | 2.08 | 2.06 | 2.91 | / | 2.93 | 3.54 | 1.40 | 1.40 | / | / | / | / | / |
