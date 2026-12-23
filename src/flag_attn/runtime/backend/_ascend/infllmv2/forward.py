@@ -182,8 +182,17 @@ def stage1(
     causal=True,
     cu_seqlens_k=None,
     *,
+    _allow_tle=True,
     _max_k1=None,
 ):
+    max_seqlen_q = min(max_seqlen_q, q.shape[0])
+    if not _allow_tle and max_seqlen_q * k1.shape[1] * (cu_seqlens_q.numel() - 1) <= 65535:
+        from flag_attn.infllmv2.forward import stage1 as generic_stage1
+
+        return generic_stage1(
+            q, k1, k2, cu_seqlens_q, cu_seqlens_k1, cu_seqlens_k2, max_seqlen_q,
+            k1_stride, k2_stride, softmax_scale, causal, cu_seqlens_k,
+        )
     cu_k = cu_seqlens_q if cu_seqlens_k is None else cu_seqlens_k
     _check(q, k1, k2, cu_seqlens_q, cu_seqlens_k1, cu_seqlens_k2, cu_k)
     total_q, hq, d = q.shape
@@ -285,7 +294,16 @@ def pool_scores(
     return out
 
 
-def select_blocks(block_score, cu_seqlens_q, topk, block_size=64, cu_seqlens_k=None, *, _max_q=None):
+def select_blocks(
+    block_score,
+    cu_seqlens_q,
+    topk,
+    block_size=64,
+    cu_seqlens_k=None,
+    *,
+    _allow_tle=True,
+    _max_q=None,
+):
     cu_k = cu_seqlens_q if cu_seqlens_k is None else cu_seqlens_k
     _check(block_score, cu_seqlens_q, cu_k)
     hkv, total_q, nb = block_score.shape
@@ -306,12 +324,29 @@ def select_blocks(block_score, cu_seqlens_q, topk, block_size=64, cu_seqlens_k=N
     # the rows that contain only padding.
     out = torch.empty(shape, dtype=torch.int32, device=block_score.device)
     max_q = int((cu_seqlens_q[1:] - cu_seqlens_q[:-1]).max().item()) if _max_q is None else _max_q
-    grid = _query_grid(max_q, hkv, cu_seqlens_q.numel() - 1, vector=True)
-    select_blocks_persistent_kernel[grid](
-        block_score, out, cu_seqlens_q, cu_k, total_q, nb,
-        block_size=block_size, topk=topk, block_b=max(64, triton.next_power_of_2(nb)),
-        max_q=max_q, num_warps=4, num_stages=2,
-    )
+    # Each launch uses only signed 32-bit element offsets, including for large packed inputs.
+    rows = (2**31 - 1) // max(nb, topk)
+    heads = max(1, rows // max(1, total_q))
+    for h in range(0, hkv, heads):
+        for start in range(0, total_q, rows):
+            end = min(total_q, start + rows)
+            grid = _query_grid(max_q, min(heads, hkv - h), cu_seqlens_q.numel() - 1, vector=True)
+            select_blocks_persistent_kernel[grid](
+                block_score[h:h + heads, start:end],
+                out[h:h + heads, start:end],
+                cu_seqlens_q,
+                cu_k,
+                start,
+                end - start,
+                nb,
+                block_size=block_size,
+                topk=topk,
+                block_b=max(64, triton.next_power_of_2(nb)),
+                max_q=max_q,
+                pack_bf16=_allow_tle and block_score.dtype == torch.bfloat16,
+                num_warps=4,
+                num_stages=2,
+            )
     return out
 
 
