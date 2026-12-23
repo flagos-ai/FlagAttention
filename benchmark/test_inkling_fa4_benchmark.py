@@ -353,6 +353,10 @@ class InklingFA4Benchmark(Benchmark):
         for _ in range(3):
             run()
         test_backend.device_fn.synchronize()
+        if test_backend.device == "npu":
+            from triton.backends.ascend.testing import do_bench_npu
+
+            return float(do_bench_npu(run, warmup=self.args.warmup, active=self.args.rep))
         return float(test_backend.do_bench(
             run, warmup=self.args.warmup, rep=self.args.rep,
             return_mode="median",
@@ -381,9 +385,10 @@ class InklingFA4Benchmark(Benchmark):
             for (data,) in self.get_input_iter(DTYPE)
         }
 
-        print(f"GPU: {test_backend.get_device_name()} | dtype: bf16 | latency: median ms")
+        metric, unit = ("kernel mean", "iterations") if test_backend.device == "npu" else ("median", "ms")
+        print(f"GPU: {test_backend.get_device_name()} | dtype: bf16 | latency: {metric} ms")
         print(
-            f"warmup={self.args.warmup} ms | rep={self.args.rep} ms "
+            f"warmup={self.args.warmup} {unit} | rep={self.args.rep} {unit} "
             f"| relative logits={self.args.rel}"
         )
         with torch.inference_mode():
