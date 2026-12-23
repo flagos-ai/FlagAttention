@@ -7,9 +7,9 @@ Each query keeps its own selection. Only contributions to the SAME KV block
 are grouped; no query tokens are forced to share a TopK decision.
 
 This is not a deterministic backward: split tasks still use FP32 atomic add.
-The reverse index reserves O(B * Hkv * ceil(max_K / BS) * max_Q) int32 entries.
-The selected list must contain unique valid block IDs per query (plus -1 pads),
-as guaranteed by this module's selector.
+The reverse index uses one bit per query for each KV block owner.
+Non-compact selections (repeated, descending, or interleaved padded IDs)
+fall back to per-rank accumulation to preserve multiplicity.
 """
 import torch
 import triton
@@ -20,12 +20,11 @@ import triton.language as tl
 def _build_reverse_index(
     Selected,
     CuQ,
-    Counts,
-    Queries,
+    QueryBits,
     TOTAL_Q: tl.constexpr,
     TOPK: tl.constexpr,
     HKV: tl.constexpr,
-    MAX_Q: tl.constexpr,
+    WORDS: tl.constexpr,
     MAX_BLOCKS: tl.constexpr,
     TILE: tl.constexpr,
 ):
@@ -34,21 +33,12 @@ def _build_reverse_index(
     edge = tile * TILE + tl.arange(0, TILE)
     qi, rank = edge // TOPK, edge % TOPK
     block = tl.load(Selected + (hk * TOTAL_Q + qs + qi) * TOPK + rank, mask=qi < qe - qs, other=-1)
-    valid = (qi < qe - qs) & (block >= 0) & (block < MAX_BLOCKS)
+    valid = (qi < qe - qs) & (qi // 32 < WORDS) & (block >= 0) & (block < MAX_BLOCKS)
     owner = (batch * HKV + hk) * MAX_BLOCKS + tl.maximum(block, 0)
-    slot = tl.atomic_add(Counts + owner, 1, mask=valid, sem="relaxed")
-    tl.store(Queries + owner * MAX_Q + slot, qi, mask=valid)
-
-
-@triton.jit
-def _make_tasks(Counts, TaskCu, Tasks, MAX_TASKS: tl.constexpr, QUERY_SPLIT: tl.constexpr):
-    owner = tl.program_id(0)
-    offsets = tl.arange(0, MAX_TASKS)
-    count = tl.load(Counts + owner)
-    start = tl.load(TaskCu + owner)
-    valid = offsets * QUERY_SPLIT < count
-    tl.store(Tasks + (start + offsets) * 2, owner, mask=valid)
-    tl.store(Tasks + (start + offsets) * 2 + 1, offsets * QUERY_SPLIT, mask=valid)
+    # An edge owns a unique bit, so atomic addition is equivalent to OR.
+    # No subsequent write depends on the returned value of a contended atomic.
+    tl.atomic_add(QueryBits + owner.to(tl.int64) * WORDS + qi // 32,
+                  1 << (qi % 32), mask=valid, sem="relaxed")
 
 
 @triton.jit
@@ -93,7 +83,7 @@ def _dq_kernel(
     limit = ke - ks - (qe - qs) + qi + 1
     for rank in tl.range(0, TOPK):
         block = tl.load(Selected + (hk * TOTAL_Q + qs + qi) * TOPK + rank)
-        if block >= 0:
+        if (block >= 0) & (block < tl.cdiv(ke - ks, BS)):
             pos = block * BS + n
             valid = pos < ke - ks
             if CAUSAL:
@@ -121,9 +111,7 @@ def _dkdv_kernel(
     Delta,
     CuQ,
     CuK,
-    Counts,
-    Queries,
-    Tasks,
+    QueryBits,
     DK,
     DV,
     HQ: tl.constexpr,
@@ -131,24 +119,27 @@ def _dkdv_kernel(
     G: tl.constexpr,
     GP: tl.constexpr,
     D: tl.constexpr,
-    MAX_Q: tl.constexpr,
+    WORDS: tl.constexpr,
     MAX_BLOCKS: tl.constexpr,
     BS: tl.constexpr,
     BD: tl.constexpr,
     M: tl.constexpr,
-    QUERY_SPLIT: tl.constexpr,
     SCALE: tl.constexpr,
     CAUSAL: tl.constexpr,
 ):
-    task = tl.program_id(0)
-    owner, start = tl.load(Tasks + task * 2), tl.load(Tasks + task * 2 + 1)
+    owner, split = tl.program_id(0), tl.program_id(1)
+    word_offset = owner.to(tl.int64) * WORDS + 2 * split
+    low = tl.load(QueryBits + word_offset)
+    high = tl.load(QueryBits + word_offset + 1, 2 * split + 1 < WORDS, 0)
+    if (low | high) == 0:
+        return
     block = owner % MAX_BLOCKS
     hk = owner // MAX_BLOCKS % HKV
     batch = owner // (MAX_BLOCKS * HKV)
     qs, qe = tl.load(CuQ + batch), tl.load(CuQ + batch + 1)
     ks, ke = tl.load(CuK + batch), tl.load(CuK + batch + 1)
-    count = tl.load(Counts + owner)
-    end = tl.minimum(count, start + QUERY_SPLIT)
+    if block * BS >= ke - ks:
+        return
     m, n, d = tl.arange(0, M), tl.arange(0, BS), tl.arange(0, BD)
     head = hk * G + m % GP
     pos = block * BS + n
@@ -156,10 +147,12 @@ def _dkdv_kernel(
     kv_mask = (pos[:, None] < ke - ks) & (d[None, :] < D)
     k, v = tl.load(K + kv, kv_mask, 0), tl.load(V + kv, kv_mask, 0)
     dk, dv = tl.zeros((BS, BD), tl.float32), tl.zeros((BS, BD), tl.float32)
-    for offset in tl.range(start, end, M // GP):
+    for offset in tl.range(0, 64, M // GP):
         slot = offset + m // GP
-        qi = tl.load(Queries + owner * MAX_Q + slot, slot < end, 0)
-        valid_m = (slot < end) & (m % GP < G)
+        qi = split * 64 + slot
+        bits = tl.where(slot < 32, low, high)
+        active = ((bits >> (slot % 32)) & 1) != 0
+        valid_m = active & (slot < 64) & (qi < qe - qs) & (m % GP < G)
         qoff = (qs + qi[:, None]) * HQ * D + head[:, None] * D + d[None, :]
         q = tl.load(Q + qoff, valid_m[:, None] & (d[None, :] < D), 0)
         do = tl.load(DO + qoff, valid_m[:, None] & (d[None, :] < D), 0)
@@ -174,54 +167,95 @@ def _dkdv_kernel(
         ds = p * (dp - delta[:, None]) * SCALE
         dk += tl.dot(tl.trans(ds.to(q.dtype)), q)
         dv += tl.dot(tl.trans(p.to(do.dtype)), do)
-    # One update per element per QUERY_SPLIT contributors, not per query.
+    # One update per element per 64 query positions, not per query.
     tl.atomic_add(DK + kv, dk, kv_mask, sem="relaxed")
     tl.atomic_add(DV + kv, dv, kv_mask, sem="relaxed")
 
+
+
+def _per_rank_backward(q, k, v, out, dout, lse, selected, cu_q, cu_k, max_q, block_size, softmax_scale, causal):
+    from .forward import _cast_fp32_kernel, _sparse_attention_gqa_backward_kernel
+
+    total_q, hq, d = q.shape
+    hkv = k.shape[1]
+    scale = softmax_scale if softmax_scale is not None else d**-0.5
+    dq = torch.empty_like(q)
+    dk_acc = torch.zeros_like(k, dtype=torch.float32)
+    dv_acc = torch.zeros_like(v, dtype=torch.float32)
+    topk = selected.shape[-1]
+    block_m = max(16, triton.next_power_of_2(hq // hkv))
+    _sparse_attention_gqa_backward_kernel[(max_q, hkv, cu_q.numel() - 1)](
+        q,
+        k,
+        v,
+        selected,
+        out,
+        dout,
+        lse,
+        dq,
+        dk_acc,
+        dv_acc,
+        cu_q,
+        cu_k,
+        hq=hq,
+        hkv=hkv,
+        group=hq // hkv,
+        d=d,
+        total_q=total_q,
+        scale=scale,
+        topk=topk,
+        sparse_block=block_size,
+        causal=causal,
+        block_m=block_m,
+        block_n=block_size,
+        block_d=triton.next_power_of_2(d),
+        num_warps=8,
+        num_stages=3,
+    )
+    dk = torch.empty_like(k)
+    dv = torch.empty_like(v)
+    for source, target in ((dk_acc, dk), (dv_acc, dv)):
+        n_elements = source.numel()
+        _cast_fp32_kernel[(triton.cdiv(n_elements, 256),)](source, target, n_elements, block=256)
+    return dq, dk, dv
 
 def sparse_backward(
     q, k, v, out, dout, lse, selected, cu_q, cu_k, max_q, block_size=64, softmax_scale=None, causal=True
 ):
     """Compute dQ/dK/dV, including fresh reverse-index construction each call.
 
-    Host reads for max_K/task count synchronize CUDA. Timing must include the
-    whole function, not only the two attention-gradient kernel launches.
+    The host read for max_K synchronizes the device. Timing includes the
+    reverse index as well as the attention-gradient kernels.
     """
     total_q, hq, d = q.shape
     hkv = k.shape[1]
     group = hq // hkv
-    max_k = int((cu_k[1:] - cu_k[:-1]).max().item())
+    # Prove one edge per (query, block) before using the bitmap. Combine
+    # the check with the existing max-length readback. A nonnegative ID
+    # after padding, a repeated ID or a descending pair needs the rank loop.
+    prev, curr = selected[..., :-1], selected[..., 1:]
+    noncompact = ((curr >= 0) & ((prev < 0) | (curr <= prev))).any()
+    maximum = (cu_k[1:] - cu_k[:-1]).max()
+    max_k, fallback = torch.stack((maximum, noncompact.to(maximum.dtype))).tolist()
+    if fallback:
+        return _per_rank_backward(
+            q, k, v, out, dout, lse, selected, cu_q, cu_k, max_q, block_size, softmax_scale, causal
+        )
     max_blocks = triton.cdiv(max_k, block_size)
     owners = (cu_q.numel() - 1) * hkv * max_blocks
-    counts = torch.zeros(owners, device=q.device, dtype=torch.int32)
-    # Capacity <= one entry per query per KV block (selected indices are unique).
-    queries = torch.empty((owners, max_q), device=q.device, dtype=torch.int32)
+    words = triton.cdiv(max_q, 32)
+    query_bits = torch.zeros((owners, words), device=q.device, dtype=torch.int32)
     topk = selected.shape[-1]
     _build_reverse_index[(triton.cdiv(max_q * topk, 256), hkv, cu_q.numel() - 1)](
         selected,
         cu_q,
-        counts,
-        queries,
+        query_bits,
         TOTAL_Q=total_q,
         TOPK=topk,
         HKV=hkv,
-        MAX_Q=max_q,
+        WORDS=words,
         MAX_BLOCKS=max_blocks,
         TILE=256,
-        num_warps=4,
-    )
-    query_split = 64
-    task_cu = torch.empty(owners + 1, device=q.device, dtype=torch.int32)
-    task_cu[0] = 0
-    torch.cumsum((counts + query_split - 1) // query_split, 0, out=task_cu[1:])
-    num_tasks = int(task_cu[-1].item())
-    tasks = torch.empty((num_tasks, 2), device=q.device, dtype=torch.int32)
-    _make_tasks[(owners,)](
-        counts,
-        task_cu,
-        tasks,
-        MAX_TASKS=triton.next_power_of_2(triton.cdiv(max_q, query_split)),
-        QUERY_SPLIT=query_split,
         num_warps=4,
     )
     dq = torch.empty_like(q)
@@ -254,9 +288,9 @@ def sparse_backward(
         num_warps=4,
         num_stages=2,
     )
-    if num_tasks:
+    if owners:
         gp = triton.next_power_of_2(group)
-        _dkdv_kernel[(num_tasks,)](
+        _dkdv_kernel[(owners, triton.cdiv(max_q, 64))](
             q,
             k,
             v,
@@ -265,9 +299,7 @@ def sparse_backward(
             delta,
             cu_q,
             cu_k,
-            counts,
-            queries,
-            tasks,
+            query_bits,
             dk,
             dv,
             HQ=hq,
@@ -275,12 +307,11 @@ def sparse_backward(
             G=group,
             GP=gp,
             D=d,
-            MAX_Q=max_q,
+            WORDS=words,
             MAX_BLOCKS=max_blocks,
             BS=block_size,
             BD=triton.next_power_of_2(d),
             M=max(16, 4 * gp),
-            QUERY_SPLIT=query_split,
             SCALE=scale,
             CAUSAL=causal,
             num_warps=8,
