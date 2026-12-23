@@ -4,13 +4,42 @@
 """Ascend launchers for packed InfLLM-V2."""
 
 import math
+import threading
 from itertools import accumulate, pairwise
 
 import torch
 import triton
 
-from .compression import compress_k_kernel
-from .kernels import attention_kernel, pool_scores_kernel, select_blocks_persistent_kernel, stage1_kernel
+from .compression import compress_k_kernel, compression_capacity
+from .kernels import (
+    attention_kernel,
+    encode_cann_topk_kernel,
+    paged_retry_attention_kernel,
+    pool_scores_kernel,
+    select_blocks_persistent_kernel,
+    stage1_kernel,
+)
+
+# Explicit paged-retry workspace is owned by Python per device, stream and
+# shape. Same-stream launches execute in order, so a buffer cannot be reused
+# while its previous kernel is still running; other streams get separate
+# buffers and no allocator-owned temporary crosses an asynchronous launch.
+_PAGED_WORKSPACE_CACHE = {}
+_PAGED_WORKSPACE_LOCK = threading.Lock()
+
+
+def _paged_workspace(device, dtype, store_numel, control_numel):
+    stream_id = torch.npu.current_stream(device).npu_stream
+    key = (device.index, stream_id, dtype, store_numel, control_numel)
+    with _PAGED_WORKSPACE_LOCK:
+        workspace = _PAGED_WORKSPACE_CACHE.get(key)
+        if workspace is None:
+            workspace = (
+                torch.empty(store_numel, dtype=dtype, device=device),
+                torch.empty(control_numel, dtype=torch.float32, device=device),
+            )
+            _PAGED_WORKSPACE_CACHE[key] = workspace
+        return workspace
 
 
 def _check(*tensors):
@@ -28,7 +57,7 @@ def _capturing(device):
 
 
 def _positive_ints(*values):
-    if any(type(value) is not int or not 0 < value <= 2**31 - 1 for value in values):
+    if any(value.__class__ is not int or not 0 < value <= 2**31 - 1 for value in values):
         raise ValueError("lengths, windows, strides and block sizes must be positive int32 values")
 
 
@@ -71,7 +100,8 @@ def _check_sparse_head_dim(d):
 
 
 def _check_block_size(block_size):
-    if type(block_size) is not int or block_size <= 0 or block_size & (block_size - 1):
+    _positive_ints(block_size)
+    if block_size & (block_size - 1):
         raise ValueError("block_size must be a positive power of two")
 
 
@@ -94,6 +124,8 @@ def _lengths(cu, total, maximum=None):
         raise ValueError("cu_seqlens must be a one-dimensional batch + 1 tensor")
     if _capturing(cu.device):
         raise ValueError("packed metadata cannot be read during NPU graph capture")
+    # Graph replay and writes through separate storage aliases can update
+    # these bounds without incrementing the tensor's version counter.
     bounds = cu.detach().cpu().tolist()
     if bounds[0] != 0 or bounds[-1] != total:
         raise ValueError(f"cu_seqlens must start at zero and end at the packed token count {total}")
@@ -136,20 +168,24 @@ def _query_grid(max_q, heads, batch, vector=False):
     return max(1, min(max_q, cores // (heads * batch))), heads, batch
 
 
-def compress_k(k, cu_seqlens_k, kernel_size, stride, *, _lengths_k=None):
+def compress_k(k, cu_seqlens_k, kernel_size, stride, *, _lengths_k=None, _max_k=None, _offsets=None):
     _check(k, cu_seqlens_k)
     _positive_ints(kernel_size, stride)
     if k.ndim != 3 or min(k.shape[1:]) <= 0 or not k.is_floating_point():
         raise ValueError("compress_k requires floating-point [tokens, heads, head_dim] keys")
     if k.numel() > 2**31 - 1:
         raise ValueError("Ascend InfLLM-V2 generic compression requires 32-bit element offsets")
-    lengths = _lengths(cu_seqlens_k, k.shape[0]) if _lengths_k is None else _lengths_k
-    counts = [max(0, (length - kernel_size) // stride + 1) for length in lengths]
-    total = sum(counts)
-    count = max(counts)
-    if count * len(counts) * k.shape[1] > 2**31 - 1:
+    batch = cu_seqlens_k.numel() - 1
+    if _offsets is None:
+        lengths = _lengths(cu_seqlens_k, k.shape[0]) if _lengths_k is None else _lengths_k
+        counts = [max(0, (length - kernel_size) // stride + 1) for length in lengths]
+        count, total = max(counts), sum(counts)
+        cu_out = torch.tensor([0, *accumulate(counts)], dtype=torch.int32, device=k.device)
+    else:
+        cu_out = _offsets
+        count, total = compression_capacity(k.shape[0], _max_k, batch, kernel_size, stride)
+    if count * batch * k.shape[1] > 2**31 - 1:
         raise ValueError("compression grid exceeds 32-bit indexing")
-    cu_out = torch.tensor([0, *accumulate(counts)], dtype=torch.int32, device=k.device)
     out = torch.empty((total, k.shape[1], k.shape[2]), dtype=k.dtype, device=k.device)
     if total:
         compress_k_kernel[count, k.shape[1], cu_seqlens_k.numel() - 1](
@@ -292,7 +328,7 @@ def select_blocks(block_score, cu_seqlens_q, topk, block_size=64, cu_seqlens_k=N
     if _capturing(block_score.device):
         raise ValueError("selection does not support graph capture")
     if _max_q is None:
-        _lengths(cu_seqlens_q, total_q)
+        _max_q = max(_lengths(cu_seqlens_q, total_q))
         if cu_k.numel() != cu_seqlens_q.numel() or cu_k.ndim != 1 or cu_k.dtype != torch.int32:
             raise ValueError("KV metadata must match the query batch")
     if nb > 4096:
@@ -305,7 +341,7 @@ def select_blocks(block_score, cu_seqlens_q, topk, block_size=64, cu_seqlens_k=N
     # Each packed query row is produced by exactly one program, including
     # the rows that contain only padding.
     out = torch.empty(shape, dtype=torch.int32, device=block_score.device)
-    max_q = int((cu_seqlens_q[1:] - cu_seqlens_q[:-1]).max().item()) if _max_q is None else _max_q
+    max_q = _max_q
     grid = _query_grid(max_q, hkv, cu_seqlens_q.numel() - 1, vector=True)
     select_blocks_persistent_kernel[grid](
         block_score, out, cu_seqlens_q, cu_k, total_q, nb,
@@ -313,6 +349,43 @@ def select_blocks(block_score, cu_seqlens_q, topk, block_size=64, cu_seqlens_k=N
         max_q=max_q, num_warps=4, num_stages=2,
     )
     return out
+
+
+def select_blocks_cann(scores, *, force_window=False):
+    hkv, total_q, width = scores.shape
+    prefix = 64 * 64
+    rows = total_q - prefix
+    cores = triton.runtime.driver.active.utils.get_aivector_core_num()
+    rank = torch.arange(64, device=scores.device, dtype=torch.int32)
+    visible = torch.arange(prefix, device=scores.device, dtype=torch.int32) // 64 + 1
+    identity = torch.where(rank < visible[:, None], rank, -1)
+    if rows > 0 and total_q % 64 == 0 and width <= 1024 and total_q <= 65536:
+        # Rows are ordered by causal position, so keys for early queries need
+        # only a narrow width. Encoding and selecting each width band avoids
+        # sorting mostly-zero padded columns.
+        parts = [identity.expand(hkv, -1, -1)]
+        start = prefix
+        for band_width in (128, 192, 256, 384, 512, 768, 1024):
+            if start >= total_q:
+                break
+            stop = min(total_q, band_width * 64)
+            band_rows = stop - start
+            keys = torch.empty((hkv, band_rows, band_width), device=scores.device, dtype=torch.float32)
+            encode_cann_topk_kernel[(cores,)](
+                scores, keys, total_q, start, band_rows, width, band_width, hkv, 4, force_window, num_warps=4,
+            )
+            # IDs are at most 1023, so FP32 ascending sort preserves them exactly.
+            indices = keys.topk(64, sorted=False).indices.to(torch.float32).sort().values.to(torch.int32)
+            parts.append(indices)
+            start = stop
+        return torch.cat(parts, dim=1)
+    keys = torch.empty((hkv, rows, width), device=scores.device, dtype=torch.float32)
+    encode_cann_topk_kernel[(cores,)](
+        scores, keys, total_q, prefix, rows, width, width, hkv, 4, force_window, num_warps=4,
+    )
+    # IDs are at most 1023, so FP32 ascending sort preserves them exactly.
+    indices = keys.topk(64, sorted=False).indices.to(torch.float32).sort().values.to(torch.int32)
+    return torch.cat((identity.expand(hkv, -1, -1), indices), dim=1)
 
 
 def sparse_attention_forward(
@@ -337,10 +410,13 @@ def sparse_attention_forward(
     selection_is_compact=False,
     _validated=False,
 ):
-    _check_block_size(block_size)
-    _check_key_tile(block_size, q.shape[-1])
+    # Internal callers validate once at the public entry before dispatch.
+    if not _validated:
+        _check_block_size(block_size)
+        _check_key_tile(block_size, q.shape[-1])
     if dense_blocks is None:
-        _check_sparse(q, k, v, selected_blocks, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, block_size)
+        if not _validated:
+            _check_sparse(q, k, v, selected_blocks, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, block_size)
         topk = selected_blocks.shape[-1]
         selection_size = selected_blocks.numel()
     else:
@@ -350,9 +426,10 @@ def sparse_attention_forward(
         selection_size = 0
     total_q, hq, d = q.shape
     hkv = k.shape[1]
-    _check_query_tile(hq, hkv, d)
-    if dense_blocks is None and not dense:
-        _check_sparse_head_dim(d)
+    if not _validated:
+        _check_query_tile(hq, hkv, d)
+        if dense_blocks is None and not dense:
+            _check_sparse_head_dim(d)
     if out is not None:
         _check(q, out)
         if out.shape != q.shape or out.dtype != q.dtype:
@@ -376,48 +453,117 @@ def sparse_attention_forward(
     if topk >= 64 and hq // hkv <= 16:
         ranks_per_tile = max(1, min(4 if d <= 64 else 2, 16384 // (block_size * triton.next_power_of_2(d))))
     value_scale = triton.next_power_of_2(max(1, block_size * topk)) if v.dtype == torch.bfloat16 else 1
-    passes = ((value_scale, False),)
-    if value_scale > 1 and exception_flags is None:
-        # Retry nonfinite BF16 output on device after the unscaled pass.
-        passes = ((1, False), (value_scale, True))
-    grid = _query_grid(max_seqlen_q, hkv, cu_seqlens_q.numel() - 1)
-    for scale_v, replay in passes:
-        attention_kernel[grid](
-            q,
-            k,
-            v,
-            selected_blocks,
-            out,
-            lse,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            hq=hq,
-            hkv=hkv,
-            group=hq // hkv,
-            d=d,
-            total_q=total_q,
-            scale=d ** (-0.5) if softmax_scale is None else softmax_scale,
-            topk=topk,
-            sparse_block=block_size,
-            causal=causal,
-            block_m=max(16, triton.next_power_of_2(hq // hkv)),
-            block_n=block_size * ranks_per_tile,
-            block_d=triton.next_power_of_2(d),
-            store_lse=store_lse and not replay,
-            ranks_per_tile=ranks_per_tile,
-            dense=dense,
-            selection_is_compact=selection_is_compact,
-            wide_offsets=max(q.numel(), k.numel(), selection_size) > 2**31 - 1,
-            exception_flags=exception_flags,
-            flag_count=0 if exception_flags is None else exception_flags.numel(),
-            exception_pages=exception_pages,
-            exception_page_offsets=exception_page_offsets,
-            value_scale=scale_v,
-            replay=replay,
-            num_warps=4,
-            num_stages=2,
-            max_q=max_seqlen_q,
+    # For compact decode and the paged fallback, retry nonfinite BF16 output
+    # inside the same program and preserve the finite channels.
+    compact_decode = max_seqlen_q == 1 and selection_is_compact and not dense
+    inline_retry = (exception_flags is not None or compact_decode) and value_scale > 1 and not store_lse
+    if inline_retry:
+        passes = ((value_scale, False),)
+    else:
+        passes = ((1, False), (value_scale, True)) if value_scale > 1 else ((1, False),)
+    group = hq // hkv
+    block_m = max(16, triton.next_power_of_2(group))
+    block_d = triton.next_power_of_2(d)
+    wide_offsets = max(q.numel(), k.numel(), selection_size) > 2**31 - 1
+    scale = d ** (-0.5) if softmax_scale is None else softmax_scale
+    batches = cu_seqlens_q.numel() - 1
+    block_n = block_size * ranks_per_tile
+    grid = _query_grid(max_seqlen_q, hkv, batches)
+    # The paged exception retry is an explicit Cube/Vector kernel. Its
+    # temporary buffers are passed as tensors and kept alive until the launch
+    # event completes, so no implicit cross-core workspace is needed.
+    explicit_paged = (
+        exception_pages is not None and not store_lse and causal and not _capturing(q.device)
+    )
+    if explicit_paged:
+        total_programs = grid[0] * grid[1] * grid[2]
+        store, control = _paged_workspace(
+            q.device,
+            q.dtype,
+            total_programs * ((block_m + 2 * block_n) * block_d + block_m * block_n),
+            total_programs * (1 + block_m * (block_n + block_d)),
         )
+    for scale_v, replay in passes:
+        if explicit_paged and not replay:
+            paged_retry_attention_kernel[grid](
+                q,
+                k,
+                v,
+                selected_blocks,
+                out,
+                lse,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                store,
+                control,
+                hq=hq,
+                hkv=hkv,
+                group=group,
+                d=d,
+                total_q=total_q,
+                scale=scale,
+                topk=topk,
+                sparse_block=block_size,
+                causal=causal,
+                block_m=block_m,
+                block_n=block_n,
+                block_d=block_d,
+                store_lse=False,
+                ranks_per_tile=ranks_per_tile,
+                dense=dense,
+                selection_is_compact=selection_is_compact,
+                wide_offsets=wide_offsets,
+                exception_flags=exception_flags,
+                flag_count=0 if exception_flags is None else exception_flags.numel(),
+                exception_pages=exception_pages,
+                exception_page_offsets=exception_page_offsets,
+                value_scale=scale_v,
+                replay=False,
+                inline_retry=inline_retry,
+                num_warps=4,
+                num_stages=2,
+                max_q=max_seqlen_q,
+                disable_auto_inject_block_sync=True,
+                disable_auto_cv_work_space_manage=True,
+            )
+        else:
+            attention_kernel[grid](
+                q,
+                k,
+                v,
+                selected_blocks,
+                out,
+                lse,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                hq=hq,
+                hkv=hkv,
+                group=group,
+                d=d,
+                total_q=total_q,
+                scale=scale,
+                topk=topk,
+                sparse_block=block_size,
+                causal=causal,
+                block_m=block_m,
+                block_n=block_n,
+                block_d=block_d,
+                store_lse=store_lse and not replay,
+                ranks_per_tile=ranks_per_tile,
+                dense=dense,
+                selection_is_compact=selection_is_compact,
+                wide_offsets=wide_offsets,
+                exception_flags=exception_flags,
+                flag_count=0 if exception_flags is None else exception_flags.numel(),
+                exception_pages=exception_pages,
+                exception_page_offsets=exception_page_offsets,
+                value_scale=scale_v,
+                replay=replay,
+                inline_retry=inline_retry,
+                num_warps=4,
+                num_stages=2,
+                max_q=max_seqlen_q,
+            )
     return out, lse
 
 
@@ -484,14 +630,16 @@ def sparse_attention(
     selection_is_compact=False,
     _validated_max_k=None,
 ):
-    _check_block_size(block_size)
-    _check_key_tile(block_size, q.shape[-1])
+    # The packed operator validates layouts and bounds before passing the
+    # resolved maximum KV length here.
     if _validated_max_k is None:
+        _check_block_size(block_size)
+        _check_key_tile(block_size, q.shape[-1])
         _check_sparse(q, k, v, selected_blocks, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, block_size)
         _validated_max_k = _packed_lengths(q, k, cu_seqlens_q, cu_seqlens_k, max_seqlen_q)
-    _check_query_tile(q.shape[1], k.shape[1], q.shape[-1])
-    if not dense:
-        _check_sparse_head_dim(q.shape[-1])
+        _check_query_tile(q.shape[1], k.shape[1], q.shape[-1])
+        if not dense:
+            _check_sparse_head_dim(q.shape[-1])
     if not q.numel():
         return empty_attention(q, k, v)
     args = (q, k, v, selected_blocks, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, block_size, softmax_scale, causal)

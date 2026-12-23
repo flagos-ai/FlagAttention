@@ -136,9 +136,17 @@ def dkdv_owned_kernel(
     k, v = (tl.load(K + kv, kv_mask, 0), tl.load(V + kv, kv_mask, 0))
     dk, dv = tl.zeros((BN, BD), tl.float32), tl.zeros((BN, BD), tl.float32)
     for offset in tl.range(0, end, M // GP):
-        dk, dv = _dkdv_tile(
-            Q, DO, LSE, Delta, Queries, k, v, dk, dv, owner, qs, ke - ks, qe - qs, hk, offset, end,
-            m, d, start_token, pos, valid_n, HQ, G, GP, D, MAX_Q, M, SCALE, CAUSAL,
-        )
+        # Slots with zero multiplicity contribute exact zeros; skip their loads and dot tiles.
+        if M == GP:
+            active_tile = tl.load(Queries + owner * MAX_Q + offset) > 0
+        else:
+            slots = offset + m // GP
+            mult = tl.load(Queries + owner * MAX_Q + slots, slots < end, 0)
+            active_tile = tl.max(mult, 0) > 0
+        if active_tile:
+            dk, dv = _dkdv_tile(
+                Q, DO, LSE, Delta, Queries, k, v, dk, dv, owner, qs, ke - ks, qe - qs, hk, offset, end,
+                m, d, start_token, pos, valid_n, HQ, G, GP, D, MAX_Q, M, SCALE, CAUSAL,
+            )
     tl.store(DK + kv, dk, kv_mask)
     tl.store(DV + kv, dv, kv_mask)
