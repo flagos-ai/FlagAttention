@@ -376,15 +376,8 @@ def parallel_parallax_fwd_kernel(
     FUSE_PV_ROWS: tl.constexpr,
     CTA_ORDER_GQA: tl.constexpr,
     KV_CACHE_CG: tl.constexpr,
-    REVERSE_QUERY: tl.constexpr,
 ):
-    if REVERSE_QUERY:
-        # Issue the longest causal scans first, with adjacent heads sharing KV.
-        i_t = (tl.num_programs(1) - 1 - tl.program_id(1)).to(tl.int64)
-        i_bh = tl.program_id(0)
-        i_b, i_hq = i_bh // HQ, i_bh % HQ
-        i_h = i_hq // G
-    elif CTA_ORDER_GQA:
+    if CTA_ORDER_GQA:
         # Keep one query head per CTA; interleave only heads sharing KV.
         i_tg = tl.program_id(0).to(tl.int64)
         i_t, i_g = i_tg // G, i_tg % G
@@ -1869,20 +1862,6 @@ def parallel_parallax_bwd_kernel_reduce_gqa(
     tl.store(grad_v + offsets, grad_v_acc, mask=mask)
 
 
-def _bw1000_window_prefill_configs():
-    configs = {}
-    dtypes = {"float16": torch.float16, "bfloat16": torch.bfloat16}
-    for config in get_tuned_config("parallel_parallax_fwd_bw1000_window"):
-        meta = config.kwargs
-        key = (*meta["SHAPE"], dtypes[meta["DTYPE"]])
-        configs[key] = dict(BK=meta["BK"], BS=meta["BS"],
-                            num_warps=config.num_warps, num_stages=config.num_stages)
-    return configs
-
-
-BW1000_WINDOW_PREFILL_CONFIGS = _bw1000_window_prefill_configs()
-
-
 def parallel_parallax_fwd(
     q, r, k, v, scale, cu_seqlens=None, chunk_indices=None, window_size_left=-1, return_aux=True
 ):
@@ -1928,34 +1907,11 @@ def parallel_parallax_fwd(
         barv = d1 = bart = m = o
 
     if cu_seqlens is None:
-        short_warps = 4 if BT <= 64 else 8
-        multi_stages = 2
-        # Right-size single tiles and limit register pressure for padded heads.
-        if (
-            not return_aux
-            and window_size_left < 0
-            and T <= 128
-            and q.dtype == torch.bfloat16
-            and triton.runtime.driver.active.get_current_target().arch == "gfx936"
-        ):
-            if K == 64 and T <= 32:
-                BT = max(16, triton.next_power_of_2(T))
-                short_warps = BT // 16
-            elif 64 < K < 128 and T > 64:
-                BT, short_warps, multi_stages = 32, 2, 1
+        # BT only partitions query rows.  The long kernel autotunes BS
+        # independently for the key/value columns it scans.
         NQ = triton.cdiv(T, BT)
         query_grid = (
             (NQ * G, B * H) if use_gqa_cta_order else (NQ, B * HQ)
-        )
-        # Spread longer causal scans across heads once the grid spans multiple waves.
-        reverse_query = (
-            (NQ > 8 or (NQ > 4 and K == 64))
-            and not return_aux
-            and window_size_left < 0
-            and K in (64, 128)
-            and q.dtype == torch.bfloat16
-            and NQ * B * HQ > get_sm_count()
-            and triton.runtime.driver.active.get_current_target().arch == "gfx936"
         )
         if T <= BT:
             parallel_parallax_fwd_kernel_short[query_grid](
@@ -1978,10 +1934,10 @@ def parallel_parallax_fwd(
                 WINDOW_SIZE_LEFT=window_size_left,
                 BT=BT,
                 STORE_AUX=return_aux,
-                num_warps=short_warps,
+                num_warps=4,
                 num_stages=1,
             )
-        elif NQ <= 8 and not reverse_query:
+        elif NQ <= 8:
             parallel_parallax_fwd_kernel_short_multi[query_grid](
                 q,
                 r,
@@ -2003,20 +1959,11 @@ def parallel_parallax_fwd(
                 BT=BT,
                 NT=NQ,
                 STORE_AUX=return_aux,
-                num_warps=short_warps,
-                num_stages=multi_stages,
+                num_warps=(4 if BT <= 64 else 8),
+                num_stages=2,
             )
         else:
-            if reverse_query:
-                query_grid = (B * HQ, NQ)
-            launcher = parallel_parallax_fwd_kernel
-            config = {}
-            if not return_aux:
-                measured = BW1000_WINDOW_PREFILL_CONFIGS.get((B, T, H, HQ, K, window_size_left, q.dtype))
-                if measured is not None and triton.runtime.driver.active.get_current_target().arch == "gfx936":
-                    launcher = parallel_parallax_fwd_kernel.fn
-                    config = measured
-            launcher[query_grid](
+            parallel_parallax_fwd_kernel[query_grid](
                 q,
                 r,
                 k,
@@ -2040,8 +1987,6 @@ def parallel_parallax_fwd(
                 FUSE_PV_ROWS=use_fused_pv_rows,
                 CTA_ORDER_GQA=use_gqa_cta_order,
                 KV_CACHE_CG=use_gqa_kv_cache_cg,
-                REVERSE_QUERY=reverse_query,
-                **config,
             )
     else:
         # Packed chunks are created with BT, so the autotune pruner keeps
@@ -2071,7 +2016,6 @@ def parallel_parallax_fwd(
             FUSE_PV_ROWS=False,
             CTA_ORDER_GQA=False,
             KV_CACHE_CG=False,
-            REVERSE_QUERY=False,
         )
     if return_aux:
         return o, barv, d1, bart, m
