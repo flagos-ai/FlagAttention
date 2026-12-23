@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Select Hopper kernels before launch; propagate compilation/runtime errors."""
+"""Select Hopper kernels before launch and propagate compilation and runtime errors."""
 
 from importlib import import_module
 
@@ -29,6 +29,28 @@ def _decode_module(inputs, variant):
 
 
 def hy3_attention_prepare(inputs, *, variant):
+    if _supports_hopper(inputs.q.device) and has_triton_tle(
+        3,
+        6,
+        0,
+        required_api=(
+            "gpu.alloc",
+            "gpu.alloc_barriers",
+            "gpu.barrier_wait",
+            "gpu.copy",
+            "gpu.local_ptr",
+            "gpu.wgmma_wait",
+            "shard_id",
+            "remote",
+            "distributed_barrier",
+        ),
+    ):
+        from .decode import split_kv
+
+        workspace = split_kv.try_prepare(inputs, variant=variant)
+        if workspace is not None:
+            return workspace
+
     module = _decode_module(inputs, variant)
     prepare = {
         "bf16_static": "prepare_static_bf16_workspace",
@@ -38,6 +60,8 @@ def hy3_attention_prepare(inputs, *, variant):
 
 
 def hy3_attention_workspace_is_reset(workspace, *, variant):
+    if hasattr(workspace, "run_split_kv"):
+        return workspace.is_reset()
     if variant == "bf16_static":
         return True  # Static BF16 has no cooperative completion counters.
     module, _ = _HY3_DECODE_IMPLEMENTATIONS[variant]
@@ -47,6 +71,8 @@ def hy3_attention_workspace_is_reset(workspace, *, variant):
 
 
 def _decode(inputs, workspace, variant):
+    if hasattr(workspace, "run_split_kv"):
+        return workspace.run_split_kv(inputs, variant=variant)
     module = _decode_module(inputs, variant)
     return getattr(module, _HY3_DECODE_IMPLEMENTATIONS[variant][1])(inputs, workspace)
 
