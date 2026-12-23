@@ -121,8 +121,3 @@ _moba_gather_q:
   - META: {BLOCK_ROWS: 16, BYPASS_L1: true}
     num_warps: 8
     num_stages: 1
-
-_fa4_rel_attn_paged_kernel:
-  - META: {BLOCK_Q: 32, BLOCK_K: 32}
-    num_warps: 4
-    num_stages: 2

@@ -12,6 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .inkling_fa4 import inkling_fa4_rel_attention
+from .inkling_fa4 import (
+    get_backend,
+    inkling_fa4_rel_attention,
+    inkling_fa4_rel_attention_triton,
+    tle_available,
+)
 
-__all__ = ["inkling_fa4_rel_attention"]
+__all__ = [
+    "get_backend",
+    "inkling_fa4_rel_attention",
+    "inkling_fa4_rel_attention_triton",
+    "tle_available",
+]

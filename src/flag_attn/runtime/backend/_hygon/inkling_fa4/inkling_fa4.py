@@ -12,683 +12,754 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Paged relative attention on Hygon BW1000."""
+
 from __future__ import annotations
 
-from functools import lru_cache
+import os
+from collections import namedtuple
+from functools import partial
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_attn.inkling_fa4.inkling_fa4_rel_attention import (
-    _combine_split_kv_kernel,
-    _fa4_rel_attn_paged_kernel,
-    _validate_inputs,
-)
-from flag_attn.runtime import get_tuned_config
-from flag_attn.runtime.backend._hygon.device_info import get_sm_count
-from flag_attn.runtime.backend._hygon.heuristics_config_utils import HEURISTICS_CONFIGS
-from flag_attn.runtime.backend._hygon.utils import current_platform, round_up
+from flag_attn.inkling_fa4.inkling_fa4_rel_attention import _validate_inputs
+
+from .launch_configs import MERGE_WAVES, get_launch_config
+
+_TLE_REASON = "the selected device has no Inkling FA4 TLE implementation"
 
 
-@lru_cache(maxsize=1)
-def _get_tuned_kernel_config() -> dict[str, int]:
-    try:
-        configs = get_tuned_config("_fa4_rel_attn_paged_kernel")
-    except (ImportError, OSError, TypeError, ValueError):
-        configs = []
-    if not configs:
-        return {"BLOCK_Q": 32, "BLOCK_K": 32, "num_warps": 4, "num_stages": 2}
-
-    config = configs[0]
-    return {
-        **config.kwargs,
-        "num_warps": config.num_warps or 4,
-        "num_stages": config.num_stages or 2,
-    }
+def tle_available() -> tuple[bool, str]:
+    return False, _TLE_REASON
 
 
-def get_preset(
-    max_seqlen_q: int,
-    *,
-    head_dim_q: int,
-    head_dim_v: int,
-    q_heads_per_kv_head: int,
-) -> dict[str, int]:
-    tuned = _get_tuned_kernel_config()
-    scheduler_rows = max_seqlen_q * q_heads_per_kv_head
-    wide = max(head_dim_q, head_dim_v) > 128
-    block_q = 16 if scheduler_rows <= 16 or wide else tuned["BLOCK_Q"]
-    return {
-        "BLOCK_Q": block_q,
-        "BLOCK_K": tuned["BLOCK_K"],
-        "num_warps": tuned["num_warps"],
-        "num_stages": tuned["num_stages"],
-    }
+def _unsupported_tle(*args, **kwargs):
+    raise RuntimeError(_TLE_REASON)
 
 
-def _auto_splits(max_seqlen_q, max_seqlen_k, block_k, base_programs, sm_count, policy):
-    if max_seqlen_q > policy["auto_split_max_seqlen_q"] or block_k <= 0:
-        return 1
-    num_k_blocks = round_up(max_seqlen_k, block_k) // block_k
-    if num_k_blocks < policy["auto_split_min_k_blocks"]:
-        return 1
-    split_limit = min(
-        policy["auto_split_max_splits"],
-        num_k_blocks // policy["auto_split_min_blocks_per_split"],
+def _select(name):
+    selected = (name or os.getenv("INKLING_FA4_BACKEND", "auto")).strip().lower()
+    if selected in ("auto", "triton", "base"):
+        return inkling_fa4_rel_attention_triton
+    if selected in ("tle", "triton_tle", "triton-tle"):
+        return _unsupported_tle
+    raise ValueError(
+        f"unknown Inkling FA4 backend={selected!r}; "
+        "choose from auto, base, tle, triton, triton-tle, triton_tle"
     )
-    if split_limit < 2 or not 0 < base_programs < sm_count:
-        return 1
-    desired = (sm_count + base_programs - 1) // base_programs
-    target = 1 << (desired - 1).bit_length()
-    split_limit = 1 << (split_limit.bit_length() - 1)
-    return min(target, split_limit)
 
 
-# This launcher ABI and PyTorch's static TensorGuards are version-specific.
-# Keep at most one descriptor per scalar key, with no tensor or workspace reuse.
-_knobs = getattr(triton, "knobs", None)
-_flagtree_hcu = triton.__version__ == "3.6.0" and hasattr(_knobs, "hcu")
-_runtime = getattr(_knobs, "runtime", None)
-_tensor_guards = None
-if (
-    _runtime is not None
-    and (_flagtree_hcu or triton.__version__ == "3.7.0")
+def get_backend(name: str | None = None):
+    impl = _select(name)
+    if impl is _unsupported_tle:
+        raise ImportError(f"Inkling FA4 TLE unavailable: {_TLE_REASON}")
+    return impl
+
+
+def inkling_fa4_rel_attention_triton(*args, **kwargs) -> torch.Tensor:
+    return inkling_fa4_rel_attention(*args, backend="triton", **kwargs)
+
+
+def _window(causal, window):
+    left, right = window
+    if causal:
+        right = 0
+    # A mixed -1 is a signed bound whenever the interval is non-empty.
+    if left + right >= 0:
+        return False, True, left, right
+    return bool(causal), False, 0, 0
+
+
+_guards = getattr(getattr(torch._C, "_dynamo", None), "guards", None)
+_tensor_guards = getattr(_guards, "TensorGuards", None)
+_supports_cache = (
+    _tensor_guards is not None
     and torch.__version__.startswith("2.13.")
-):
-    _guards = getattr(getattr(torch._C, "_dynamo", None), "guards", None)
-    _tensor_guards = getattr(_guards, "TensorGuards", None)
+    and triton.__version__ in ("3.6.0", "3.7.0")
+)
+
+_Meta = namedtuple(
+    "_Meta",
+    "SQ SK SV SR SO ST "
+    "H HK PAGE DQ DV BQ BV "
+    "EXTENT CAUSAL LOCAL LEFT RIGHT "
+    "SPLITS PITCH M N SUM_LANES SMALL_TABLE FULL_BIAS",
+)
+_Plan = namedtuple("_Plan", "check launch meta spans get_stream reduction")
+
 _plans = {}
+_current_device = getattr(torch._C, "_cuda_getDevice", torch.cuda.current_device)
 
 
 def _can_reuse_launcher():
     try:
+        knobs = triton.knobs
+        runtime = knobs.runtime
         return (
             not torch.compiler.is_compiling()
             and not torch._C._are_functorch_transforms_active()
-            and not _runtime.interpret
-            and not _runtime.debug
-            and not _runtime.override_arch
-            and not _runtime.jit_cache_hook
-            and not _runtime.jit_post_compile_hook
-            and not _knobs.compilation.instrumentation_mode
-            and not _fa4_rel_attn_paged_kernel.pre_run_hooks
-            and not _dense_paged_kernel.pre_run_hooks
-            and not _reduce_paged.pre_run_hooks
-            and not getattr(_runtime.launch_enter_hook, "calls", True)
-            and not getattr(_runtime.launch_exit_hook, "calls", True)
+            and not runtime.interpret
+            and not runtime.debug
+            and not runtime.override_arch
+            and not runtime.jit_cache_hook
+            and not runtime.jit_post_compile_hook
+            and not knobs.compilation.instrumentation_mode
+            and not _paged_kernel.pre_run_hooks
+            and not _merge_kernel.pre_run_hooks
+            and not runtime.launch_enter_hook.calls
+            and not runtime.launch_exit_hook.calls
         )
     except AttributeError:
         return False
 
 
-def _launcher(compiled, grid):
-    """Bind HCU's no-scratch launcher, keeping the compiled module live."""
-    runner = compiled.run
-    if _flagtree_hcu:
-        # FlagTree's HIPLauncher supplies its own scratch pointer.
-        if (
-            type(runner).__name__ != "HIPLauncher"
-            or runner.profile_scratch_size
-            or runner.launch_cooperative_grid
-        ):
-            return None
-        suffix = (compiled.function, compiled.packed_metadata, None, None, None)
-        return runner, grid, suffix, compiled
-    if (
-        type(runner).__name__ != "HCULauncher"
-        or runner.global_scratch_size
-        or runner.profile_scratch_size
-        or runner.launch_cooperative_grid
-    ):
-        return None
-    # Stream is supplied between prefix and suffix on every invocation.
-    # Both scratch buffers, metadata callback and launch hooks are unused.
-    prefix = (runner.launch_cooperative_grid, *grid)
-    suffix = (compiled.function, None, None, compiled.packed_metadata, None, None, None)
-    return runner.launch, prefix, suffix, compiled
+def _bind(kernel, grid, *args, **options):
+    compiled = kernel.warmup(*args, grid=grid, **options)
+    if hasattr(compiled, "result"):
+        compiled = compiled.result()
+    return compiled[grid]
 
 
-def _cache_plan(key, tensors, compiled, grid, params, reduction, shape):
-    # Both launches have already run. A different launcher ABI only disables reuse.
-    try:
-        launch = _launcher(compiled, grid)
-        if launch is None:
-            return
-        if reduction is not None:
-            reduction = _launcher(*reduction)
-            if reduction is None:
-                return
-        guard = _tensor_guards(*tensors, dynamic_dims_sizes=None, dynamic_dims_strides=None)
-        plan = (guard.check, *launch, params, reduction, shape)
-    except (AttributeError, TypeError):
-        return
-    if key not in _plans and len(_plans) >= 128:
-        _plans.clear()
-    _plans[key] = plan
+def _make_plan(
+    tensors,
+    max_q,
+    flags,
+    extent,
+    splits,
+    scale,
+    spans,
+):
+    cacheable = spans is not None
+    q, k, v, _, out, table, lengths, _ = tensors
+    tokens, heads, dq = q.shape
+    page, kv_heads, dv = k.shape[1], k.shape[2], v.shape[3]
+
+    cfg = get_launch_config(
+        max_q,
+        lengths.numel(),
+        tokens,
+        heads,
+        kv_heads,
+        table.shape[1],
+        page,
+        dq,
+        dv,
+        splits,
+        allow_v_tiles=cacheable,
+    )
+
+    meta = _Meta(
+        *(t.stride() for t in tensors[:6]),
+        heads,
+        kv_heads,
+        page,
+        dq,
+        dv,
+        cfg.q_width,
+        cfg.v_width,
+        extent,
+        *flags,
+        splits,
+        cfg.pitch,
+        cfg.tile_q,
+        cfg.tile_k,
+        cfg.sum_lanes,
+        cacheable and table.shape[1] <= 32,
+        page * table.shape[1] <= extent,
+    )
+
+    guard = None
+    if cacheable and tokens * heads * cfg.pitch < 2**29:
+        try:
+            guard = _tensor_guards(
+                *tensors,
+                dynamic_dims_sizes=None,
+                dynamic_dims_strides=None,
+            ).check
+        except (AttributeError, TypeError):
+            pass
+
+    def launcher(kernel, grid, *args, **opts):
+        if guard is None:
+            return partial(kernel[grid], **opts)
+        return _bind(kernel, grid, *args, **opts)
+
+    split_kv = cfg.merge_grid is not None
+    scratch = torch.float32 if split_kv else out
+    launch = launcher(
+        _paged_kernel,
+        cfg.grid,
+        *tensors,
+        scratch,
+        scale,
+        meta,
+        num_warps=cfg.waves,
+        num_stages=cfg.stages,
+    )
+
+    reduction = None
+    if split_kv:
+        args = (
+            out.stride(),
+            heads,
+            dv,
+            cfg.v_width,
+            splits,
+            triton.next_power_of_2(splits),
+            cfg.pitch,
+        )
+        merge = launcher(
+            _merge_kernel,
+            cfg.merge_grid,
+            scratch,
+            out,
+            *args,
+            num_warps=MERGE_WAVES,
+        )
+        reduction = merge, args, (tokens * heads, cfg.pitch)
+
+    get_stream = (
+        triton.runtime.driver.active.get_current_stream
+        if guard is not None
+        else None
+    )
+    return _Plan(
+        guard,
+        launch,
+        meta,
+        spans,
+        get_stream,
+        reduction,
+    )
+
+
+# Resolve explicit backend errors even for capability probes without tensor arguments.
+_MISSING = object()
 
 
 def inkling_fa4_rel_attention(
-    q: torch.Tensor,
-    key_cache: torch.Tensor,
-    value_cache: torch.Tensor,
+    q: torch.Tensor = _MISSING,
+    key_cache: torch.Tensor = _MISSING,
+    value_cache: torch.Tensor = _MISSING,
     *,
-    block_table: torch.Tensor,
-    cache_seqlens: torch.Tensor,
-    cu_seqlens_q: torch.Tensor,
-    max_seqlen_q: int,
-    softmax_scale: float,
-    causal: bool,
-    window_size: tuple[int, int],
-    rel_extent: int,
-    rel_logits: torch.Tensor,
+    block_table: torch.Tensor = _MISSING,
+    cache_seqlens: torch.Tensor = _MISSING,
+    cu_seqlens_q: torch.Tensor = _MISSING,
+    max_seqlen_q: int = _MISSING,
+    softmax_scale: float = _MISSING,
+    causal: bool = _MISSING,
+    window_size: tuple[int, int] = _MISSING,
+    rel_extent: int = _MISSING,
+    rel_logits: torch.Tensor = _MISSING,
     num_splits: int = 1,
     out: torch.Tensor | None = None,
-    backend: str = "triton",
+    backend: str | None = None,
 ) -> torch.Tensor:
-    """Run inference with paged KV and packed relative logits.
+    """Run paged relative attention with the requested KV split count."""
+    if _select(backend) is _unsupported_tle:
+        return _unsupported_tle()
 
-    A request for one split allows automatic KV partitioning. Larger explicit
-    split counts are preserved.
-    """
-    key_for_compile = None
     if (
-        _tensor_guards is not None
-        and out is not None
-        and causal is True
-        and backend in ("triton", "auto")
-        and type(num_splits) is int
-        and num_splits == 1
-        and type(block_table) is torch.Tensor
-        and block_table.is_cuda
-        and block_table.ndim == 2
-        and block_table.size(1) <= 64
-        and type(max_seqlen_q) is int
-        and max_seqlen_q > 0
+        q is _MISSING
+        or key_cache is _MISSING
+        or value_cache is _MISSING
+        or block_table is _MISSING
+        or cache_seqlens is _MISSING
+        or cu_seqlens_q is _MISSING
+        or max_seqlen_q is _MISSING
+        or softmax_scale is _MISSING
+        or causal is _MISSING
+        or window_size is _MISSING
+        or rel_extent is _MISSING
+        or rel_logits is _MISSING
+    ):
+        raise TypeError("missing required Inkling attention argument")
+
+    key = None
+    plan = None
+
+    # Exact types prevent cache collisions between bool and int keys.
+    if (
+        _supports_cache
+        and type(q) is torch.Tensor
+        and q.is_cuda
+        and type(max_seqlen_q) is int  # noqa: E721
+        and type(rel_extent) is int  # noqa: E721
+        and type(num_splits) is int  # noqa: E721
+        and type(softmax_scale) is float  # noqa: E721
+        and type(causal) is bool  # noqa: E721
         and type(window_size) is tuple
         and len(window_size) == 2
-        and type(window_size[0]) is int
-        and type(window_size[1]) is int
-        and type(rel_extent) is int
-        and type(softmax_scale) is float
+        and type(window_size[0]) is int  # noqa: E721
+        and type(window_size[1]) is int  # noqa: E721
         and _can_reuse_launcher()
     ):
-        tensors = (
-            q,
-            key_cache,
-            value_cache,
-            rel_logits,
-            out,
-            block_table,
-            cache_seqlens,
-            cu_seqlens_q,
+        key = (
+            _current_device(),
+            max_seqlen_q,
+            causal,
+            window_size,
+            rel_extent,
+            num_splits,
         )
-        device = torch.cuda.current_device()
-        key = (device, max_seqlen_q, window_size, rel_extent)
         plan = _plans.get(key)
-        # Validate type, dispatch keys, device, dtype, shape and strides first.
-        # Pointers and alignment can change even for identical tensor metadata.
-        if plan is not None and plan[0](*tensors):
-            _, kernel, prefix, suffix, _, params, reduce, shape = plan
-            qa, ka, va, ra, oa, ba, la, ca = (t.data_ptr() for t in tensors)
-            if not (qa | ka | va | ra | oa | ba | la | ca) & 15:
-                stream = triton.runtime.driver.active.get_current_stream(device)
-                if reduce is None:
-                    kernel(
-                        *prefix,
-                        stream,
-                        *suffix,
-                        qa,
-                        ka,
-                        va,
-                        ra,
-                        oa,
-                        ba,
-                        la,
-                        ca,
-                        softmax_scale,
-                        *params,
-                    )
-                else:
-                    temp = torch.empty(shape, device=q.device, dtype=torch.float32)
-                    addr = temp.data_ptr()
-                    kernel(
-                        *prefix,
-                        stream,
-                        *suffix,
-                        qa,
-                        ka,
-                        va,
-                        ra,
-                        addr,
-                        ba,
-                        la,
-                        ca,
-                        softmax_scale,
-                        *params,
-                    )
-                    merge, head, tail, _ = reduce
-                    merge(*head, stream, *tail, addr, oa, shape[1])
-                return out
-        if all(
-            type(t) is torch.Tensor
-            and t.layout == torch.strided
-            and t.is_cuda
-            and t.device.index == device
-            and t.is_contiguous()
-            and not t.data_ptr() % 16
-            and t.numel() < 2**29
-            for t in tensors
-        ):
-            key_for_compile = key
-    return _forward(
-        q,
-        key_cache,
-        value_cache,
-        block_table=block_table,
-        cache_seqlens=cache_seqlens,
-        cu_seqlens_q=cu_seqlens_q,
-        max_seqlen_q=max_seqlen_q,
-        softmax_scale=softmax_scale,
-        causal=causal,
-        window_size=window_size,
-        rel_extent=rel_extent,
-        rel_logits=rel_logits,
-        num_splits=num_splits,
-        out=out,
-        backend=backend,
-        plan_key=key_for_compile,
-    )
 
-
-@torch.no_grad()
-def _forward(
-    q: torch.Tensor,
-    key_cache: torch.Tensor,
-    value_cache: torch.Tensor,
-    *,
-    block_table: torch.Tensor,
-    cache_seqlens: torch.Tensor,
-    cu_seqlens_q: torch.Tensor,
-    max_seqlen_q: int,
-    softmax_scale: float,
-    causal: bool,
-    window_size: tuple[int, int],
-    rel_extent: int,
-    rel_logits: torch.Tensor,
-    num_splits: int = 1,
-    out: torch.Tensor | None = None,
-    backend: str = "triton",
-    plan_key,
-) -> torch.Tensor:
-    if backend not in ("triton", "auto"):
-        raise ValueError(f"Hygon Inkling FA4 supports backend='triton' or 'auto', got {backend!r}")
-
-    if not q.is_cuda or not current_platform.is_hygon():
-        raise RuntimeError("Hygon Inkling FA4 requires an active Hygon Triton target")
-
-    _validate_inputs(
-        q=q,
-        key_cache=key_cache,
-        value_cache=value_cache,
-        block_table=block_table,
-        cache_seqlens=cache_seqlens,
-        cu_seqlens_q=cu_seqlens_q,
-        max_seqlen_q=max_seqlen_q,
-        window_size=window_size,
-        rel_extent=rel_extent,
-        rel_logits=rel_logits,
-        num_splits=num_splits,
-        out=out,
-    )
-
-    # Match FA4 interface window canonicalization. The vLLM wrapper only turns
-    # exactly (-1, -1) into (None, None); mixed -1 values remain real local
-    # window widths when their sum is non-negative.
-    window_left, window_right = (None, None) if window_size == (-1, -1) else window_size
-    if causal:
-        window_right = 0
-    if window_left is not None and window_right is not None and window_left + window_right < 0:
-        window_left = None
-        window_right = None
-    if window_left is None and window_right == 0:
-        resolved_causal = True
-        is_local = False
-        window_right = None
-    elif window_left is not None or window_right is not None:
-        resolved_causal = False
-        is_local = True
-    else:
-        resolved_causal = causal
-        is_local = False
-
-    rel_logits = rel_logits.contiguous()
-    batch_size = cache_seqlens.shape[0]
-    num_heads = q.shape[1]
-    num_kv_heads = key_cache.shape[2]
-    head_dim_q = q.shape[2]
-    head_dim_v = value_cache.shape[3]
-    block_size = key_cache.shape[1]
-    if out is None:
+    if out is None and q.ndim == 3 and value_cache.ndim == 4:
         out = torch.empty(
-            (q.shape[0], num_heads, head_dim_v),
+            (*q.shape[:2], value_cache.shape[3]),
             dtype=q.dtype,
             device=q.device,
         )
 
-    if batch_size == 0 or q.shape[0] == 0:
-        return out.zero_()
-    if max_seqlen_q == 0:
-        raise ValueError("max_seqlen_q must be positive for non-empty q")
-
-    q_heads_per_kv_head = num_heads // num_kv_heads
-    # Use the page-table capacity as a synchronization-free upper bound for KV
-    # work.  Reading cache_seqlens.max().item() here would serialize every
-    # serving invocation with the CPU.
-    max_seqlen_k_bound = block_table.shape[1] * block_size
-    cfg = get_preset(
-        max_seqlen_q,
-        head_dim_q=head_dim_q,
-        head_dim_v=head_dim_v,
-        q_heads_per_kv_head=q_heads_per_kv_head,
-    )
-    block_q = cfg["BLOCK_Q"]
-    pack_gqa = q_heads_per_kv_head > 1
-    scheduler_heads = num_kv_heads if pack_gqa else num_heads
-    rows_per_q_token = q_heads_per_kv_head if pack_gqa else 1
-    max_scheduler_rows = max_seqlen_q * rows_per_q_token
-    max_q_blocks = triton.cdiv(max_scheduler_rows, block_q)
-    sm_count = get_sm_count()
-    config = HEURISTICS_CONFIGS["inkling_fa4_rel_attention"]
-    policy = config["default"] | config["by_sm_count"].get(sm_count, {})
-    if num_splits == 1:
-        split_k_bound = max_seqlen_k_bound
-        if is_local:
-            local_span = (
-                max_seqlen_q
-                + (0 if window_left is None else window_left)
-                + (0 if window_right is None else window_right)
-            )
-            split_k_bound = min(split_k_bound, local_span)
-        num_splits = _auto_splits(
-            max_seqlen_q,
-            split_k_bound,
-            cfg["BLOCK_K"],
-            max_q_blocks * batch_size * scheduler_heads,
-            sm_count,
-            policy,
-        )
-    if (
-        plan_key is not None
-        and num_splits == 1
-        and (resolved_causal or (is_local and window_right == 0 and window_left >= 0))
-        and q.dtype == torch.bfloat16
-        and block_size == 16
-        and head_dim_q == head_dim_v == 128
-        and max_seqlen_k_bound <= 1024
-        and q_heads_per_kv_head in (1, 2, 4, 8)
-        and q.numel() < 2**27
-        and max_seqlen_q <= 1024
-        and rel_extent <= 65536
-        and batch_size * num_kv_heads < 65536
-        and (not is_local or window_left <= 65536)
-        and getattr(torch.cuda.get_device_properties(q.device), "gcnArchName", "").startswith(
-            "gfx936"
-        )
-    ):
-        large_grid = max_scheduler_rows >= policy["large_grid_rows"]
-        if large_grid:
-            # FlagTree needs a smaller tile and a single wave to reduce LDS pressure.
-            tile = "flagtree_large_tile" if _flagtree_hcu else "dense_large_tile"
-            m, n, warps = policy[tile]
-            parts = 1
-        else:
-            m, n, warps = policy["dense_tile"]
-            parts = (
-                1 if max_seqlen_k_bound <= policy["single_split_max_k"] else policy["dense_splits"]
-            )
-            if _flagtree_hcu and max_seqlen_k_bound >= policy["extra_split_min_k"]:
-                programs = batch_size * num_kv_heads * triton.cdiv(max_scheduler_rows, m)
-                if programs * parts < sm_count:
-                    parts = policy["dense_max_splits"]
-        size = q.shape[0] * num_heads
-        # 128 FP32 accumulators, max, sum and padding for 16-byte alignment.
-        shape = (size, parts, 132)
-        temp = torch.empty(shape, dtype=torch.float32, device=q.device) if parts > 1 else out
-        grid = (batch_size * num_kv_heads, triton.cdiv(max_scheduler_rows, m), parts)
-        params = (
-            num_heads,
-            num_kv_heads,
-            block_table.shape[1],
-            rel_extent,
-            -1 if resolved_causal else window_left,
-            m,
-            n,
-            parts,
-        )
-        compiled = _dense_paged_kernel[grid](
-            q,
-            key_cache,
-            value_cache,
-            rel_logits,
-            temp,
-            block_table,
-            cache_seqlens,
-            cu_seqlens_q,
-            softmax_scale,
-            *params,
-            num_warps=warps,
-            num_stages=1,
-        )
-        reduction = None
-        if parts > 1:
-            combine_grid = (size, 1, 1)
-            merge = _reduce_paged[combine_grid](temp, out, parts, num_warps=1)
-            reduction = (merge, combine_grid)
-        tensors = (
-            q,
-            key_cache,
-            value_cache,
-            rel_logits,
-            out,
-            block_table,
-            cache_seqlens,
-            cu_seqlens_q,
-        )
-        _cache_plan(plan_key, tensors, compiled, grid, params, reduction, shape)
-        return out
-
-    split_kv = num_splits > 1
-    if split_kv:
-        partial_out = torch.empty((num_splits, *out.shape), dtype=torch.float32, device=q.device)
-        partial_max = torch.empty(
-            (num_splits, q.shape[0], num_heads),
-            dtype=torch.float32,
-            device=q.device,
-        )
-        partial_sum = torch.empty_like(partial_max)
-    else:
-        # Unused placeholders keep a single compiled kernel signature.
-        partial_out = out
-        partial_max = out
-        partial_sum = out
-    grid = (max_q_blocks, batch_size * scheduler_heads, num_splits)
-    _fa4_rel_attn_paged_kernel[grid](
+    tensors = (
         q,
         key_cache,
         value_cache,
         rel_logits,
         out,
-        partial_out,
-        partial_max,
-        partial_sum,
         block_table,
         cache_seqlens,
         cu_seqlens_q,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        key_cache.stride(0),
-        key_cache.stride(1),
-        key_cache.stride(2),
-        key_cache.stride(3),
-        value_cache.stride(0),
-        value_cache.stride(1),
-        value_cache.stride(2),
-        value_cache.stride(3),
-        rel_logits.stride(0),
-        rel_logits.stride(1),
-        rel_logits.stride(2),
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        partial_out.stride(0),
-        partial_out.stride(1) if split_kv else 0,
-        partial_out.stride(2) if split_kv else 0,
-        partial_out.stride(3) if split_kv else 0,
-        partial_max.stride(0) if split_kv else 0,
-        partial_max.stride(1) if split_kv else 0,
-        partial_max.stride(2) if split_kv else 0,
-        block_table.stride(0),
-        block_table.stride(1),
-        softmax_scale,
-        NUM_HEADS=num_heads,
-        NUM_KV_HEADS=num_kv_heads,
-        SCHEDULER_HEADS=scheduler_heads,
-        Q_HEADS_PER_KV_HEAD=q_heads_per_kv_head,
-        PACK_GQA=pack_gqa,
-        NUM_SPLITS=num_splits,
-        SPLIT_KV=split_kv,
-        HEAD_DIM_Q=head_dim_q,
-        HEAD_DIM_V=head_dim_v,
-        BLOCK_D_Q=max(16, triton.next_power_of_2(head_dim_q)),
-        BLOCK_D_V=max(16, triton.next_power_of_2(head_dim_v)),
-        REL_EXTENT=rel_extent,
-        BLOCK_SIZE=block_size,
-        BLOCK_Q=block_q,
-        BLOCK_K=cfg["BLOCK_K"],
-        CAUSAL=resolved_causal,
-        LOCAL=is_local,
-        WINDOW_LEFT=0 if window_left is None else window_left,
-        WINDOW_RIGHT=0 if window_right is None else window_right,
-        num_warps=cfg["num_warps"],
-        num_stages=cfg["num_stages"],
     )
-    if split_kv:
-        combine_grid = (q.shape[0] * num_heads,)
-        _combine_split_kv_kernel[combine_grid](
-            partial_out,
-            partial_max,
-            partial_sum,
-            out,
-            partial_out.stride(0),
-            partial_out.stride(1),
-            partial_out.stride(2),
-            partial_out.stride(3),
-            partial_max.stride(0),
-            partial_max.stride(1),
-            partial_max.stride(2),
-            out.stride(0),
-            out.stride(1),
-            out.stride(2),
-            NUM_HEADS=num_heads,
-            NUM_SPLITS=num_splits,
-            SPLITS_PAD=triton.next_power_of_2(num_splits),
-            HEAD_DIM_V=head_dim_v,
-            BLOCK_D_V=max(16, triton.next_power_of_2(head_dim_v)),
-            num_warps=4,
+
+    if plan is not None and (out is None or not plan.check(*tensors)):
+        plan = None
+
+    if plan is None:
+        _validate_inputs(
+            q=q,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            block_table=block_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            window_size=window_size,
+            rel_extent=rel_extent,
+            rel_logits=rel_logits,
+            num_splits=num_splits,
+            out=out,
         )
+
+        if cache_seqlens.numel() == 0 or q.shape[0] == 0:
+            with torch.no_grad():
+                return out.zero_()
+        if max_seqlen_q == 0:
+            raise ValueError("max_seqlen_q must be positive for non-empty q")
+
+        if key is not None and not all(
+            type(t) is torch.Tensor
+            and t.device.index == key[0]
+            and t.is_contiguous()
+            and t.numel() < 2**29
+            for t in tensors
+        ):
+            key = None
+
+    # Tensor guards fix byte lengths, but a new view can change alignment or alias the output.
+    spans = None
+    if key is not None:
+        qa, ka, va = (
+            q.data_ptr(),
+            key_cache.data_ptr(),
+            value_cache.data_ptr(),
+        )
+        ra, oa = (
+            rel_logits.data_ptr(),
+            out.data_ptr(),
+        )
+        ba, la, ca = (
+            block_table.data_ptr(),
+            cache_seqlens.data_ptr(),
+            cu_seqlens_q.data_ptr(),
+        )
+
+        spans = (
+            plan.spans
+            if plan is not None
+            else tuple(t.nbytes for t in tensors[:5])
+        )
+        qs, ks, vs, rs, out_bytes = spans
+        end = oa + out_bytes
+
+        if (
+            (qa | ka | va | ra | oa | ba | la | ca) & 15
+            or (qa < end and oa < qa + qs)
+            or (ka < end and oa < ka + ks)
+            or (ra < end and oa < ra + rs)
+            or (va < end and oa < va + vs)
+        ):
+            plan = spans = None
+
+    if plan is None:
+        plan = _make_plan(
+            tensors,
+            max_seqlen_q,
+            _window(causal, window_size),
+            rel_extent,
+            num_splits,
+            softmax_scale,
+            spans,
+        )
+        if plan.check is not None:
+            if key not in _plans and len(_plans) >= 128:
+                _plans.clear()
+            _plans[key] = plan
+
+    guard, launch, meta, _, get_stream, reduction = plan
+    output = out if guard is None else oa
+    scratch = (
+        output
+        if reduction is None
+        else torch.empty(reduction[2], dtype=torch.float32, device=out.device)
+    )
+
+    if guard is None:
+        launch(*tensors, scratch, softmax_scale, meta)
+    else:
+        launch(
+            qa,
+            ka,
+            va,
+            ra,
+            oa,
+            ba,
+            la,
+            ca,
+            scratch,
+            softmax_scale,
+            meta,
+            stream=get_stream(key[0]),
+        )
+
+    if reduction is not None:
+        merge, params, _ = reduction
+        merge(scratch, output, *params)
+
     return out
 
 
 @triton.jit
-def _dense_paged_kernel(
+def _row_mass(weights, M: tl.constexpr, LANES: tl.constexpr):
+    # Match the portable FP32 reduction tree, including (wave0 + wave2) + (wave1 + wave3).
+    groups = tl.sum(tl.reshape(weights, (M, 8 // LANES, 4, LANES)), 1)
+    sums = tl.sum(groups, 2)
+    pairs = tl.sum(tl.reshape(sums, (M, 2, 2)), 1)
+    return tl.sum(pairs, 1)
+
+
+@triton.jit
+def _relative_bias(
+    Bias,
+    bias_base,
+    pos,
+    key,
+    live,
+    valid,
+    stage: tl.constexpr,
+    META: tl.constexpr,
+):
+    distance = pos[:, None] - key[None, :]
+    bias_ptr = Bias + bias_base[:, None] + distance * META.SR[2]
+    visible = live[:, None] & valid[None, :]
+    if stage == 0 and META.FULL_BIAS:
+        bias = tl.load(bias_ptr)
+    elif stage == 0:
+        bias = tl.load(bias_ptr, live[:, None] & (distance < META.EXTENT), 0.0)
+    else:
+        if META.CAUSAL:
+            visible &= distance >= 0
+        elif META.LOCAL:
+            visible &= (distance <= META.LEFT) & (distance >= -META.RIGHT)
+        use_bias = visible & (distance >= 0) & (distance < META.EXTENT)
+        bias = tl.load(bias_ptr, use_bias, 0.0)
+    return bias, visible
+
+
+@triton.jit
+def _paged_kernel(
     Q,
     K,
     V,
-    R,
+    Bias,
     Out,
     Table,
     Lengths,
     Cu,
+    Work,
     scale,
-    H: tl.constexpr,
-    HK: tl.constexpr,
-    PAGES: tl.constexpr,
-    EXTENT: tl.constexpr,
-    LEFT: tl.constexpr,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    S: tl.constexpr,
+    META: tl.constexpr,
 ):
-    # Pack heads that share KV and schedule the last causal tile first.
-    G: tl.constexpr = H // HK
-    seq = tl.program_id(0) // HK
-    head = tl.program_id(0) % HK
-    begin = tl.load(Cu + seq)
-    qlen = tl.load(Cu + seq + 1) - begin
-    klen = tl.load(Lengths + seq)
-    tile = tl.cdiv(qlen * G, M) - 1 - tl.program_id(1)
-    if tile < 0:
+    M: tl.constexpr = META.M
+    N: tl.constexpr = META.N
+    BV: tl.constexpr = META.BV
+    BQ: tl.constexpr = META.BQ
+    SUM_LANES: tl.constexpr = META.SUM_LANES
+    group: tl.constexpr = META.H // META.HK
+
+    PREFIX: tl.constexpr = SUM_LANES != 0 and META.CAUSAL
+    FULL_PREFIX: tl.constexpr = PREFIX and BV == META.DV
+    TWO_PAGES: tl.constexpr = META.PAGE == 16 and N == 32
+    PACK_V: tl.constexpr = (
+        FULL_PREFIX
+        and META.SMALL_TABLE
+        and TWO_PAGES
+        and BV == 128
+    )
+
+    batch_head = tl.program_id(0)
+    tile = tl.program_id(1)
+    batch = batch_head // META.HK
+    kh = batch_head % META.HK
+
+    first_q = tl.load(Cu + batch)
+    nq = tl.load(Cu + batch + 1) - first_q
+    nk = tl.load(Lengths + batch)
+    active_tiles = tl.cdiv(nq * group, M)
+    if tile >= active_tiles:
         return
-    row = tile * M + tl.arange(0, M)
-    valid = row < qlen * G
-    pos = row // G + klen - qlen
-    qh = (begin + row // G) * H + head * G + row % G
-    d = tl.arange(0, 128)
-    q = tl.load(Q + qh[:, None] * 128 + d[None, :], valid[:, None], 0.0)
-    acc = tl.full((M, 128), 0.0, tl.float32)
-    mx = tl.full((M,), -float("inf"), tl.float32)
-    denom = tl.full((M,), 0.0, tl.float32)
-    stop = tl.minimum(klen, klen - qlen + tl.cdiv((tile + 1) * M, G))
-    start = 0
-    if LEFT >= 0:
-        start = tl.maximum(0, klen - qlen + tile * M // G - LEFT) // N
-    split = tl.program_id(2)
-    for block in range(start + split, tl.cdiv(tl.maximum(stop, 0), N), S):
-        col = block * N + tl.arange(0, N)
-        live = col < klen
-        page = tl.load(Table + seq * PAGES + col // 16, live, 0)
-        kv = ((page * 16 + col % 16) * HK + head) * 128
-        ptr = kv[:, None] + d[None, :]
-        k = tl.load(K + ptr, live[:, None], 0.0)
-        v = tl.load(V + ptr, live[:, None], 0.0)
-        dist = pos[:, None] - col[None, :]
-        mask = valid[:, None] & (dist >= 0)
-        if LEFT >= 0:
-            mask = mask & (dist <= LEFT)
-        bias = tl.load(R + qh[:, None] * EXTENT + dist, mask & (dist < EXTENT), 0.0)
-        scores = tl.dot(q, tl.trans(k)) * scale + bias.to(tl.float32)
-        scores = tl.where(mask, scores * 1.4426950408889634, -float("inf"))
-        new_max = tl.maximum(mx, tl.max(scores, 1))
-        safe = tl.where(new_max == -float("inf"), 0.0, new_max)
-        alpha = tl.exp2(mx - safe)
-        p = tl.exp2(scores - safe[:, None])
-        denom = denom * alpha + tl.sum(p, 1)
-        acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
-        mx = new_max
-    if S == 1:
-        out = acc / tl.where(denom > 0.0, denom, 1.0)[:, None]
-        tl.store(Out + qh[:, None] * 128 + d[None, :], out, valid[:, None])
+
+    if META.CAUSAL or META.LOCAL:
+        if FULL_PREFIX:
+            # Reverse alternate bands to balance causal spans across the 80 CUs on BW1000.
+            BAND: tl.constexpr = 72 if PACK_V else 64
+            band = tile // BAND
+            start = band * BAND
+            last_tile = tl.minimum(active_tiles, start + BAND) - 1
+            tile = tl.where(band % 2 == 1, last_tile - (tile - start), tile)
+        tile = active_tiles - 1 - tile
+
+    base = tile * M
+    packed = base + tl.arange(0, M)
+    live = packed < nq * group
+    if PREFIX and META.FULL_BIAS:
+        # Unmasked prefix bias loads need a valid address even for padded rows.
+        packed = tl.minimum(packed, nq * group - 1)
+
+    token = first_q + packed // group
+    head = kh * group + packed % group
+    pos = nk - nq + packed // group
+    lo = tl.arange(0, BQ)
+    col = tl.arange(0, BV)
+    if BV < META.DV:
+        col += tl.program_id(2) * BV
+
+    q_offset = token * META.SQ[0] + head * META.SQ[1]
+    query = tl.load(
+        Q + q_offset[:, None] + lo[None, :] * META.SQ[2],
+        live[:, None] & (lo[None, :] < META.DQ),
+        0.0,
+    )
+
+    # Partition before window pruning to preserve the original KV split boundaries.
+    blocks = tl.cdiv(nk, N)
+    if META.SPLITS == 1:
+        begin, end = 0, blocks
     else:
-        ptr_out = Out + (qh * S + split) * 132
-        tl.store(ptr_out[:, None] + d[None, :], acc, valid[:, None])
-        tl.store(ptr_out + 128, mx, valid)
-        tl.store(ptr_out + 129, denom, valid)
+        part = tl.program_id(2)
+        per_part = tl.cdiv(blocks, META.SPLITS)
+        begin = part * per_part
+        end = tl.minimum(begin + per_part, blocks)
+
+    if META.CAUSAL or META.LOCAL:
+        last = tl.minimum(nq - 1, (base + M - 1) // group) + nk - nq
+        stop = tl.maximum(0, last + META.RIGHT + 1)
+        end = tl.minimum(end, tl.cdiv(stop, N))
+    if META.LOCAL:
+        start = tl.maximum(0, base // group + nk - nq - META.LEFT)
+        begin = tl.maximum(begin, start // N)
+
+    peak = tl.full((M,), -float("inf"), tl.float32)
+    mass = tl.zeros((M,), tl.float32)
+    acc = tl.zeros((M, BV), tl.float32)
+    lane = tl.arange(0, N)
+
+    if PACK_V:
+        pi = tl.arange(0, 32)
+        table_ptr = Table + batch * META.ST[0] + pi * META.ST[1]
+        npage = tl.cdiv(nk, META.PAGE)
+        pages = tl.load(table_ptr, pi < npage, 0)
+        # Transpose tokens within each page and apply the same permutation to the tail mask.
+        v_lane = lane // 16 * 16 + (lane % 4) * 4 + lane % 16 // 4
+    bias_base = token * META.SR[0] + head * META.SR[1]
+
+    # Only whole blocks visible to the earliest query can skip the causal mask.
+    cut = begin
+    if PREFIX:
+        cut = tl.maximum(begin, tl.minimum(end, (base // group + nk - nq + 1) // N))
+
+    for stage in tl.static_range(0 if PREFIX else 1, 2):
+        if stage == 0:
+            start_block, stop_block = begin, cut
+        else:
+            start_block, stop_block = cut, end
+
+        for block in tl.range(
+            start_block,
+            stop_block,
+            num_stages=1 if PREFIX and stage == 1 else None,
+        ):
+            key = block * N + lane
+            valid = tl.full((N,), True, tl.int1) if stage == 0 else key < nk
+
+            if PACK_V:
+                page = tl.gather(pages, 2 * block + lane // META.PAGE, axis=0)
+            elif TWO_PAGES:
+                table = Table + batch * META.ST[0] + (2 * block) * META.ST[1]
+                low = tl.load(table)
+                if stage == 0:
+                    high = tl.load(table + META.ST[1])
+                else:
+                    high = tl.load(table + META.ST[1], block * N + 16 < nk, 0)
+                page = tl.where(lane < 16, low, high)
+            else:
+                page = tl.load(
+                    Table + batch * META.ST[0] + (key // META.PAGE) * META.ST[1],
+                    valid,
+                    0,
+                )
+
+            offset = key % META.PAGE
+            k_addr = (
+                page.to(tl.int64) * META.SK[0]
+                + offset * META.SK[1]
+                + kh * META.SK[2]
+            )
+
+            v_offset = v_lane % META.PAGE if PACK_V else offset
+            v_addr = (
+                page.to(tl.int64) * META.SV[0]
+                + v_offset * META.SV[1]
+                + kh * META.SV[2]
+            )
+
+            # Only packed V uses bias-first loading. Other layouts need QK first for bitwise parity.
+            if PACK_V:
+                bias, visible = _relative_bias(
+                    Bias,
+                    bias_base,
+                    pos,
+                    key,
+                    live,
+                    valid,
+                    stage,
+                    META,
+                )
+
+            keys = tl.load(
+                K + k_addr[None, :] + lo[:, None] * META.SK[3],
+                valid[None, :] & (lo[:, None] < META.DQ),
+                0.0,
+            )
+
+            if PACK_V:
+                v_ptr = V + v_addr[:, None] + col[None, :] * META.SV[3]
+                if stage == 0:
+                    raw = tl.load(v_ptr)
+                else:
+                    raw = tl.load(v_ptr, v_lane[:, None] < nk - block * N, 0.0)
+                # Restore key order for the dot and keep V columns grouped until the final store.
+                tiles = tl.reshape(raw, (2, 4, 4, 16, 8))
+                values = tl.reshape(tl.permute(tiles, 0, 2, 1, 4, 3), (N, BV))
+
+            score = tl.dot(query, keys).to(tl.float32) * scale
+            if not PACK_V:
+                bias, visible = _relative_bias(
+                    Bias,
+                    bias_base,
+                    pos,
+                    key,
+                    live,
+                    valid,
+                    stage,
+                    META,
+                )
+
+            logits = (score + bias.to(tl.float32)) * 1.4426950408889634
+            if stage != 0:
+                logits = tl.where(visible, logits, -float("inf"))
+
+            updated = tl.maximum(peak, tl.max(logits, axis=1))
+            safe_peak = tl.where(updated == -float("inf"), 0.0, updated)
+            rescale = tl.where(peak == -float("inf"), 0.0, tl.exp2(peak - safe_peak))
+            weights = tl.exp2(logits - safe_peak[:, None])
+            if SUM_LANES:
+                block_mass = _row_mass(weights, M, SUM_LANES)
+            else:
+                block_mass = tl.sum(weights, axis=1)
+            mass = mass * rescale + block_mass
+
+            if not PACK_V:
+                values = tl.load(
+                    V + v_addr[:, None] + col[None, :] * META.SV[3],
+                    valid[:, None] & (col[None, :] < META.DV),
+                    0.0,
+                )
+            acc = acc * rescale[:, None]
+            acc += tl.dot(weights.to(values.dtype), values).to(tl.float32)
+            peak = updated
+
+    if PACK_V:
+        acc = tl.reshape(
+            tl.permute(tl.reshape(acc, (M, 8, 16)), 0, 2, 1),
+            (M, BV),
+        )
+
+    keep = live[:, None] & (col[None, :] < META.DV)
+    if META.SPLITS == 1:
+        out_base = token * META.SO[0] + head * META.SO[1]
+        result = acc / tl.where(mass > 0.0, mass, 1.0)[:, None]
+        tl.store(
+            Out + out_base[:, None] + col[None, :] * META.SO[2],
+            result,
+            keep,
+        )
+    else:
+        row = (token * META.H + head).to(tl.int64) * META.PITCH
+        tl.store(
+            Work + row[:, None] + part * META.DV + col[None, :],
+            acc,
+            keep,
+        )
+        stats = Work + row + META.SPLITS * META.DV + part
+        tl.store(stats, peak, live)
+        tl.store(stats + META.SPLITS, mass, live)
 
 
 @triton.jit
-def _reduce_paged(Temp, Out, S: tl.constexpr):
+def _merge_kernel(
+    Work,
+    Out,
+    SO: tl.constexpr,
+    H: tl.constexpr,
+    DV: tl.constexpr,
+    BV: tl.constexpr,
+    SPLITS: tl.constexpr,
+    PAD: tl.constexpr,
+    PITCH: tl.constexpr,
+):
     row = tl.program_id(0)
-    s = tl.arange(0, S)
-    d = tl.arange(0, 128)
-    ptr = Temp + (row * S + s) * 132
-    mx = tl.load(ptr + 128)
-    # An empty split carries -inf and zero weight, including all-empty rows.
-    denom = tl.load(ptr + 129)
-    a = tl.load(ptr[:, None] + d[None, :])
-    high = tl.max(mx, 0)
-    w = tl.exp2(mx - tl.where(high == -float("inf"), 0.0, high))
-    total = tl.sum(w * denom, 0)
-    res = tl.sum(a * w[:, None], 0) / tl.where(total > 0.0, total, 1.0)
-    tl.store(Out + row * 128 + d, res)
+    start = Work + row.to(tl.int64) * PITCH
+    stats = start + SPLITS * DV
+    s = tl.arange(0, PAD)
+    d = tl.arange(0, BV)
+
+    peaks = tl.load(stats + s, s < SPLITS, -float("inf"))
+    max_logit = tl.max(peaks, axis=0)
+    origin = tl.where(max_logit == -float("inf"), 0.0, max_logit)
+    acc = tl.zeros((BV,), tl.float32)
+    mass = 0.0
+
+    for part in tl.static_range(SPLITS):
+        peak = tl.load(stats + part)
+        denom = tl.load(stats + SPLITS + part)
+        factor = tl.where(peak == -float("inf"), 0.0, tl.exp2(peak - origin))
+        partial = tl.load(start + part * DV + d, d < DV, 0.0)
+        acc += partial * factor
+        mass += denom * factor
+
+    result = tl.where(mass > 0.0, acc / tl.where(mass > 0.0, mass, 1.0), 0.0)
+    dst = Out + (row // H) * SO[0] + (row % H) * SO[1]
+    tl.store(dst + d * SO[2], result, d < DV)
