@@ -13,17 +13,36 @@ import triton.language as tl
 import triton.experimental.tle.language as tle
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from flag_attn import runtime
+
 
 def _descriptor_allocator(size: int, align: int, stream: Optional[int]):
     del align, stream
     return torch.empty(size, dtype=torch.int8, device=triton.runtime.driver.active.get_active_torch_device())
 
 
+@triton.jit
+def _max_packed_length_kernel(cu, result, batch, stride, block: tl.constexpr):
+    i = tl.arange(0, block)
+    start = tl.load(cu + i * stride, mask=i < batch, other=0)
+    end = tl.load(cu + (i + 1) * stride, mask=i < batch, other=0)
+    tl.store(result, tl.max(end - start, axis=0))
+
+
+def max_packed_length(cu, total):
+    batch = cu.numel() - 1
+    if batch == 1:
+        return total
+    result = cu.new_empty(())
+    with torch.cuda.device(cu.device):
+        _max_packed_length_kernel[(1,)](
+            cu, result, batch, cu.stride(0), block=triton.next_power_of_2(batch),
+        )
+    return int(result.item())
+
+
 @triton.autotune(
-    configs=[
-        triton.Config({"block_q": 4, "block_n": 128}, num_warps=4, num_stages=1),
-        triton.Config({"block_q": 8, "block_n": 128}, num_warps=4, num_stages=1),
-    ],
+    configs=runtime.get_tuned_config("infllmv2_stage1_tle_hopper"),
     key=["d", "tune_key"],
     cache_results=True,
 )
@@ -193,7 +212,7 @@ def stage1_tle_hopper(
         raise ValueError("the TLE Stage1 path currently supports BF16 only")
     if group != 16 or d not in (64, 128) or max_seqlen_q < 1024:
         raise ValueError("the TLE Stage1 path requires group=16, D in {64,128} and Q>=1024")
-    max_k1 = int(torch.max(cu_seqlens_k1[1:] - cu_seqlens_k1[:-1]).item())
+    max_k1 = max_packed_length(cu_seqlens_k1, k1.shape[0])
     out = torch.zeros((hkv, total_q, max_k1), dtype=q.dtype, device=q.device)
     if max_k1 == 0:
         return out
@@ -328,6 +347,8 @@ def select_blocks_tle_radix(
     topk: int,
     block_size: int = 64,
     cu_seqlens_k: torch.Tensor | None = None,
+    *,
+    max_q: int | None = None,
 ) -> torch.Tensor:
     """Production TLE radix TopK for wide full-prefill selector rows."""
     cu_seqlens_k = cu_seqlens_q if cu_seqlens_k is None else cu_seqlens_k
@@ -340,7 +361,8 @@ def select_blocks_tle_radix(
     out = torch.full((hkv, total_q, topk), -1, dtype=torch.int32, device=block_score.device)
     if max_blocks == 0:
         return out
-    max_q = int(torch.max(cu_seqlens_q[1:] - cu_seqlens_q[:-1]).item())
+    if max_q is None:
+        max_q = max_packed_length(cu_seqlens_q, total_q)
     block_k = max(32, triton.next_power_of_2(min(max_blocks, 1024)))
     _select_blocks_tle_radix_kernel[(max_q, hkv, cu_seqlens_q.numel() - 1)](
         block_score, out, cu_seqlens_q, cu_seqlens_k, total_q, max_blocks,

@@ -6,6 +6,8 @@ import importlib
 _OPERATOR_EXPORTS = {
     "infllmv2_attention": (".infllmv2", "infllmv2_attention"),
     "infllmv2_decode": (".infllmv2", "infllmv2_decode"),
+    "infllmv2_stage1": (".infllmv2.forward", "stage1"),
+    "infllmv2_select_blocks": (".infllmv2.forward", "select_blocks"),
     "SPARSE_BLOCK_SIZE": (".msa", "SPARSE_BLOCK_SIZE"),
     "minimax_m3_index_score": (".msa", "minimax_m3_index_score"),
     "minimax_m3_index_topk": (".msa", "minimax_m3_index_topk"),
@@ -35,6 +37,8 @@ _OPERATOR_EXPORTS = {
     "chunk_gla": (".FLA.gated_linear_attention.api", "chunk_gla"),
     "chunk_gka": (".gka.chunk", "chunk_gka"),
     "fused_recurrent_gka": (".gka.fused_recurrent", "fused_recurrent_gka"),
+    "chunk_mesa_net": (".mesa_net.chunk", "chunk_mesa_net"),
+    "mesa_net_decoding_one_step": (".mesa_net.decoding_one_step", "mesa_net_decoding_one_step"),
     "parallel_parallax": (".parallax", "parallel_parallax"),
     "parallax_decode": (".parallax", "parallax_decode"),
     "parallax_attn_with_kvcache": (".parallax", "parallax_attn_with_kvcache"),

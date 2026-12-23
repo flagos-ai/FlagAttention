@@ -530,3 +530,19 @@ ops:
     tests:
       - tests/flag_attn/test_gka.py
     benchmark: benchmark/test_gka_benchmark.py
+  - id: chunk_mesa_net
+    description: Run chunked MesaNet prefill, backward, and one-step CG decoding.
+    for:
+      - chunk_mesa_net
+      - mesa_net_decoding_one_step
+    labels:
+      - fused
+      - FLA
+      - NoCPU
+    kind:
+      - Attention
+    stages:
+      - alpha: 'unreleased'
+    tests:
+      - tests/flag_attn/test_mesa_net.py
+    benchmark: benchmark/test_mesa_net_benchmark.py

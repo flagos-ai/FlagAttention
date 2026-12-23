@@ -315,12 +315,25 @@ def test_stage2_dispatch_matches_standard() -> None:
     torch.testing.assert_close(actual, expected, atol=3e-2, rtol=3e-2)
 
 
+def _force_generic_if_supported(monkeypatch) -> None:
+    # Probe without vendor overrides so a registered backend cannot mask missing generic support.
+    monkeypatch.setenv("FLAG_ATTN_FORCE_GENERIC", "1")
+    if not test_backend.supports_operator("infllmv2_attention"):
+        monkeypatch.delenv("FLAG_ATTN_FORCE_GENERIC")
+        if not test_backend.supports_operator("infllmv2_attention"):
+            pytest.skip(test_backend.skip_reason("infllmv2_attention"))
+
+
 @pytest.mark.infllmv2_attention
-@pytest.mark.parametrize("capability", [None, (8, 0), (10, 0)], ids=["force-generic", "ampere", "blackwell"])
+@pytest.mark.parametrize(
+    "capability",
+    [None, (8, 0), (10, 0)],
+    ids=["generic-if-supported", "ampere", "blackwell"],
+)
 def test_public_fallback_avoids_hopper(monkeypatch, capability) -> None:
     q, k, v, cu_q, cu_k = _packed_inputs((1024,), (1024,), d=128)
     if capability is None:
-        monkeypatch.setenv("FLAG_ATTN_FORCE_GENERIC", "1")
+        _force_generic_if_supported(monkeypatch)
     elif test_backend.is_nvidia():
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: capability)
     calls = []
@@ -347,8 +360,8 @@ def test_public_fallback_avoids_hopper(monkeypatch, capability) -> None:
 
 @pytest.mark.infllmv2_attention
 @pytest.mark.parametrize("max_q", [1, 32, 96])
-def test_portable_dense_backward(monkeypatch, max_q) -> None:
-    monkeypatch.setenv("FLAG_ATTN_FORCE_GENERIC", "1")
+def test_dense_backward(monkeypatch, max_q) -> None:
+    _force_generic_if_supported(monkeypatch)
     q, k, v, cu_q, cu_k = _packed_inputs(
         (max_q, max_q + 1), (128, 193), d=64, hq=8, hkv=2, requires_grad=True,
     )

@@ -415,37 +415,41 @@ def select_blocks_persistent_kernel(
     out_ptr,
     cu_q_ptr,
     cu_k_ptr,
+    start_q,
     total_q,
     max_blocks,
     block_size: tl.constexpr,
     topk: tl.constexpr,
     block_b: tl.constexpr,
     max_q: tl.constexpr,
+    pack_bf16: tl.constexpr,
 ):
     for virtual_query in tl.range(tl.program_id(0), max_q, tl.num_programs(0)):
         qi, hk, batch = (virtual_query + 0, tl.program_id(1), tl.program_id(2))
         qs, qe = (tl.load(cu_q_ptr + batch), tl.load(cu_q_ptr + batch + 1))
-        if not qs + qi >= qe:
+        local = qs + qi - start_q
+        if (qs + qi < qe) & (local >= 0) & (local < total_q):
+            row = hk * total_q + local
             klen = tl.load(cu_k_ptr + batch + 1) - tl.load(cu_k_ptr + batch)
             qpos = klen - (qe - qs) + qi
             valid_blocks = tl.minimum(
                 max_blocks, tl.minimum(tl.cdiv(klen, block_size), (qpos + block_size) // block_size)
             )
             rank = tl.arange(0, topk)
-            base = out_ptr + (hk.to(tl.int64) * total_q + qs + qi) * topk
+            base = out_ptr + row * topk
             if valid_blocks <= topk:
                 tl.store(base + rank, tl.where(rank < valid_blocks, rank, -1))
             else:
                 lane = tl.arange(0, block_b)
                 score = tl.load(
-                    score_ptr + (hk.to(tl.int64) * total_q + qs + qi) * max_blocks + lane, lane < valid_blocks, other=float("-inf")
+                    score_ptr + row * max_blocks + lane, lane < valid_blocks, other=float("-inf")
                 ).to(tl.float32)
                 # Match stable descending reference ordering: NaNs rank ahead
                 # of +inf, and signed zeros compare equal so the lower block ID
                 # wins their tie.
                 is_nan = score != score  # noqa: PLR0124 - Triton NaN classification
                 score = tl.where(is_nan | (score == 0.0), 0.0, score)
-                if score_ptr.dtype.element_ty == tl.bfloat16:
+                if pack_bf16:
                     bits16 = score.to(tl.int32, bitcast=True)
                     magnitude = (bits16 & 2147483647) >> 16
                     ordered = tl.where(bits16 < 0, 32767 - magnitude, 32768 + magnitude).to(tl.uint32)
@@ -463,12 +467,12 @@ def select_blocks_persistent_kernel(
                 selected = tl.full((topk,), 2147483647, tl.int32)
                 for r in tl.range(0, topk):
                     largest = tl.max(key, axis=0)
-                    if score_ptr.dtype.element_ty == tl.bfloat16:
+                    if pack_bf16:
                         chosen = 4095 - (largest & 4095)
                     else:
                         chosen = tl.min(tl.where(key == largest, lane, 2147483647), axis=0)
                     selected = tl.where(rank == r, chosen, selected)
-                    if score_ptr.dtype.element_ty == tl.bfloat16:
+                    if pack_bf16:
                         key = tl.where(lane == chosen, -1, key)
                     else:
                         key = tl.where(lane == chosen, -2147483648, key)

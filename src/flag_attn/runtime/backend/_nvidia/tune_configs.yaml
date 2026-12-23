@@ -557,6 +557,10 @@ gated_activation:
 
 # Gated delta rule candidates span BK/BV, warps, and pipeline stages.
 # Select output candidates to match the device's shared-memory capacity.
+infllmv2_stage1_tle_hopper:
+  - {META: {block_q: 4, block_n: 128}, num_warps: 4, num_stages: 1}
+  - {META: {block_q: 8, block_n: 128}, num_warps: 4, num_stages: 1}
+
 chunk_gdn_tle_prepare:
   - {META: {BK: 64}, num_warps: 1}
   - {META: {BK: 64}, num_warps: 2}
