@@ -374,6 +374,8 @@ pytest -m "sage_attention" --record json --output accuracy_sage_attention.json -
 
 ## 性能测试
 
+各硬件平台的算子性能数据见仓库根目录的[算子性能测试结果（英文）](./FlagAttention.md)。
+
 已有的 benchmark 入口会随算子登记在 [`conf/operators.yaml`](./conf/operators.yaml) 中，并非每个清单项都有 benchmark。可以通过统一调度器运行，也可以按文件类型直接执行：
 
 ```sh
