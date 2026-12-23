@@ -139,6 +139,8 @@ There is no `setup.py`; packaging uses PEP 517 and setuptools-scm. Debian/RPM ru
 
 ### FlashAttention
 
+Native Host consumers can also build the optional [Hopper FA2 and FA3 providers](native-host.md). The public Triton function below keeps its existing implementation.
+
 ```python
 import torch
 from flag_attn import flash_attention
