@@ -15,11 +15,14 @@
 """Portable HY3 attention with automatic runtime backend selection."""
 
 from importlib import import_module
+import os
 from typing import Literal
 
 from flag_attn.runtime.backend import resolve_operator
 
 from . import decode, prefill
+
+_HY3_DECODE_DISPATCH = {}
 
 _HY3_DECODE_IMPLEMENTATIONS = {
     "bf16_static": ("static.bf16_static", "attention_decode_bf16_static"),
@@ -100,6 +103,20 @@ def hy3_attention(
         )(*args, **kwargs)
     if stage != "decode":
         raise ValueError(f"Unsupported Hy3 stage: {stage!r}; expected 'prefill' or 'decode'")
+    if os.environ.get("FLAG_ATTN_FORCE_GENERIC", "0") == "0":
+        implementation = _HY3_DECODE_DISPATCH.get(variant)
+        if implementation is None:
+            try:
+                module_name, function_name = _HY3_DECODE_IMPLEMENTATIONS[variant]
+            except KeyError as exc:
+                raise ValueError(
+                    f"Hy3 decode requires variant in {tuple(_HY3_DECODE_IMPLEMENTATIONS)}; got {variant!r}"
+                ) from exc
+            implementation = resolve_operator(
+                f"hy3_attention_decode_{variant}", f"{__name__}.decode.{module_name}", function_name
+            )
+            _HY3_DECODE_DISPATCH[variant] = implementation
+        return implementation(*args, **kwargs)
     try:
         module_name, function_name = _HY3_DECODE_IMPLEMENTATIONS[variant]
     except KeyError as exc:

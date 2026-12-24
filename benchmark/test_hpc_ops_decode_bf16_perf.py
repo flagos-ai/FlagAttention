@@ -228,7 +228,15 @@ def _measure(calls, warmup_ms, rep_ms, repeat):
         if repeat_idx & 1:
             order.reverse()
         for name in order:
-            latency = test_backend.do_bench(calls[name], warmup=warmup_ms, rep=rep_ms, return_mode="median")
+            if test_backend.device == "npu":
+                from triton.backends.ascend.testing import do_bench_npu
+
+                for _ in range(3):
+                    calls[name]()
+                test_backend.device_fn.synchronize()
+                latency = float(do_bench_npu(calls[name], warmup=warmup_ms, active=rep_ms))
+            else:
+                latency = test_backend.do_bench(calls[name], warmup=warmup_ms, rep=rep_ms, return_mode="median")
             samples[name].append(latency)
     return {name: (statistics.median(values), min(values), max(values)) for name, values in samples.items()}
 

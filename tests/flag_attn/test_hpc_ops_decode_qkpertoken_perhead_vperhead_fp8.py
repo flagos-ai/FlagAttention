@@ -39,6 +39,8 @@ from flag_attn import (
 )
 from flag_attn.testing import backend as test_backend
 
+pytestmark = [] if test_backend.device == "npu" else [pytest.mark.hy3_attention]
+
 BLOCK_SIZE = 64
 HEAD_DIM = 128
 
