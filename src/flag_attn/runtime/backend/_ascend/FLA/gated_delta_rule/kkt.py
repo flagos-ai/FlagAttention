@@ -59,21 +59,6 @@ def _chunk_gated_delta_rule_prep_kernel(
         beta + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,)
     )
     b_beta = tl.load(p_beta, boundary_check=(0,)).to(tl.float32)
-    # NOTE: the natural ``for i_k in range(tl.cdiv(K, BK)): b_L += tl.dot(...)``
-    # form is miscompiled on this backend: as soon as the loop has more than one
-    # trip (K > BK) the fp32 accumulator carried through the loop is
-    # unreliable.  Load the full head dim in a single block and use one dot.
-    #
-    # The decay is folded into the *inputs* of that dot:
-    #     L[i, j] = (beta_i exp(g_i) k_i) . (exp(-g_j) k_j)
-    # instead of scaling the BT x BT dot result by exp(g_i - g_j).  Elementwise
-    # decay on the cube output forces a layout conversion (and a second one per
-    # Newton step); the input-side scaling runs on 2*BT values and keeps the
-    # whole L/Newton chain in one layout.  ``exp(-g)`` is clamped to e^80:
-    # exp(g_i - g_j) <= 1 for the kept strict-lower part, so the clamp only
-    # touches contributions that are already below fp32 resolution.
-    b_e = tl.exp(b_g)
-    b_r = tl.exp(tl.minimum(-b_g, 80.0))
     p_k = tl.make_block_ptr(
         k + (bos * Hg + i_h // (H // Hg)) * K,
         (T, K),
@@ -82,12 +67,13 @@ def _chunk_gated_delta_rule_prep_kernel(
         (BT, K),
         (1, 0),
     )
-    b_k = tl.load(p_k, boundary_check=(0, 1)).to(tl.float32)
-    b_L = tl.dot(
-        b_k * (b_beta * b_e)[:, None],
-        tl.trans(b_k * b_r[:, None]),
-    )
-    b_L = tl.where((o_t[:, None] > o_t[None, :]) & m_t[:, None], b_L, 0.0)
+    b_k = tl.load(p_k, boundary_check=(0, 1), padding_option="zero")
+    # Apply decay to the BT x BT product to keep the full-K dot in
+    # the input dtype and the triangular solve in FP32.
+    lower = (o_t[:, None] > o_t[None, :]) & m_t[:, None]
+    b_decay = tl.exp(tl.where(lower, b_g[:, None] - b_g[None, :], 0.0))
+    b_L = tl.dot(b_k, tl.trans(b_k)) * (b_beta[:, None] * b_decay)
+    b_L = tl.where(lower, b_L, 0.0)
 
     # A_inv = (I + L)^-1 by Newton doubling (log2(BT)-1 steps instead of BT-1
     # sequential row eliminations).  L is strictly lower triangular, hence
@@ -123,7 +109,7 @@ def chunk_gated_delta_rule_prep(
     chunk_size: int = 32,
     output_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(chunk_local_cumsum(g), (I - L)^-1)`` for GDN v1 chunking."""
+    """Return ``(chunk_local_cumsum(g), (I + L)^-1)`` for GDN v1 chunking."""
     B, T, Hg, K = k.shape
     H = beta.shape[-1]
     BT = int(chunk_size)

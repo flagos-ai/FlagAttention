@@ -10,8 +10,6 @@ import os
 
 import torch
 import triton
-
-from .fast_launch import fast_launch
 import triton.language as tl
 
 from flag_attn.FLA.index import prepare_chunk_indices
@@ -84,54 +82,21 @@ def _chunk_fwd_o_kernel(
     b_h = tl.load(p_h, boundary_check=(0, 1))
     b_v = tl.load(p_v, boundary_check=(0, 1))
 
+    b_kt = tl.load(p_k, boundary_check=(0, 1), padding_option="zero")
+    b_A = tl.dot(b_q, b_kt)
+    b_o = tl.dot(b_q, b_h)
+    o_t = i_t * BT + tl.arange(0, BT)
+    causal = o_t[:, None] >= o_t[None, :]
     if USE_G:
-        o_t = i_t * BT + tl.arange(0, BT)
-        o_k = tl.arange(0, K)
-        m_t = o_t < T
-        gb = g + bos * H + i_h
-        b_g2 = tl.load(
-            gb + o_t[:, None] * H + 0 * o_k[None, :],
-            mask=m_t[:, None],
-            other=0.0,
+        # Scale the smaller dot products in FP32, avoiding two BT x K
+        # gate tiles and the unbounded exp(-g) intermediate.
+        b_g = tl.load(
+            g + (bos + o_t) * H + i_h, mask=o_t < T, other=0.0
         ).to(tl.float32)
-        b_gr = tl.load(
-            gb + o_t[None, :] * H + 0 * o_k[:, None],
-            mask=m_t[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        b_kt = tl.load(p_k, boundary_check=(0, 1))
-        if b_q.dtype == tl.float16:
-            # exp(-g) can exceed fp16's range after 16+ tokens even though
-            # the kept causal factor exp(g_i - g_j) is bounded by 1.  Keep
-            # the unscaled KKT dot in fp16 inputs, then apply the decay matrix
-            # to its fp32 result; this avoids casting exp(-g) to fp16.
-            o_j = tl.arange(0, BT)
-            b_g_rows = tl.load(
-                gb + o_t[:, None] * H + 0 * o_j[None, :],
-                mask=m_t[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            b_g_cols = tl.load(
-                gb + o_t[None, :] * H + 0 * o_j[:, None],
-                mask=m_t[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            b_qe = b_q * tl.exp(b_g2).to(b_q.dtype)
-            b_A = tl.dot(b_q, b_kt).to(tl.float32)
-            b_A = b_A * tl.exp(b_g_rows - b_g_cols)
-        else:
-            b_qe = b_q * tl.exp(b_g2).to(b_q.dtype)
-            b_kr = b_kt * tl.exp(tl.minimum(-b_gr, 80.0)).to(b_kt.dtype)
-            b_A = tl.dot(b_qe, b_kr)
-    else:
-        o_t = i_t * BT + tl.arange(0, BT)
-        b_qe = b_q
-        b_kt = tl.load(p_k, boundary_check=(0, 1))
-        b_A = tl.dot(b_q, b_kt)
-
-    # Only the causal mask: boundary-checked loads already zero the padding.
-    b_A = tl.where(o_t[:, None] >= o_t[None, :], b_A, 0)
-    b_o = tl.dot(b_qe, b_h) + tl.dot(b_A.to(b_v.dtype), b_v)
+        b_o *= tl.exp(b_g)[:, None]
+        b_A *= tl.exp(tl.where(causal, b_g[:, None] - b_g[None, :], 0.0))
+    b_A = tl.where(causal, b_A, 0.0)
+    b_o += tl.dot(b_A.to(b_v.dtype), b_v)
     b_o = b_o * scale
     p_o = tl.make_block_ptr(
         o, (T, V), (H * V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
@@ -193,7 +158,7 @@ def chunk_fwd_o_ascend(
     total_programs = NV * NT * grid_bh
 
     def launch(grid, *, flat_grid: bool, pid_offset: int) -> None:
-        fast_launch(_chunk_fwd_o_kernel, grid, num_warps, num_stages or _default_stages())(
+        _chunk_fwd_o_kernel[grid](
             q,
             k,
             v,
@@ -216,7 +181,8 @@ def chunk_fwd_o_ascend(
             NT=NT,
             FLAT_GRID=flat_grid,
             PID_OFFSET=pid_offset,
-
+            num_warps=num_warps,
+            num_stages=num_stages or _default_stages(),
         )
 
     if total_programs <= launch_cap:

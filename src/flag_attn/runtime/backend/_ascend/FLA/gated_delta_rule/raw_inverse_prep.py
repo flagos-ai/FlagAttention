@@ -1,54 +1,19 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Raw inverse prep helpers for the Ascend GDN prep path.
-"""
+"""Raw inverse preparation for Ascend GDN."""
+
 from __future__ import annotations
 
 import torch
 import triton
-
-from .fast_launch import fast_launch
 import triton.language as tl
 
 try:
-    # Dual-diagonal Raw inverse (a single CTA inverts both 32x32 diagonal
-    # blocks of the 64x64 tile).  It needs triton.experimental.tle; fall back
-    # to the batch2 kernel where the TLE extension is not available.
-    from .raw_inverse_dual import (
-        launch_inverse64_rawdiag_dual as launch_inverse64_rawdiag_outer,
-    )
-except ImportError:  # pragma: no cover - depends on the Triton build
-    from .raw_inverse_ascend import (
-        launch_inverse64_rawdiag_outer_batch2 as launch_inverse64_rawdiag_outer,
-    )
-
-
-@triton.jit(do_not_specialize=["T"])
-def _kkt_blocks_kernel(ke, kr, L_FULL, T,
-                       H: tl.constexpr, K: tl.constexpr,
-                       NT: tl.constexpr, BT: tl.constexpr):
-    """Write dense FP32 `[BT,BT]` strictly-lower `ke @ kr.T` per chunk."""
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
-    i_b, i_h = i_bh // H, i_bh % H
-    base = (i_b * T) * H * K + i_h * K
-    p_ke = tl.make_block_ptr(
-        ke + base, (T, K), (H * K, 1), (i_t * BT, 0), (BT, K), (1, 0)
-    )
-    p_kr = tl.make_block_ptr(
-        kr + base, (K, T), (1, H * K), (0, i_t * BT), (K, BT), (0, 1)
-    )
-    b_l = tl.dot(tl.load(p_ke, boundary_check=(0, 1)),
-                 tl.load(p_kr, boundary_check=(0, 1)))
-    r = tl.arange(0, BT)
-    c = tl.arange(0, BT)
-    lower = r[:, None] > c[None, :]
-    b_l = tl.where(lower, b_l, 0.0).to(tl.float32)
-
-    tile = (i_b * NT + i_t) * H + i_h
-    # Keep the KKT tile in its native contiguous 64x64 layout. Dynamic
-    # three-block offset selection serialized this producer on CANN 9.1.
-    tl.store(L_FULL + tile * (BT * BT) + r[:, None] * BT + c[None, :], b_l)
+    from .raw_inverse_dual import launch_inverse64_rawdiag_dual
+except (ImportError, RuntimeError, ValueError):
+    # FlagTree may lack TLE, its IR extension, or the CANN dialect.
+    launch_inverse64_rawdiag_dual = None
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -98,30 +63,15 @@ def _kkt_blocks_batched_kernel(ke, kr, L_FULL, T,
 def launch_kkt_blocks_batched(ke: torch.Tensor, kr: torch.Tensor,
                               L_full: torch.Tensor, T: int, H: int, K: int,
                               NT: int, BT: int, batch_size: int = 4) -> None:
-    """Produce dense KKT tiles with 2 or 4 independent jobs per CTA."""
+    """Produce a batch of dense KKT tiles per CTA."""
     if batch_size < 1 or batch_size > 16:
         raise ValueError("KKT batch_size must be in [1, 16]")
     batch = ke.shape[0]
     jobs = batch * NT * H
-    fast_launch(_kkt_blocks_batched_kernel, (triton.cdiv(jobs, batch_size),), 4, 2)(
+    _kkt_blocks_batched_kernel[(triton.cdiv(jobs, batch_size),)](
         ke, kr, L_full, T, H, K, NT, BT, batch, jobs, batch_size,
+        num_warps=4, num_stages=2,
     )
-
-
-@triton.jit
-def _stitch_inverse_kernel(L_FULL, DIAG, INVERSE):
-    tile = tl.program_id(0)
-    r = tl.arange(0, 32)
-    c = tl.arange(0, 32)
-    a = tl.load(DIAG + tile * 2112 + r[:, None] * 32 + c[None, :])
-    d = tl.load(DIAG + tile * 2112 + 1056 + r[:, None] * 32 + c[None, :])
-    cb = tl.load(L_FULL + tile * 4096 + (r[:, None] + 32) * 64 + c[None, :])
-    lo = -tl.dot(tl.dot(d, cb), a)
-    base = INVERSE + tile * 4096 + r[:, None] * 64 + c[None, :]
-    tl.store(base, a)
-    tl.store(base + 32 * 64, lo)
-    tl.store(base + 32, tl.full((32, 32), 0.0, tl.float32))
-    tl.store(base + 32 * 64 + 32, d)
 
 
 @triton.jit
@@ -158,8 +108,9 @@ def launch_stitch_inverse_batched(L_full: torch.Tensor,
     if batch_size < 1 or batch_size > 4:
         raise ValueError("stitch batch_size must be in [1, 4]")
     jobs = L_full.shape[0]
-    fast_launch(_stitch_inverse_batched_kernel, (triton.cdiv(jobs, batch_size),), 4, 1)(
+    _stitch_inverse_batched_kernel[(triton.cdiv(jobs, batch_size),)](
         L_full, diag, inverse, jobs, batch_size,
+        num_warps=4, num_stages=1,
     )
 
 
@@ -279,22 +230,37 @@ def _launch_prep_affine_from_inverse(
     B = qe.shape[0]
     batch = _AFFINE_BATCH if NT % _AFFINE_BATCH == 0 else 1
     if batch > 1:
-        fast_launch(_prep_affine_from_inverse_batched_kernel, (NT // batch, B * H), 4, 2)(
+        _prep_affine_from_inverse_batched_kernel[(NT // batch, B * H)](
             qe, ke, kr, vb, inverse, qe2, au, cu, mw, a_out,
             T, H, K, V, NT, BT, batch,
+            num_warps=4, num_stages=2,
         )
     else:
-        fast_launch(_prep_affine_from_inverse_kernel, (NT, B * H), 4, 2)(
+        _prep_affine_from_inverse_kernel[(NT, B * H)](
             qe, ke, kr, vb, inverse, qe2, au, cu, mw, a_out,
             T, H, K, V, NT, BT,
+            num_warps=4, num_stages=2,
         )
 
+def _inverse(ke, kr, nt, bt):
+    from .raw_inverse_batch import (
+        launch_kkt_blocks_dispatch,
+        launch_stitch_inverse_dispatch,
+    )
 
-
+    B, T, H, K = ke.shape
+    jobs = B * nt * H
+    lower = torch.empty((jobs, bt, bt), dtype=torch.float32, device=ke.device)
+    diag = lower.new_empty((jobs, 2, 33, 32))
+    inverse = lower.new_empty((B, nt, H, bt, bt))
+    launch_kkt_blocks_dispatch(ke, kr, lower, T, H, K, nt, bt, jobs)
+    launch_inverse64_rawdiag_dual(lower, diag)
+    launch_stitch_inverse_dispatch(lower, diag, inverse, H, nt, jobs)
+    return inverse
 
 
 def raw_inverse_prep_affine_ascend(qe, ke, kr, vb, chunk_size, output_dtype=None):
-    """Replace affine prep with dense KKT, Raw inverse, stitch, and affine prep."""
+    """Compute the inverse and affine operands from the folded inputs."""
     B, T, H, K = ke.shape
     V = vb.shape[-1]
     BT = int(chunk_size)
@@ -302,30 +268,12 @@ def raw_inverse_prep_affine_ascend(qe, ke, kr, vb, chunk_size, output_dtype=None
         raise ValueError("Raw prep supports only fixed BT=64 and K=V<=128")
     NT = triton.cdiv(T, BT)
     output_dtype = output_dtype or ke.dtype
-    L_full = torch.empty((B, NT, H, BT, BT),
-                         dtype=torch.float32, device=ke.device)
-    diag = torch.empty((B, NT, H, 2, 33, 32),
-                       dtype=torch.float32, device=ke.device)
-    inverse = torch.empty((B, NT, H, BT, BT),
-                          dtype=torch.float32, device=ke.device)
+    inverse = _inverse(ke, kr, NT, BT)
     qe2 = qe.new_empty((B, T, H, K))
-    au = torch.empty((B, T, H, V), dtype=output_dtype, device=vb.device)
+    au = torch.empty((B, T, H, V), dtype=output_dtype, device=ke.device)
     cu = qe.new_empty((B, NT, H, K, V))
     mw = qe.new_empty((B, NT, H, K, K))
     a_out = torch.empty((B, T, H, BT), dtype=output_dtype, device=ke.device)
-    # Batch-size thresholds for the chunk-parallel KKT/stitch kernels; the Raw
-    # diagonal inverse stays as is (it is bound inside the CCEC inverse).
-    from .raw_inverse_batch import (
-        launch_kkt_blocks_dispatch,
-        launch_stitch_inverse_dispatch,
-    )
-
-    jobs = B * NT * H
-    launch_kkt_blocks_dispatch(ke, kr, L_full, T, H, K, NT, BT, jobs)
-    L_flat = L_full.view(-1, BT, BT)
-    diag_flat = diag.view(-1, 2, 33, 32)
-    launch_inverse64_rawdiag_outer(L_flat, diag_flat)
-    launch_stitch_inverse_dispatch(L_flat, diag_flat, inverse, H, NT, jobs)
     _launch_prep_affine_from_inverse(
         qe, ke, kr, vb, inverse, qe2, au, cu, mw, a_out,
         T, H, K, V, NT, BT,
@@ -365,9 +313,10 @@ def _affine_body_trim(
 
     i_b = base_k // (T * H * K)
     i_h = (base_k // K) % H
-    fr = i_b * H * FACTOR_T + i_h * FACTOR_T + i_t * BT + r
-    b_e = tl.load(E1 + fr).to(tl.float32)
-    b_beta = tl.load(B1 + fr).to(tl.float32)
+    o_t = i_t * BT + r
+    fr = i_b * H * FACTOR_T + i_h * FACTOR_T + o_t
+    b_e = tl.load(E1 + fr, mask=o_t < T, other=0.0).to(tl.float32)
+    b_beta = tl.load(B1 + fr, mask=o_t < T, other=0.0).to(tl.float32)
 
     i_hg = i_h // REP
     p_q = tl.make_block_ptr(q + i_b * SQB + i_hg * SQH, (T, K), (SQT, SQK),
@@ -384,7 +333,6 @@ def _affine_body_trim(
     b_w = b_w.to(a_out.dtype.element_ty)
     b_u = b_u.to(a_out.dtype.element_ty)
 
-    o_t = i_t * BT + r
     b_a = tl.dot(b_qe, b_kr)
     b_a = tl.where(o_t[:, None] >= o_t[None, :], b_a, 0.0)
     b_a = b_a.to(a_out.dtype.element_ty)
@@ -447,41 +395,26 @@ def raw_inverse_prep_affine_trim_ascend(
     fold's factor pass.
     """
     B, T, H, K = ke.shape
-    V = kr.shape[-1]
+    V = v.shape[-1]
     BT = int(chunk_size)
     if BT != 64 or V != K or K > 128:
         raise ValueError("Raw prep supports only fixed BT=64 and K=V<=128")
     NT = triton.cdiv(T, BT)
     output_dtype = output_dtype or ke.dtype
-    L_full = torch.empty((B, NT, H, BT, BT),
-                         dtype=torch.float32, device=ke.device)
-    diag = torch.empty((B, NT, H, 2, 33, 32),
-                       dtype=torch.float32, device=ke.device)
-    inverse = torch.empty((B, NT, H, BT, BT),
-                          dtype=torch.float32, device=ke.device)
-    qe2 = q.new_empty((B, T, H, K))
+    inverse = _inverse(ke, kr, NT, BT)
+    qe2 = ke.new_empty((B, T, H, K))
     au = torch.empty((B, T, H, V), dtype=output_dtype, device=ke.device)
-    cu = q.new_empty((B, NT, H, K, V))
-    mw = q.new_empty((B, NT, H, K, K))
+    cu = ke.new_empty((B, NT, H, K, V))
+    mw = ke.new_empty((B, NT, H, K, K))
     a_out = torch.empty((B, T, H, BT), dtype=output_dtype, device=ke.device)
-    from .raw_inverse_batch import (
-        launch_kkt_blocks_dispatch,
-        launch_stitch_inverse_dispatch,
-    )
-
-    jobs = B * NT * H
-    launch_kkt_blocks_dispatch(ke, kr, L_full, T, H, K, NT, BT, jobs)
-    L_flat = L_full.view(-1, BT, BT)
-    diag_flat = diag.view(-1, 2, 33, 32)
-    launch_inverse64_rawdiag_outer(L_flat, diag_flat)
-    launch_stitch_inverse_dispatch(L_flat, diag_flat, inverse, H, NT, jobs)
     batch = 4 if NT % 4 == 0 else 1
-    fast_launch(_prep_affine_from_inverse_trim_kernel, (NT // batch, B * H), 4, 2)(
+    _prep_affine_from_inverse_trim_kernel[(NT // batch, B * H)](
         q, v, e1, b1, ke, kr, inverse,
         qe2, au, cu, mw, a_out,
         T, H, K, V, NT, BT, rep, factor_t,
         *q.stride(), *v.stride(),
         batch,
+        num_warps=4, num_stages=2,
     )
     return qe2, au, cu, mw, a_out
 
