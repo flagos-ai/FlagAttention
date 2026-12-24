@@ -69,13 +69,22 @@ def chunk_gated_delta_rule_fwd(
         chunk_size=chunk_size,
         output_dtype=k.dtype,
     )
+    B, _, H, V = v.shape
+    K = k.shape[-1]
+    # Each value tile processes chunks sequentially. Split small grids into
+    # more tiles, keeping wider tiles for large K to amortize key loads.
+    target_blocks = 64 if K <= 128 else 32
+    fused_block_v = 64
+    while fused_block_v > 16 and B * H * (V // fused_block_v) < target_blocks:
+        fused_block_v //= 2
     if (
         SUPPRESS_LEVEL < 3 and initial_state is None and cu_seqlens is None
         and output_final_state and chunk_size == 64 and q.shape[1] % 64 == 0
-        and q.shape[-1] == 128 and v.shape[-1] == 128
+        and 0 < K <= 256 and K % 64 == 0 and V % 64 == 0
+        and B * H * (V // fused_block_v) >= 32
         and k.dtype in (torch.float16, torch.bfloat16)
     ):
-        h, v_new, final_state = chunk_gated_delta_rule_fused_wu_h(k, v, beta, g, A)
+        h, v_new, final_state = chunk_gated_delta_rule_fused_wu_h(k, v, beta, g, A, block_v=fused_block_v)
         o = chunk_fwd_o(q=q, k=k, v=v_new, h=h, g=g, scale=scale, chunk_size=64)
         return g, o, A, final_state, None, None, None
 

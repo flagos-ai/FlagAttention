@@ -404,13 +404,13 @@ def chunk_gated_delta_rule_fwd_h(
     )
     return h, v_new, final_state
 
+
 @libentry()
 @triton.jit(do_not_specialize=["T"])
 def chunk_gated_delta_rule_fused_wu_h_kernel(
     k, v, beta, g, A, h, v_new, ht, T,
     H: tl.constexpr, Hg: tl.constexpr, K: tl.constexpr,
     V: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr,
-    TRANSPOSED: tl.constexpr,
 ):
     i_v, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
@@ -424,84 +424,75 @@ def chunk_gated_delta_rule_fused_wu_h_kernel(
     h += (i_b * tl.cdiv(T, BT) * H + i_h).to(tl.int64) * K * V
     ht += i_bh.to(tl.int64) * K * V
     rows = tl.arange(0, BT)
-    offs_k = tl.arange(0, K)
     offs_v = i_v * BV + tl.arange(0, BV)
-    if TRANSPOSED:
-        # Keep each operand-B tile at K64 and reuse the FP32 accumulator.
-        state1 = tl.zeros((BV, 64), tl.float32)
-        state2 = tl.zeros((BV, 64), tl.float32)
-        for chunk in range(tl.cdiv(T, BT)):
-            p_h1 = tl.make_block_ptr(h + chunk * H * K * V, (K, V), (V, 1), (0, i_v * BV), (64, BV), (1, 0))
-            p_h2 = tl.make_block_ptr(h + chunk * H * K * V, (K, V), (V, 1), (64, i_v * BV), (64, BV), (1, 0))
-            tl.store(p_h1, tl.trans(state1).to(p_h1.dtype.element_ty))
-            tl.store(p_h2, tl.trans(state2).to(p_h2.dtype.element_ty))
-            t = chunk * BT + rows
-            p_k1 = tl.make_block_ptr(k, (T, K), (Hg * K, 1), (chunk * BT, 0), (BT, 64), (1, 0))
-            p_k2 = tl.make_block_ptr(k, (T, K), (Hg * K, 1), (chunk * BT, 64), (BT, 64), (1, 0))
-            keys1 = tl.load(p_k1)
-            prediction = tl.dot(state1.to(keys1.dtype), tl.trans(keys1), allow_tf32=False)
-            keys2 = tl.load(p_k2)
-            prediction = tl.dot(state2.to(keys2.dtype), tl.trans(keys2), acc=prediction, allow_tf32=False)
-            p_v = tl.make_block_ptr(v, (T, V), (H * V, 1), (chunk * BT, i_v * BV), (BT, BV), (1, 0))
-            values = tl.load(p_v)
-            gate = tl.load(g + t * H).to(tl.float32)
-            strength = tl.load(beta + t * H).to(tl.float32)
-            residual = (tl.trans(values).to(tl.float32) - tl.exp(gate)[None, :] * prediction) * strength[None, :]
-            p_A = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (chunk * BT, 0), (BT, BT), (1, 0))
-            inverse = tl.load(p_A)
-            updated = tl.dot(residual.to(values.dtype), tl.trans(inverse), allow_tf32=False)
-            p_new = tl.make_block_ptr(v_new, (T, V), (H * V, 1), (chunk * BT, i_v * BV), (BT, BV), (1, 0))
-            tl.store(p_new, tl.trans(updated).to(p_new.dtype.element_ty))
-            last_gate = tl.load(g + (chunk * BT + BT - 1) * H).to(tl.float32)
-            decay = tl.exp(last_gate)
-            weighted = (updated * tl.exp(last_gate - gate)[None, :]).to(values.dtype)
-            # Reload after the public intermediate store; do not retain both B fragments.
-            update_keys1 = tl.load(p_k1)
-            state1 = tl.dot(weighted, update_keys1, acc=state1 * decay, allow_tf32=False)
-            update_keys2 = tl.load(p_k2)
-            state2 = tl.dot(weighted, update_keys2, acc=state2 * decay, allow_tf32=False)
-        cols = tl.arange(0, 64)
-        tl.store(ht + cols[None, :] * V + offs_v[:, None], state1)
-        tl.store(ht + (cols[None, :] + 64) * V + offs_v[:, None], state2)
-    else:
-        state = tl.zeros((K, BV), tl.float32)
-        for chunk in range(tl.cdiv(T, BT)):
-            p_h = tl.make_block_ptr(h + chunk * H * K * V, (K, V), (V, 1), (0, i_v * BV), (K, BV), (1, 0))
-            tl.store(p_h, state.to(p_h.dtype.element_ty))
-            t = chunk * BT + rows
-            p_k = tl.make_block_ptr(k, (T, K), (Hg * K, 1), (chunk * BT, 0), (BT, K), (1, 0))
-            p_v = tl.make_block_ptr(v, (T, V), (H * V, 1), (chunk * BT, i_v * BV), (BT, BV), (1, 0))
-            p_A = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (chunk * BT, 0), (BT, BT), (1, 0))
+    # Keep [V, K] state in 64-column FP32 tiles, including non-power-of-two K.
+    # Only the stored chunk and final states use the public [K, V] layout.
+    BK: tl.constexpr = 64
+    states = ()
+    for j in tl.static_range(K // BK):
+        states += (tl.zeros((BV, BK), tl.float32),)
+    for chunk in range(tl.cdiv(T, BT)):
+        t = chunk * BT + rows
+        key_ptrs = ()
+        prediction = tl.zeros((BV, BT), tl.float32)
+        h_base = h + chunk.to(tl.int64) * H * K * V
+        for j in tl.static_range(K // BK):
+            p_h = tl.make_block_ptr(h_base, (K, V), (V, 1), (j * BK, i_v * BV), (BK, BV), (1, 0))
+            tl.store(p_h, tl.trans(states[j]).to(p_h.dtype.element_ty))
+        for j in tl.static_range(K // BK):
+            p_k = tl.make_block_ptr(k, (T, K), (Hg * K, 1), (chunk * BT, j * BK), (BT, BK), (1, 0))
+            key_ptrs += (p_k,)
             keys = tl.load(p_k)
-            values = tl.load(p_v)
-            gate = tl.load(g + t * H).to(tl.float32)
-            strength = tl.load(beta + t * H).to(tl.float32)
-            prediction = tl.dot(keys, state.to(keys.dtype), allow_tf32=False)
-            residual = (values.to(tl.float32) - tl.exp(gate)[:, None] * prediction) * strength[:, None]
-            inverse = tl.load(p_A)
-            updated = tl.dot(inverse, residual.to(values.dtype), allow_tf32=False)
-            p_new = tl.make_block_ptr(v_new, (T, V), (H * V, 1), (chunk * BT, i_v * BV), (BT, BV), (1, 0))
-            tl.store(p_new, updated.to(p_new.dtype.element_ty))
-            last_gate = tl.load(g + (chunk * BT + BT - 1) * H).to(tl.float32)
-            weighted = updated * tl.exp(last_gate - gate)[:, None]
-            state = state * tl.exp(last_gate) + tl.dot(tl.trans(keys), weighted.to(keys.dtype), allow_tf32=False)
-        tl.store(ht + offs_k[:, None] * V + offs_v[None, :], state)
+            prediction = tl.dot(states[j].to(keys.dtype), tl.trans(keys), acc=prediction, allow_tf32=False)
+
+        # A @ (beta * (v - exp(g) * (k @ state))) avoids materializing W and U.
+        p_v = tl.make_block_ptr(v, (T, V), (H * V, 1), (chunk * BT, i_v * BV), (BT, BV), (1, 0))
+        values = tl.load(p_v)
+        gate = tl.load(g + t * H).to(tl.float32)
+        strength = tl.load(beta + t * H).to(tl.float32)
+        residual = (tl.trans(values).to(tl.float32) - tl.exp(gate)[None, :] * prediction) * strength[None, :]
+        if values.dtype == tl.float16:
+            # The residual can overflow FP16 even when the solved update fits.
+            # Scale the whole tile by a power of two, then undo it in FP32.
+            ratio = tl.maximum(1.0, tl.max(tl.abs(residual)) * (1.0 / 65504.0))
+            shift = tl.ceil(tl.log2(ratio))
+            residual *= tl.exp2(-shift)
+        p_A = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (chunk * BT, 0), (BT, BT), (1, 0))
+        inverse = tl.load(p_A)
+        updated = tl.dot(residual.to(values.dtype), tl.trans(inverse), allow_tf32=False)
+        if values.dtype == tl.float16:
+            updated *= tl.exp2(shift)
+        p_new = tl.make_block_ptr(v_new, (T, V), (H * V, 1), (chunk * BT, i_v * BV), (BT, BV), (1, 0))
+        tl.store(p_new, tl.trans(updated).to(p_new.dtype.element_ty))
+        last_gate = tl.load(g + (chunk * BT + BT - 1) * H).to(tl.float32)
+        decay = tl.exp(last_gate)
+        weighted = (updated * tl.exp(last_gate - gate)[None, :]).to(values.dtype)
+        # Reload keys here to limit the number of live dot operands.
+        new_states = ()
+        for j in tl.static_range(K // BK):
+            keys = tl.load(key_ptrs[j])
+            new_states += (tl.dot(weighted, keys, acc=states[j] * decay, allow_tf32=False),)
+        states = new_states
+    for j in tl.static_range(K // BK):
+        cols = j * BK + tl.arange(0, BK)
+        tl.store(ht + cols[None, :] * V + offs_v[:, None], states[j])
+
 
 def chunk_gated_delta_rule_fused_wu_h(
     k: torch.Tensor, v: torch.Tensor, beta: torch.Tensor,
-    g: torch.Tensor, A: torch.Tensor,
+    g: torch.Tensor, A: torch.Tensor, block_v: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, Hg, K = k.shape
     H, V = v.shape[-2:]
     h = k.new_empty(B, triton.cdiv(T, 64), H, K, V)
     v_new = torch.empty_like(v)
     final_state = k.new_empty(B, H, K, V, dtype=torch.float32)
-    # Four warps each own 16 value rows; retain more tasks for small grids.
-    transposed = B * H >= 32
-    block_v = 64 if transposed else 32
-    chunk_gated_delta_rule_fused_wu_h_kernel[(triton.cdiv(V, block_v), B * H)](
+    grid = (triton.cdiv(V, block_v), B * H)
+    # Extra warps help 32-row tiles only while the grid is small.
+    num_warps = 8 if block_v == 32 and grid[0] * grid[1] < 48 else 4
+    chunk_gated_delta_rule_fused_wu_h_kernel[grid](
         k, v, beta, g, A, h, v_new, final_state, T,
-        H=H, Hg=Hg, K=K, V=V, BT=64, BV=block_v, TRANSPOSED=transposed,
-        num_warps=4, num_stages=2,
+        H=H, Hg=Hg, K=K, V=V, BT=64, BV=block_v,
+        num_warps=num_warps, num_stages=2,
     )
     return h, v_new, final_state

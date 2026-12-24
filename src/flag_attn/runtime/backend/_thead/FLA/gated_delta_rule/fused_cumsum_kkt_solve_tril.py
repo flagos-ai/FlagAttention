@@ -416,38 +416,43 @@ def chunk_gated_delta_rule_fused_cumsum_kkt_solve_tril(
 
 
 @triton.jit
-def _kkt16_ppu(
+def _kkt_lower16_ppu(
     k, beta, gate, bos, T, i_t, i_h,
-    H: tl.constexpr, Hg: tl.constexpr, K: tl.constexpr,
-    ROW: tl.constexpr, COL: tl.constexpr, BK: tl.constexpr,
+    H: tl.constexpr, Hg: tl.constexpr, K: tl.constexpr, BK: tl.constexpr,
 ):
-    qh = i_h // (H // Hg)
-    key_base = k + (bos * Hg + qh).to(tl.int64) * K
-    p_beta = tl.make_block_ptr(
-        beta + bos * H + i_h, (T,), (H,),
-        (i_t * 64 + ROW,), (16,), (0,),
-    )
-    strength = tl.load(p_beta, boundary_check=(0,))
-    lower = tl.zeros((16, 16), tl.float32)
+    key_base = k + (bos * Hg + i_h // (H // Hg)).to(tl.int64) * K
+    x = tl.arange(0, 16)
+    # Accumulate the ten lower tiles in row-major order. Reuse each key
+    # tile across the row and column before advancing along K.
+    gram = ()
+    for _ in tl.static_range(10):
+        gram += (tl.zeros((16, 16), tl.float32),)
     for block in range(tl.cdiv(K, BK)):
-        left = tl.make_block_ptr(
-            key_base, (T, K), (Hg * K, 1),
-            (i_t * 64 + ROW, block * BK), (16, BK), (1, 0),
-        )
-        right = tl.make_block_ptr(
-            key_base, (K, T), (1, Hg * K),
-            (block * BK, i_t * 64 + COL), (BK, 16), (0, 1),
-        )
-        keys_left = tl.load(left, boundary_check=(0, 1))
-        keys_right = tl.load(right, boundary_check=(0, 1))
-        weighted = (keys_left * strength[:, None]).to(keys_left.dtype)
-        lower += tl.dot(weighted, keys_right)
-    offsets = tl.arange(0, 16)
-    gate_rows = tl.gather(gate, ROW + offsets, axis=0)
-    gate_cols = tl.gather(gate, COL + offsets, axis=0)
-    lower *= exp(gate_rows[:, None] - gate_cols[None, :])
-    if ROW == COL:
-        lower = tl.where(offsets[:, None] > offsets[None, :], lower, 0.0)
+        keys = ()
+        updated = ()
+        for r in tl.static_range(4):
+            ptr = tl.make_block_ptr(
+                key_base, (T, K), (Hg * K, 1), (i_t * 64 + r * 16, block * BK), (16, BK), (1, 0)
+            )
+            key = tl.load(ptr, boundary_check=(0, 1), padding_option="zero")
+            keys += (key,)
+            idx = i_t * 64 + r * 16 + x
+            strength = tl.load(beta + (bos + idx) * H + i_h, mask=idx < T, other=0.0)
+            left = (key * strength[:, None]).to(key.dtype)
+            for j in tl.static_range(r + 1):
+                updated += (tl.dot(left, tl.trans(keys[j]), acc=gram[r * (r + 1) // 2 + j]),)
+        gram = updated
+
+    lower = ()
+    for r in tl.static_range(4):
+        row = r * 16 + x
+        row_gate = tl.gather(gate, row, axis=0)
+        for j in tl.static_range(r + 1):
+            col_gate = tl.gather(gate, j * 16 + x, axis=0)
+            value = gram[r * (r + 1) // 2 + j] * exp(row_gate[:, None] - col_gate[None, :])
+            if r == j:
+                value = tl.where(x[:, None] > x[None, :], value, 0.0)
+            lower += (value,)
     return lower
 
 
@@ -499,29 +504,26 @@ def chunk_gated_delta_rule_block16_kernel(
     p_gate_out = tl.make_block_ptr(g_out + bos * H + i_h, (T,), (H,), (i_t * 64,), (64,), (0,))
     tl.store(p_gate_out, gate.to(p_gate_out.dtype.element_ty), boundary_check=(0,))
     # A native 16x16 Tensor Cell tile stays warp-local throughout each solve.
-    d11 = _invert16_ppu(_kkt16_ppu(k, beta, gate, bos, T, i_t, i_h, H, Hg, K, 0, 0, BK), DOT_PRECISION)
-    d22 = _invert16_ppu(_kkt16_ppu(k, beta, gate, bos, T, i_t, i_h, H, Hg, K, 16, 16, BK), DOT_PRECISION)
-    d33 = _invert16_ppu(_kkt16_ppu(k, beta, gate, bos, T, i_t, i_h, H, Hg, K, 32, 32, BK), DOT_PRECISION)
-    d44 = _invert16_ppu(_kkt16_ppu(k, beta, gate, bos, T, i_t, i_h, H, Hg, K, 48, 48, BK), DOT_PRECISION)
-    l21 = _kkt16_ppu(k, beta, gate, bos, T, i_t, i_h, H, Hg, K, 16, 0, BK)
+    l11, l21, l22, l31, l32, l33, l41, l42, l43, l44 = _kkt_lower16_ppu(
+        k, beta, gate, bos, T, i_t, i_h, H, Hg, K, BK
+    )
+    d11 = _invert16_ppu(l11, DOT_PRECISION)
+    d22 = _invert16_ppu(l22, DOT_PRECISION)
+    d33 = _invert16_ppu(l33, DOT_PRECISION)
+    d44 = _invert16_ppu(l44, DOT_PRECISION)
     d21 = -tl.dot(tl.dot(d22, l21, input_precision=DOT_PRECISION), d11, input_precision=DOT_PRECISION)
-    l32 = _kkt16_ppu(k, beta, gate, bos, T, i_t, i_h, H, Hg, K, 32, 16, BK)
     d32 = -tl.dot(tl.dot(d33, l32, input_precision=DOT_PRECISION), d22, input_precision=DOT_PRECISION)
-    l43 = _kkt16_ppu(k, beta, gate, bos, T, i_t, i_h, H, Hg, K, 48, 32, BK)
     d43 = -tl.dot(tl.dot(d44, l43, input_precision=DOT_PRECISION), d33, input_precision=DOT_PRECISION)
-    l31 = _kkt16_ppu(k, beta, gate, bos, T, i_t, i_h, H, Hg, K, 32, 0, BK)
     d31 = -tl.dot(
         d33,
         tl.dot(l31, d11, input_precision=DOT_PRECISION) + tl.dot(l32, d21, input_precision=DOT_PRECISION),
         input_precision=DOT_PRECISION,
     )
-    l42 = _kkt16_ppu(k, beta, gate, bos, T, i_t, i_h, H, Hg, K, 48, 16, BK)
     d42 = -tl.dot(
         d44,
         tl.dot(l42, d22, input_precision=DOT_PRECISION) + tl.dot(l43, d32, input_precision=DOT_PRECISION),
         input_precision=DOT_PRECISION,
     )
-    l41 = _kkt16_ppu(k, beta, gate, bos, T, i_t, i_h, H, Hg, K, 48, 0, BK)
     d41 = -tl.dot(
         d44,
         tl.dot(l41, d11, input_precision=DOT_PRECISION)

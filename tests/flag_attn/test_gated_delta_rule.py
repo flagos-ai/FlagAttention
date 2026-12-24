@@ -121,6 +121,25 @@ def test_prefill_accuracy(shape, dtype):
 @pytest.mark.skipif(not test_backend.is_available(), reason="requires an accelerator")
 class TestChunkGatedDeltaRule:
     @torch.inference_mode()
+    def test_ppu_fp16_residual_overflow(self):
+        if test_backend.runtime.device.vendor_name != "thead":
+            pytest.skip("T-Head fused W/U and state update")
+        k = torch.zeros((2, 192, 8, 64), device=test_backend.device, dtype=torch.float16)
+        k[..., 0] = 1
+        v = torch.zeros_like(k)
+        g = k.new_zeros(k.shape[:-1])
+        beta = torch.zeros_like(g)
+        # Chunk 2 starts at +40000. Its raw residual reaches -80000 at
+        # token 65, but the preceding reset keeps the solved update at -40000.
+        beta[:, 63:66] = 1
+        v[:, 63] = 40000
+        v[:, 65] = -40000
+        expected = _chunk_reference(k, k, v, g, beta, 64**-0.5)
+        out, state = chunk_gated_delta_rule(k, k, v, beta, g, head_first=False, output_final_state=True)
+        rms_close(out, expected[0])
+        rms_close(state, expected[1])
+
+    @torch.inference_mode()
     def test_layout_normalization_and_varlen(self):
         dtype = torch.bfloat16
         q, k, v, g, beta = _chunk_inputs((1, 193, 2, 6, 64, 80), dtype)

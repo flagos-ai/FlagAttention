@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gated delta rule benchmarks against vLLM on NVIDIA and FLA on Ascend."""
+"""Gated delta rule benchmarks against vLLM on NVIDIA and T-Head PPU, and FLA on Ascend."""
 
 import importlib
 from contextlib import contextmanager, nullcontext
@@ -37,6 +37,7 @@ if test_backend.device == "npu":
     except ImportError:
         pass
 
+_IS_PPU = test_backend.runtime.device.vendor_name == "thead"
 ASSERT_RATIO = 0.01
 WARMUP = 10
 REPETITIONS = 50
@@ -57,6 +58,8 @@ def _cuda_tle_available() -> bool:
 
 @lru_cache(maxsize=1)
 def _require_vllm_reference():
+    if not (test_backend.is_nvidia() or _IS_PPU):
+        return None
     try:
         return importlib.import_module("vllm.third_party.flash_linear_attention.ops.chunk").chunk_gated_delta_rule_fwd
     except (ImportError, RuntimeError) as exc:
@@ -119,11 +122,12 @@ def _benchmark_case(dtype: torch.dtype, shape: tuple[int, int, int, int, int]):
     torch.manual_seed(42)
     inputs = _make_inputs(shape, dtype)
     reference = None
-    compare_vllm = test_backend.is_nvidia() and _require_vllm_reference() is not None
-    if compare_vllm:
+    compare_vllm = _require_vllm_reference() is not None
+    if compare_vllm and test_backend.is_nvidia():
         triton.set_allocator(
             lambda size, alignment, stream: torch.empty(size, device=inputs[0].device, dtype=torch.uint8)
         )
+    if compare_vllm:
         reference = partial(_call_vllm_reference, inputs)
         expected_o, expected_final_state = reference()
     elif _fla_gdn is not None:
@@ -222,7 +226,7 @@ def run_benchmark(
     if not test_backend.is_available():
         raise RuntimeError("GDN benchmark requires an available accelerator")
     baseline = None
-    if test_backend.is_nvidia() and _require_vllm_reference() is not None:
+    if _require_vllm_reference() is not None:
         baseline = "vLLM"
     elif _fla_gdn is not None:
         baseline = "FLA"
