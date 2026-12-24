@@ -61,6 +61,10 @@ nvidia = [
     "infllm-v2 @ git+https://github.com/OpenBMB/infllmv2_cuda_impl.git@b7a6ee93cde560e13a4a59060b9554f0a829c4d9",  # InfLLM-V2
 ]
 
+thead = [
+    "sageattention==2.2.0+v0.1.0.ppu2.2.0; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
 mthreads = [
     "mate==0.2.4; python_version == '3.10'",
     "apache-tvm-ffi==0.1.9.post3+musa.1; python_version == '3.10'",
@@ -87,7 +91,13 @@ name = "mthreads"
 url = "https://dl.mthreads.com/repo/api/pypi/pypi/simple"
 explicit = true
 
+[[tool.uv.index]]
+name = "thead"
+url = "https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple"
+explicit = true
+
 [tool.uv.sources]
+sageattention = { index = "thead", extra = "thead" }
 mate = { index = "mthreads", extra = "mthreads" }
 apache-tvm-ffi = { index = "mthreads", extra = "mthreads" }
 

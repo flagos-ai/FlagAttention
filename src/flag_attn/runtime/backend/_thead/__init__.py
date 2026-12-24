@@ -19,6 +19,9 @@ from __future__ import annotations
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "sage_attention": (".sageattention.attn_qk_int8_per_block", "forward"),
+    "sage_attention_forward": (".sageattention.attn_qk_int8_per_block", "forward"),
+    "sage_attention_per_block_int8": (".sageattention.quant_per_block", "per_block_int8"),
     "chunk_gdn2": (".FLA.gdn2", "chunk_gdn2"),
     "fused_attnres": (".FLA.attnres", "fused_attnres"),
     "diffkv_attention": (".diffkv.diffkv_attention", "diffkv_attention"),

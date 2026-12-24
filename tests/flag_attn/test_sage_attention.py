@@ -14,6 +14,7 @@
 
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -349,7 +350,7 @@ def test_benchmark_times_quantization_and_attention(monkeypatch, capsys, is_caus
 
     monkeypatch.setattr(bench, "per_block_int8", quantize)
     monkeypatch.setattr(bench, "sage_attention", attention)
-    monkeypatch.setattr(test_backend, "is_nvidia", lambda: True)
+    monkeypatch.setattr(test_backend.runtime, "device", SimpleNamespace(vendor_name="nvidia"))
     monkeypatch.setattr(bench, "_load_official_fp16_cuda", lambda: baseline)
     monkeypatch.setattr(bench.test_backend, "do_bench", timer)
     monkeypatch.delenv("FLAG_ATTN_BENCHMARK_LOG_PATH", raising=False)
@@ -370,7 +371,7 @@ def test_benchmark_times_quantization_and_attention(monkeypatch, capsys, is_caus
 
 @pytest.mark.sage_attention
 def test_benchmark_falls_back_to_sdpa_without_fp16_cuda(monkeypatch):
-    monkeypatch.setattr(test_backend, "is_nvidia", lambda: True)
+    monkeypatch.setattr(test_backend.runtime, "device", SimpleNamespace(vendor_name="nvidia"))
     monkeypatch.setattr(bench, "_load_official_fp16_cuda", lambda: None)
     monkeypatch.setattr(bench, "_run_cases", lambda args, record, name, fn: (name, fn))
     assert bench.benchmark(bench.parse_args([])) == ("PyTorch SDPA", bench.F.scaled_dot_product_attention)
@@ -378,7 +379,7 @@ def test_benchmark_falls_back_to_sdpa_without_fp16_cuda(monkeypatch):
 
 @pytest.mark.sage_attention
 def test_benchmark_without_backend_baseline(monkeypatch, capsys):
-    monkeypatch.setattr(test_backend, "is_nvidia", lambda: False)
+    monkeypatch.setattr(test_backend.runtime, "device", SimpleNamespace(vendor_name="unregistered"))
     monkeypatch.setattr(bench, "_load_official_fp16_cuda", lambda: pytest.fail("unexpected CUDA import"))
     monkeypatch.setattr(bench.F, "scaled_dot_product_attention", lambda *a, **kw: pytest.fail("unexpected SDPA call"))
     monkeypatch.delenv("FLAG_ATTN_BENCHMARK_LOG_PATH", raising=False)
