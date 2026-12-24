@@ -22,6 +22,8 @@ import torch
 
 from flag_attn.testing import backend as test_backend
 
+pytestmark = [] if test_backend.device == "npu" else [pytest.mark.hy3_attention]
+
 try:
     from benchmark.recording import benchmark_metric, record_benchmark_result
 except ModuleNotFoundError:
@@ -309,7 +311,6 @@ def _bench_cuda_graph(call_fn, warmup, repetitions):
     return float(median(start.elapsed_time(end) for start, end in events))
 
 
-@pytest.mark.hy3_attention
 @pytest.mark.skipif(
     not test_backend.supports_operator("hy3_attention"), reason=test_backend.skip_reason("hy3_attention")
 )

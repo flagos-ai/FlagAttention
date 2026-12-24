@@ -228,6 +228,13 @@ def pytorch_reference(panel: Panel, mtp: int) -> torch.Tensor:
 
 
 def _bench_ms(call, warmup: int, iters: int, graph_mode: bool) -> float:
+    if test_backend.device == "npu":
+        from triton.backends.ascend.testing import do_bench_npu
+
+        for _ in range(3):
+            call()
+        test_backend.device_fn.synchronize()
+        return float(do_bench_npu(call, warmup=warmup, active=iters))
     if not test_backend.graph_available() or not hasattr(test_backend.device_fn, "Event"):
         return test_backend.do_bench(call, warmup=warmup, rep=iters, return_mode="median")
     for _ in range(warmup):
