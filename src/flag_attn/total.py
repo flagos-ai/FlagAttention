@@ -73,8 +73,8 @@ def _total_attention_kernel(
 ):
     # -- grid id --
     start_n = tl.program_id(0)
-    off_h = tl.program_id(1)
-    off_z = tl.program_id(2)
+    off_h = tl.program_id(1).to(tl.int64)
+    off_z = tl.program_id(2).to(tl.int64)
     log2e: tl.constexpr = 1.4426950408889634
     qk_scale = sm_scale * log2e
 
@@ -92,14 +92,16 @@ def _total_attention_kernel(
         lo = 0
 
     offs_m_init = lo + tl.arange(0, BLOCK_M)
+    offs_m_init_i64 = offs_m_init.to(tl.int64)
     offs_n = start_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_n_i64 = offs_n.to(tl.int64)
     offs_m_base = tl.arange(0, BLOCK_M)
     offs_k = tl.arange(0, BLOCK_DMODEL)
 
     # initialize pointers to value-like data
-    q_ptrs = Q + (offs_m_init[:, None] * stride_qm + offs_k[None, :] * stride_qk) # (BLOCK_M, BLOCK_DMODEL)
-    k_ptrs = K + (offs_n[:, None] * stride_kn + offs_k[None, :] * stride_kk) # (BLOCK_N, BLOCK_DMODEL)
-    ta_ptrs = TA + offs_n # (BLOCK_N, )
+    q_ptrs = Q + (offs_m_init_i64[:, None] * stride_qm + offs_k[None, :] * stride_qk) # (BLOCK_M, BLOCK_DMODEL)
+    k_ptrs = K + (offs_n_i64[:, None] * stride_kn + offs_k[None, :] * stride_kk) # (BLOCK_N, BLOCK_DMODEL)
+    ta_ptrs = TA + offs_n_i64 # (BLOCK_N, )
 
     # k and v stay in SRAM throughout
     if DIVISIBLE_N:
@@ -147,7 +149,7 @@ def _total_attention_kernel(
 
         tot_attn += tl.sum(p, 0)
         # increment pointers
-        q_ptrs += BLOCK_M * stride_qm
+        q_ptrs += tl.cast(BLOCK_M, tl.int64) * stride_qm
 
 
     if DIVISIBLE_N:

@@ -42,7 +42,8 @@ def _fwd_split_kv_kernel(
     # -- grid id --
     start_m = tl.program_id(0)
     n_split_id = tl.program_id(1)
-    off_zh = tl.program_id(2)
+    n_split_id_i64 = n_split_id.to(tl.int64)
+    off_zh = tl.program_id(2).to(tl.int64)
     off_h = off_zh % H
     off_z = off_zh // H
     off_hk = off_h // num_groups
@@ -59,18 +60,19 @@ def _fwd_split_kv_kernel(
     V += off_z * stride_vz + off_hk * stride_vh
 
     # offset pointers for (batch & head, split)
-    O += off_z * stride_oz + off_h * stride_oh + n_split_id * stride_os # o's shape is (B, H, S, M, D)
-    L += ((off_z * H + off_h) * S + n_split_id) * M # l's shape is (B, H, S, M)
+    O += off_z * stride_oz + off_h * stride_oh + n_split_id_i64 * stride_os # o's shape is (B, H, S, M, D)
+    L += ((off_z * H + off_h) * S + n_split_id_i64) * M # l's shape is (B, H, S, M)
 
     offs_m_base = tl.arange(0, BLOCK_M)
     offs_m = start_m * BLOCK_M + offs_m_base
+    offs_m_i64 = offs_m.to(tl.int64)
     offs_n_base = tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_DMODEL)
 
     # initialize pointers to value-like data
-    q_ptrs = Q + (offs_m[:, None] * stride_qm + offs_k[None, :] * stride_qk) # (BLOCK_M, BLOCK_DMODEL)
-    o_ptrs = O + (offs_m[:, None] * stride_om + offs_k[None, :] * stride_ok) # (BLOCK_M, BLOCK_DMODEL)
-    l_ptrs = L + offs_m
+    q_ptrs = Q + (offs_m_i64[:, None] * stride_qm + offs_k[None, :] * stride_qk) # (BLOCK_M, BLOCK_DMODEL)
+    o_ptrs = O + (offs_m_i64[:, None] * stride_om + offs_k[None, :] * stride_ok) # (BLOCK_M, BLOCK_DMODEL)
+    l_ptrs = L + offs_m_i64
 
     # initialize pointer to m and l, fp32 for accumulators
     m_i = tl.full([BLOCK_M], value=-float("inf"), dtype=tl.float32)
@@ -115,7 +117,7 @@ def _fwd_split_kv_kernel(
         hi = N_RIGHT
 
     # loop over k, v and update accumulators
-    offs_n_init = N_LEFT + offs_n_base
+    offs_n_init = (N_LEFT + offs_n_base).to(tl.int64)
     k_ptrs = K + (offs_k[:, None] * stride_kk + offs_n_init[None, :] * stride_kn) # (BLOCK_DMODEL, BLOCK_N)
     v_ptrs = V + (offs_n_init[:, None] * stride_vn + offs_k[None, :] * stride_vk) # (BLOCK_N, BLOCK_DMODEL)
     for start_n in range(N_LEFT, hi, BLOCK_N):
@@ -155,8 +157,8 @@ def _fwd_split_kv_kernel(
         l_i = l_i * alpha + tl.sum(p, 1)
         m_i = m_i_new
         # update pointers
-        k_ptrs += BLOCK_N * stride_kn
-        v_ptrs += BLOCK_N * stride_vn
+        k_ptrs += tl.cast(BLOCK_N, tl.int64) * stride_kn
+        v_ptrs += tl.cast(BLOCK_N, tl.int64) * stride_vn
 
     # write back l & o
     if IS_CAUSAL and LARGER_M:
@@ -185,21 +187,22 @@ def _fwd_combine_kv_splits(
     DIVISIBLE_M: tl.constexpr,
 ):
     start_m = tl.program_id(0)
-    offs_h = tl.program_id(1)
-    offs_z = tl.program_id(2)
+    offs_h = tl.program_id(1).to(tl.int64)
+    offs_z = tl.program_id(2).to(tl.int64)
 
     # offset
     multiple_o += offs_z * stride_mul_oz + offs_h * stride_mul_oh # (B, H, S, M, D)
     multiple_l += (offs_z * H + offs_h) * S * M # (B, H, S, M)
 
     offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_m_i64 = offs_m.to(tl.int64)
     if not DIVISIBLE_M:
         mask_m = offs_m < M
 
     # 1st loop: online logsumexp to save a swipe
     m = tl.full([BLOCK_M], value=float("-inf"), dtype=tl.float32)
     acc = tl.full([BLOCK_M], value=float(0.0), dtype=tl.float32)
-    l_ptrs = multiple_l + offs_m
+    l_ptrs = multiple_l + offs_m_i64
     for _ in range(0, S):
         if DIVISIBLE_M:
             l = tl.load(l_ptrs)
@@ -213,9 +216,9 @@ def _fwd_combine_kv_splits(
 
     # 2rd loop to rescale and accumulate o
     o_acc = tl.zeros([BLOCK_M, BLOCK_DMODEL], dtype=tl.float32)
-    l_ptrs = multiple_l + offs_m
+    l_ptrs = multiple_l + offs_m_i64
     offs_k = tl.arange(0, BLOCK_DMODEL)
-    o_ptrs = multiple_o + offs_m[:, None] * stride_mul_om + offs_k[None, :] * stride_mul_ok
+    o_ptrs = multiple_o + offs_m_i64[:, None] * stride_mul_om + offs_k[None, :] * stride_mul_ok
     for _ in range(0, S):
         l = tl.load(l_ptrs, mask=offs_m < M)
         # Normalize relative to the maximum without rounding m + log(acc).
@@ -232,8 +235,8 @@ def _fwd_combine_kv_splits(
     # write back
     final_o += offs_z * stride_fin_oz + offs_h * stride_fin_oh
     final_l += (offs_z * H + offs_h) * M
-    a_ptrs = final_o + offs_m[:, None] * stride_fin_om + offs_k * stride_fin_ok
-    b_ptrs = final_l + offs_m
+    a_ptrs = final_o + offs_m_i64[:, None] * stride_fin_om + offs_k * stride_fin_ok
+    b_ptrs = final_l + offs_m_i64
 
     if DIVISIBLE_M:
         tl.store(a_ptrs, o_acc)

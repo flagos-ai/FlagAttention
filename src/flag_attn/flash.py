@@ -362,8 +362,8 @@ def _fwd_kernel(
     input_dtype = Q.dtype.element_ty
     # -- grid id --
     start_m = tl.program_id(0)
-    off_h = tl.program_id(1)
-    off_z = tl.program_id(2)
+    off_h = tl.program_id(1).to(tl.int64)
+    off_z = tl.program_id(2).to(tl.int64)
 
     # scale sm_scale by log_2(e) and use
     # 2^x instead of exp in the loop because CSE and LICM
@@ -381,6 +381,7 @@ def _fwd_kernel(
 
     offs_m_base = tl.arange(0, BLOCK_M)
     offs_m = start_m * BLOCK_M + offs_m_base
+    offs_m_i64 = offs_m.to(tl.int64)
     offs_n_base = tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_DMODEL)
 
@@ -391,9 +392,9 @@ def _fwd_kernel(
         offs_rng_base += tl.arange(0, BLOCK_N)[None, :]
 
     # initialize pointers to value-like data
-    q_ptrs = Q + (offs_m[:, None] * stride_qm + offs_k[None, :] * stride_qk) # (BLOCK_M, BLOCK_DMODEL)
-    o_ptrs = O + (offs_m[:, None] * stride_om + offs_k[None, :] * stride_ok) # (BLOCK_M, BLOCK_DMODEL)
-    l_ptrs = L + offs_m
+    q_ptrs = Q + (offs_m_i64[:, None] * stride_qm + offs_k[None, :] * stride_qk) # (BLOCK_M, BLOCK_DMODEL)
+    o_ptrs = O + (offs_m_i64[:, None] * stride_om + offs_k[None, :] * stride_ok) # (BLOCK_M, BLOCK_DMODEL)
+    l_ptrs = L + offs_m_i64
 
     # initialize pointer to m and l, fp32 for accumulators
     m_i = tl.full([BLOCK_M], value=-float("inf"), dtype=tl.float32)
@@ -436,7 +437,7 @@ def _fwd_kernel(
         hi = N
 
     # loop over k, v and update accumulators
-    offs_n_init = offs_n_base
+    offs_n_init = offs_n_base.to(tl.int64)
     k_ptrs = K + (offs_k[:, None] * stride_vk + offs_n_init[None, :] * stride_vn) # (BLOCK_DMODEL, BLOCK_N)
     v_ptrs = V + (offs_n_init[:, None] * stride_kn + offs_k[None, :] * stride_kk) # (BLOCK_N, BLOCK_DMODEL)
     for start_n in range(0, hi, BLOCK_N):
@@ -484,8 +485,8 @@ def _fwd_kernel(
         l_i = l_i * alpha + p_sum
         m_i = m_i_new
         # update pointers
-        k_ptrs += BLOCK_N * stride_kn
-        v_ptrs += BLOCK_N * stride_vn
+        k_ptrs += tl.cast(BLOCK_N, tl.int64) * stride_kn
+        v_ptrs += tl.cast(BLOCK_N, tl.int64) * stride_vn
 
     # write back l & o
     if IS_CAUSAL and LARGER_M:
@@ -550,19 +551,20 @@ def _bwd_preprocess(
     BLOCK_M: tl.constexpr, D_HEAD: tl.constexpr,
     DIVISIBLE_M: tl.constexpr,
 ):
-    off_h = tl.program_id(1)
-    off_z = tl.program_id(2)
+    off_h = tl.program_id(1).to(tl.int64)
+    off_z = tl.program_id(2).to(tl.int64)
     Out += off_z * stride_oz + off_h * stride_oh
     DO += off_z * stride_doz + off_h * stride_doh
     Delta += off_z * stride_dz + off_h * stride_dh
 
     # compute (Out * Dout).sum() for vector interpretation
     off_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    off_m_i64 = off_m.to(tl.int64)
     off_n = tl.arange(0, D_HEAD)
 
     # load
-    o_ptrs = Out + off_m[:, None] * stride_om + off_n[None, :] * stride_ok
-    do_ptrs = DO + off_m[:, None] * stride_dom + off_n[None, :] * stride_dok
+    o_ptrs = Out + off_m_i64[:, None] * stride_om + off_n[None, :] * stride_ok
+    do_ptrs = DO + off_m_i64[:, None] * stride_dom + off_n[None, :] * stride_dok
 
     if DIVISIBLE_M:
         o = tl.load(o_ptrs).to(tl.float32)
@@ -581,7 +583,7 @@ def _bwd_preprocess(
     # and thus delta remains unchanged.
 
     # write-back
-    d_ptrs = Delta + off_m * stride_dm
+    d_ptrs = Delta + off_m_i64 * stride_dm
     if DIVISIBLE_M:
         tl.store(d_ptrs, delta)
     else:
@@ -612,8 +614,8 @@ def _bwd_kv_kernel(
     input_dtype = Q.dtype.element_ty
     # -- grid id --
     start_n = tl.program_id(0)
-    off_h = tl.program_id(1)
-    off_z = tl.program_id(2)
+    off_h = tl.program_id(1).to(tl.int64)
+    off_z = tl.program_id(2).to(tl.int64)
     log2e: tl.constexpr = 1.4426950408889634
     qk_scale = sm_scale * log2e
 
@@ -639,18 +641,20 @@ def _bwd_kv_kernel(
         lo = 0
 
     offs_m_init = lo + tl.arange(0, BLOCK_M)
+    offs_m_init_i64 = offs_m_init.to(tl.int64)
     offs_n = start_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_n_i64 = offs_n.to(tl.int64)
     offs_m_base = tl.arange(0, BLOCK_M)
     offs_k = tl.arange(0, BLOCK_DMODEL)
 
     # initialize pointers to value-like data
-    q_ptrs = Q + (offs_m_init[:, None] * stride_qm + offs_k[None, :] * stride_qk) # (BLOCK_M, BLOCK_DMODEL)
-    k_ptrs = K + (offs_n[:, None] * stride_kn + offs_k[None, :] * stride_kk) # (BLOCK_N, BLOCK_DMODEL)
-    v_ptrs = V + (offs_n[:, None] * stride_vn + offs_k[None, :] * stride_vk) # (BLOCK_N, BLOCK_DMODEL)
-    do_ptrs = DO + (offs_m_init[:, None] * stride_dom + offs_k[None, :] * stride_dok) # (BLOCK_M, BLOCK_DMODEL)
+    q_ptrs = Q + (offs_m_init_i64[:, None] * stride_qm + offs_k[None, :] * stride_qk) # (BLOCK_M, BLOCK_DMODEL)
+    k_ptrs = K + (offs_n_i64[:, None] * stride_kn + offs_k[None, :] * stride_kk) # (BLOCK_N, BLOCK_DMODEL)
+    v_ptrs = V + (offs_n_i64[:, None] * stride_vn + offs_k[None, :] * stride_vk) # (BLOCK_N, BLOCK_DMODEL)
+    do_ptrs = DO + (offs_m_init_i64[:, None] * stride_dom + offs_k[None, :] * stride_dok) # (BLOCK_M, BLOCK_DMODEL)
 
-    dv_ptrs = DV + (offs_n[:, None] * stride_dvn + offs_k[None, :] * stride_dvk) # (BLOCK_N, BLOCK_DMODEL)
-    dk_ptrs = DK + (offs_n[:, None] * stride_dkn + offs_k[None, :] * stride_dkk) # (BLOCK_N, BLOCK_DMODEL)
+    dv_ptrs = DV + (offs_n_i64[:, None] * stride_dvn + offs_k[None, :] * stride_dvk) # (BLOCK_N, BLOCK_DMODEL)
+    dk_ptrs = DK + (offs_n_i64[:, None] * stride_dkn + offs_k[None, :] * stride_dkk) # (BLOCK_N, BLOCK_DMODEL)
 
     # k and v stay in SRAM throughout
     if DIVISIBLE_N:
@@ -753,8 +757,8 @@ def _bwd_kv_kernel(
         dk += tl.dot(tl.trans(ds), q)
 
         # increment pointers
-        q_ptrs += BLOCK_M * stride_qm
-        do_ptrs += BLOCK_M * stride_dom
+        q_ptrs += tl.cast(BLOCK_M, tl.int64) * stride_qm
+        do_ptrs += tl.cast(BLOCK_M, tl.int64) * stride_dom
 
     dk *= sm_scale
     if DIVISIBLE_N:
@@ -788,8 +792,8 @@ def _bwd_q_kernel(
     input_dtype = Q.dtype.element_ty
     # -- grid id --
     start_m = tl.program_id(0)
-    off_h = tl.program_id(1)
-    off_z = tl.program_id(2)
+    off_h = tl.program_id(1).to(tl.int64)
+    off_z = tl.program_id(2).to(tl.int64)
 
     # scale sm_scale by log_2(e) and use
     # 2^x instead of exp in the loop because CSE and LICM
@@ -810,21 +814,22 @@ def _bwd_q_kernel(
     DQ += off_z * stride_dqz + off_h * stride_dqh
 
     offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_m_i64 = offs_m.to(tl.int64)
     offs_n_base = tl.arange(0, BLOCK_N)
-    offs_n_init = offs_n_base
+    offs_n_init = offs_n_base.to(tl.int64)
     offs_k = tl.arange(0, BLOCK_DMODEL)
 
     # initialize pointers to value-like data
-    q_ptrs = Q + (offs_m[:, None] * stride_qm + offs_k[None, :] * stride_qk) # (BLOCK_M, BLOCK_DMODEL)
+    q_ptrs = Q + (offs_m_i64[:, None] * stride_qm + offs_k[None, :] * stride_qk) # (BLOCK_M, BLOCK_DMODEL)
     k_ptrs = K + (offs_n_init[:, None] * stride_kn + offs_k[None, :] * stride_kk) # (BLOCK_N, BLOCK_DMODEL)
     v_ptrs = V + (offs_n_init[:, None] * stride_vn + offs_k[None, :] * stride_vk) # (BLOCK_N, BLOCK_DMODEL)
 
-    dq_ptrs = DQ + (offs_m[:, None] * stride_dqm + offs_k[None, :] * stride_dqk) # (BLOCK_M, BLOCK_DMODEL)
-    do_ptrs = DO + (offs_m[:, None] * stride_dom + offs_k[None, :] * stride_dok) # (BLOCK_M, BLOCK_DMODEL)
+    dq_ptrs = DQ + (offs_m_i64[:, None] * stride_dqm + offs_k[None, :] * stride_dqk) # (BLOCK_M, BLOCK_DMODEL)
+    do_ptrs = DO + (offs_m_i64[:, None] * stride_dom + offs_k[None, :] * stride_dok) # (BLOCK_M, BLOCK_DMODEL)
 
     # pointer to row-wise quantities in value-like data
-    d_ptrs = D + offs_m
-    l_ptrs = L + offs_m
+    d_ptrs = D + offs_m_i64
+    l_ptrs = L + offs_m_i64
 
     # load q: it will stay in SRAM throughout
     if DIVISIBLE_M:
@@ -921,8 +926,8 @@ def _bwd_q_kernel(
         dq += tl.dot(ds.to(input_dtype), k)
 
         # increment pointers
-        k_ptrs += BLOCK_N * stride_kn
-        v_ptrs += BLOCK_N * stride_vn
+        k_ptrs += tl.cast(BLOCK_N, tl.int64) * stride_kn
+        v_ptrs += tl.cast(BLOCK_N, tl.int64) * stride_vn
 
     dq *= sm_scale
     if DIVISIBLE_M:

@@ -391,3 +391,76 @@ def test_attention_bwd_dropout(B, H, M, N, D, causal, dropout_p, stride_order, d
     assert gq_triton_max_diff < 2 * gq_torch_max_diff + 1e-5
     assert gk_triton_max_diff < 2 * gk_torch_max_diff + 1e-5
     assert gv_triton_max_diff < 2 * gv_torch_max_diff + 1e-5
+
+
+def test_flash_attention_int64_batch_head_offsets():
+    """Guard against signed int32 overflow in off_z * stride_z + off_h * stride_h."""
+    device = f"{test_backend.device}:0"
+    if test_backend.device == "cuda":
+        free_bytes, _ = torch.cuda.mem_get_info(0)
+        if free_bytes < 5 * (1 << 30):
+            pytest.skip("requires at least 5 GiB of free device memory")
+
+    # stride_z < INT32_MAX so Triton passes it as i32, while (B - 1) * stride_z > INT32_MAX.
+    stride_z = (1 << 30) + 256
+    B, H, M, N, D = 3, 1, 16, 256, 16
+    block_elems = max(M, N) * D
+    buf_elems = (B - 1) * stride_z + block_elems
+    buf = torch.empty(buf_elems, dtype=torch.bfloat16, device=device)
+
+    gen = torch.Generator(device=device).manual_seed(2026)
+    for b in range(B):
+        start = b * stride_z
+        buf[start : start + block_elems].normal_(mean=0.0, std=0.5, generator=gen)
+
+    # 1. Public flash_attention forward + backward + total_attention (uses _fwd_kernel,
+    #    _total_attention_kernel, _bwd_preprocess, _bwd_kv_kernel, _bwd_q_kernel).
+    q_in = torch.as_strided(buf, size=(B, H, M, D), stride=(stride_z, M * D, D, 1)).detach().requires_grad_()
+    k_in = torch.as_strided(buf, size=(B, H, M, D), stride=(stride_z, M * D, D, 1)).detach().requires_grad_()
+    v_in = torch.as_strided(buf, size=(B, H, M, D), stride=(stride_z, M * D, D, 1)).detach().requires_grad_()
+    do_in = torch.as_strided(buf, size=(B, H, M, D), stride=(stride_z, M * D, D, 1)).detach()
+
+    o_hyp, l_hyp, tot_hyp, *_ = flag_attn.flash_attention(
+        q_in, k_in, v_in, causal=False, return_log_normalizer=True, return_total_attention=True
+    )
+    gq_hyp, gk_hyp, gv_hyp = torch.autograd.grad(o_hyp, (q_in, k_in, v_in), do_in)
+
+    q_ref = q_in.detach().clone().requires_grad_()
+    k_ref = k_in.detach().clone().requires_grad_()
+    v_ref = v_in.detach().clone().requires_grad_()
+    do_ref = do_in.detach().clone()
+    o_ref, l_ref, tot_ref = flag_attn.testing.flash_attention(
+        q_ref, k_ref, v_ref, causal=False, return_log_normalizer=True, return_total_attention=True, upcast=True
+    )
+    gq_ref, gk_ref, gv_ref = torch.autograd.grad(o_ref, (q_ref, k_ref, v_ref), do_ref)
+
+    torch.testing.assert_close(o_hyp, o_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(l_hyp, l_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(tot_hyp, tot_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(gq_hyp, gq_ref, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(gk_hyp, gk_ref, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(gv_hyp, gv_ref, atol=5e-2, rtol=5e-2)
+
+    # 2. Split-KV forward path (_fwd_split_kv_kernel + _fwd_combine_kv_splits) with overflowing
+    #    batch stride and N > BLOCK_N so multiple splits are exercised.
+    k_long = torch.as_strided(buf, size=(B, H, N, D), stride=(stride_z, N * D, D, 1))
+    v_long = torch.as_strided(buf, size=(B, H, N, D), stride=(stride_z, N * D, D, 1))
+    o_split = flag_attn.flash_attention_split_kv(q_in.detach(), k_long, v_long, causal=False)
+    o_split_ref = flag_attn.testing.flash_attention(q_in.detach(), k_long.clone(), v_long.clone(), False, upcast=True)
+    torch.testing.assert_close(o_split, o_split_ref, atol=2e-2, rtol=2e-2)
+
+    # 3. Direct _bwd_preprocess check with overflowing head stride (off_h * stride_oh > INT32_MAX).
+    from flag_attn.flash import _bwd_preprocess
+
+    o_head = torch.as_strided(buf, size=(1, B, M, D), stride=(buf_elems, stride_z, D, 1))
+    do_head = torch.as_strided(buf, size=(1, B, M, D), stride=(buf_elems, stride_z, D, 1))
+    delta = torch.empty((1, B, M), dtype=torch.float32, device=device)
+    _bwd_preprocess[(1, B, 1)](
+        o_head, do_head, delta,
+        o_head.stride(0), o_head.stride(1), o_head.stride(2), o_head.stride(3),
+        do_head.stride(0), do_head.stride(1), do_head.stride(2), do_head.stride(3),
+        delta.stride(0), delta.stride(1), delta.stride(2),
+        M, BLOCK_M=16, D_HEAD=D, DIVISIBLE_M=True,
+    )
+    expected_delta = (o_head.float() * do_head.float()).sum(dim=-1)
+    torch.testing.assert_close(delta, expected_delta, atol=1e-3, rtol=1e-3)
