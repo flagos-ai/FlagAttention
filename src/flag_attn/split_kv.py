@@ -143,9 +143,14 @@ def _fwd_split_kv_kernel(
 
         # -- compute scaling constant ---
         m_i_new = tl.maximum(m_i, tl.max(s, 1))
-        alpha = tl.math.exp2((m_i - m_i_new) * qk_scale)
+        # Fully masked rows must contribute zero without evaluating -inf - -inf.
+        if IS_CAUSAL:
+            m_safe = tl.where(m_i_new == float("-inf"), 0.0, m_i_new)
+        else:
+            m_safe = m_i_new
+        alpha = tl.math.exp2((m_i - m_safe) * qk_scale)
         # Subtract before scaling to avoid cancellation for large logits.
-        p = tl.math.exp2((s - m_i_new[:, None]) * qk_scale)
+        p = tl.math.exp2((s - m_safe[:, None]) * qk_scale)
 
         # -- scale and update acc: acc *= alpha[:, None]--
         acc *= alpha[:, None]
@@ -159,13 +164,10 @@ def _fwd_split_kv_kernel(
         v_ptrs += BLOCK_N * stride_vn
 
     # write back l & o
-    if IS_CAUSAL and LARGER_M:
-        is_empty_line = (offs_m + P_SEQ) < 0
-        acc = tl.where(is_empty_line[:, None], 0.0, acc * (1.0 / l_i[:, None]))
-        l = tl.where(is_empty_line, float("-inf"), m_i * sm_scale + tl.log(l_i))
-    else:
-        acc = acc * (1.0 / l_i[:, None])
-        l = m_i * sm_scale + tl.log(l_i) # log(normalizer)
+    # An empty partition has zero output and log normalizer -inf.
+    l_safe = tl.where(l_i > 0, l_i, 1.0)
+    acc = acc * (1.0 / l_safe[:, None])
+    l = tl.where(l_i > 0, m_i * sm_scale + tl.log(l_safe), float("-inf"))
 
     if DIVISIBLE_M:
         tl.store(l_ptrs, l, cache_modifier=".cg")
@@ -206,7 +208,8 @@ def _fwd_combine_kv_splits(
         else:
             l = tl.load(l_ptrs, mask=mask_m)
         m_new = tl.maximum(m, l)
-        acc = acc * tl.exp(m - m_new) + tl.exp(l - m_new)
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        acc = acc * tl.exp(m - m_safe) + tl.exp(l - m_safe)
         m = m_new
         l_ptrs += M
     l_acc = m + tl.log(acc)
@@ -219,7 +222,8 @@ def _fwd_combine_kv_splits(
     for _ in range(0, S):
         l = tl.load(l_ptrs, mask=offs_m < M)
         # Normalize relative to the maximum without rounding m + log(acc).
-        rescale = tl.exp(l - m) / acc
+        m_safe = tl.where(m == float("-inf"), 0.0, m)
+        rescale = tl.exp(l - m_safe) / tl.where(acc > 0, acc, 1.0)
         if DIVISIBLE_M:
             o = tl.load(o_ptrs, )
         else:
