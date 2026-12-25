@@ -20,6 +20,8 @@ _OPERATOR_EXPORTS = {
     "chunk_gka": (".gka.chunk", "chunk_gka"),
     "fused_recurrent_gka": (".gka.fused_recurrent", "fused_recurrent_gka"),
     "mesa_net_decoding_one_step": (".mesa_net.decoding_one_step", "mesa_net_decoding_one_step"),
+    "chunk_triadic_gdn": (".triadic_gdn.chunk", "chunk_triadic_gdn"),
+    "fused_recurrent_triadic_gdn": (".triadic_gdn.fused_recurrent", "fused_recurrent_triadic_gdn"),
 }
 
 

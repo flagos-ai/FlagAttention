@@ -71,6 +71,8 @@ _OPERATOR_EXPORTS = {
     ),
     "chunk_gka": (".FLA.gka", "chunk_gka"),
     "fused_recurrent_gka": (".FLA.gka", "fused_recurrent_gka"),
+    "chunk_triadic_gdn": (".FLA.triadic_gdn", "chunk_triadic_gdn"),
+    "fused_recurrent_triadic_gdn": (".FLA.triadic_gdn", "fused_recurrent_triadic_gdn"),
 }
 
 

@@ -546,3 +546,19 @@ ops:
     tests:
       - tests/flag_attn/test_mesa_net.py
     benchmark: benchmark/test_mesa_net_benchmark.py
+  - id: chunk_triadic_gdn
+    description: Run chunked and recurrent Triadic Gated DeltaNet prefill, backward, and decode.
+    for:
+      - chunk_triadic_gdn
+      - fused_recurrent_triadic_gdn
+    labels:
+      - fused
+      - FLA
+      - NoCPU
+    kind:
+      - Attention
+    stages:
+      - alpha: 'unreleased'
+    tests:
+      - tests/flag_attn/test_triadic_gdn.py
+    benchmark: benchmark/test_triadic_gdn_benchmark.py

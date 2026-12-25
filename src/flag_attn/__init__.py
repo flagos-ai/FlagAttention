@@ -64,6 +64,8 @@ _OPERATOR_EXPORTS = {
     "fused_recurrent_gka": ("FLA.gka.fused_recurrent",),
     "chunk_mesa_net": ("FLA.mesa_net.chunk",),
     "mesa_net_decoding_one_step": ("FLA.mesa_net.decoding_one_step",),
+    "chunk_triadic_gdn": ("FLA.triadic_gdn.chunk",),
+    "fused_recurrent_triadic_gdn": ("FLA.triadic_gdn.fused_recurrent",),
     "chunk_gdn2": ("gdn2.chunk",),
     "chunk_kda": ("FLA.chunk_kda", "chunk_kda_fwd_infer", "chunk_kda_fwd_infer"),
     "infllmv2_compress_k": ("infllmv2.forward", "compress_k"),

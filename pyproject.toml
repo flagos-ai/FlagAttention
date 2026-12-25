@@ -141,6 +141,7 @@ markers = [
     "chunk_gla: chunked gated linear attention tests and benchmarks",
     "chunk_gka: chunked and fused recurrent Gated KalmaNet (GKA) tests and benchmarks",
     "chunk_mesa_net: chunked MesaNet prefill, backward, and one-step decoding tests and benchmarks",
+    "chunk_triadic_gdn: chunked and fused recurrent Triadic Gated DeltaNet tests and benchmarks",
     "chunk_kda: Kimi Delta Attention",
     "chunk_kda_enflame: inventory alias for Enflame Kimi Delta Attention tests and benchmark",
     "minimax_m3_sparse_attn: MiniMax M3 prefill, decode, and top-k tests and benchmarks",
