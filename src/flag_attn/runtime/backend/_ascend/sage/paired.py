@@ -9,8 +9,8 @@ import triton.experimental.tle.language.raw as tle_raw
 import triton.language as tl
 from triton.experimental.tle.raw import dialect
 
-from . import include_dirs, source_key
-from ..msa.index_topk import _bind_compilation_translation
+from . import include_dirs, normalize_output, source_key
+from .._tle import _bind_compilation_translation
 
 PIPE = tle.dsa.ascend.PIPE
 _RAW_KEY = source_key("raw_softmax_paired.cpp")
@@ -76,7 +76,7 @@ def _merge_pair(
             value = value + tl.load(partial + frag) * tl.max(factor, 1)[:, None]
         if finish:
             norm = tle.dsa.extract_slice(scale, [block * ROWS], [ROWS], [1])
-            tl.store(dest + frag, value / norm[:, None])
+            tl.store(dest + frag, normalize_output(value, norm, dest.type.element_ty == tl.float16))
         else:
             tl.store(partial + frag, value)
 

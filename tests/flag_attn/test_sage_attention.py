@@ -167,6 +167,52 @@ def test_causal_matches_dequantized_reference(
 
 
 @pytest.mark.sage_attention
+@pytest.mark.skipif(test_backend.device != "npu", reason="Ascend paired attention")
+@pytest.mark.parametrize("output_dtype", [torch.float16, torch.bfloat16])
+def test_ascend_paired_softmax(output_dtype):
+    torch.manual_seed(42)
+    q = torch.randn((1, 8, 1024, 128), device=test_backend.device, dtype=torch.float16)
+    k = torch.randn((1, 4, 2048, 128), device=q.device, dtype=q.dtype)
+    v = torch.randn_like(k)
+
+    # Two KV panels per head. Exercise cancellation, FP16 limits and ordinary GQA.
+    q[:, :6] = 0.125
+    k[:, 0, :1024], k[:, 0, 1024:] = 0.00039, 0.00031113
+    v[:, 0, :1024], v[:, 0, 1024:] = 64.0, -64.0
+    k[:, 1] = 0.000424
+    k[:, 2] = -0.48974609375
+    k[:, 2, 0] = 0.0
+    v[:, 1:3] = torch.finfo(v.dtype).max
+    v[:, 1:3, :, 1::2] = -torch.finfo(v.dtype).max
+
+    qi, qs, ki, ks = per_block_int8(q, k)
+    out, lse = sage_attention(qi, ki, v, qs, ks, output_dtype=output_dtype, return_lse=True)
+    expected, expected_lse = _reference(qi, ki, v, qs, ks, "HND")
+    torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse, expected_lse, atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.sage_attention
+@pytest.mark.skipif(test_backend.device != "npu", reason="Ascend strided fallback")
+def test_ascend_strided_inputs():
+    def strided(x):
+        storage = x.new_zeros((*x.shape[:-1], 2 * x.shape[-1]))
+        storage[..., ::2] = x
+        return storage[..., ::2]
+
+    torch.manual_seed(42)
+    q = torch.randn((1, 2, 256, 64), device=test_backend.device, dtype=torch.float16)
+    k = torch.randn((1, 1, 128, 64), device=q.device, dtype=q.dtype)
+    v = torch.randn_like(k)
+    qi, qs, ki, ks = per_block_int8(q, k)
+    inputs = (qi, ki, v, qs, ks)
+    out, lse = sage_attention(*(strided(x) for x in inputs), return_lse=True)
+    expected, expected_lse = _reference(*inputs, "HND")
+    torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse, expected_lse, atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.sage_attention
 @pytest.mark.skipif(not test_backend.is_nvidia(), reason="Hopper-specific SageAttention path")
 @pytest.mark.parametrize("is_causal, q_len, kv_len", [(True, 1088, 1088), (False, 1031, 1088), (False, 1031, 1089)])
 @pytest.mark.parametrize("output_dtype", [torch.float16, torch.bfloat16])

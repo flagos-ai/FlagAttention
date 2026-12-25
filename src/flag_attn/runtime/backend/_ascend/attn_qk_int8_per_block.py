@@ -17,6 +17,7 @@ import triton
 import triton.language as tl
 
 from .ops.quantization import KEY_SCALE_BLOCK, QUERY_SCALE_BLOCK
+from .sage import device_properties, normalize_output
 
 
 @triton.jit
@@ -142,7 +143,8 @@ def _attn_fwd(
 
         out = Out + batch * stride_oz + head * stride_oh + offs_m[:, None] * stride_on + offs_d[None, :]
         denom = tl.where(l_i == 0.0, 1.0, l_i) if Mask is not None else l_i
-        tl.store(out, (acc / denom[:, None]).to(Out.type.element_ty), mask=offs_m[:, None] < qo_len)
+        result = normalize_output(acc, denom, V.type.element_ty == tl.float16 and Out.type.element_ty == tl.float16)
+        tl.store(out, result.to(Out.type.element_ty), mask=offs_m[:, None] < qo_len)
         if Lse is not None:
             tl.store(Lse + bh * qo_len + offs_m, tl.log2(l_i) + m_i, mask=offs_m < qo_len)
 
@@ -196,8 +198,6 @@ def forward(
         and k_scale.shape == (batch, kv_heads, kv_len // KEY_SCALE_BLOCK)
         and all(x.is_contiguous() and x.device == q.device for x in (q, k, v, q_scale, k_scale))
     ):
-        from .sage import device_properties
-
         props = device_properties(q.device)
         if props is not None and batch * heads * (qo_len // 256) >= props.cube_core_num:
             from .sage.paired import paired_forward
@@ -206,8 +206,17 @@ def forward(
                 paired_forward(q, k, v, q_scale, k_scale, out, lse, props.cube_core_num)
             return out, lse if return_lse else torch.empty(0, dtype=torch.float32, device="cpu")
 
+    # The fallback indexes the last axis and both scale arrays with unit stride.
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if k.stride(-1) != 1:
+        k = k.contiguous()
+    if v.stride(-1) != 1:
+        v = v.contiguous()
     mask_strides = attn_mask.stride() if attn_mask is not None else (0, 0, 0, 0)
-    block_m = 64 if qo_len <= 64 or attn_mask is not None else QUERY_SCALE_BLOCK
+    # Leave UB space for the FP16 range check before storing a wide output tile.
+    guard_fp16 = v.dtype == output_dtype == torch.float16 and head_dim >= 128
+    block_m = 64 if qo_len <= 64 or attn_mask is not None or guard_fp16 else QUERY_SCALE_BLOCK
     # Bound unrolling to four independent 64-key tiles to limit on-chip storage.
     kv_blocks = 4 if attn_mask is None and head_dim <= 128 and kv_len >= 4 * KEY_SCALE_BLOCK else 1
     num_tiles = batch * heads * triton.cdiv(qo_len, block_m)
@@ -223,8 +232,8 @@ def forward(
         q,
         k,
         v,
-        q_scale,
-        k_scale,
+        q_scale.contiguous(),
+        k_scale.contiguous(),
         out_hnd,
         attn_mask,
         lse,

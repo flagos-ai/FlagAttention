@@ -11,7 +11,7 @@ import triton.language as tl
 from triton.experimental.tle.raw import dialect
 
 from . import include_dirs, source_key
-from ..msa.index_topk import _bind_compilation_translation
+from .._tle import _bind_compilation_translation
 
 _PACK_KEY = source_key("raw_quant_pack.cpp")
 
