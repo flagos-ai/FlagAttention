@@ -546,3 +546,19 @@ ops:
     tests:
       - tests/flag_attn/test_mesa_net.py
     benchmark: benchmark/test_mesa_net_benchmark.py
+  - id: chunk_gated_delta_product
+    description: Run chunked and recurrent Gated DeltaProduct prefill, backward, and decode.
+    for:
+      - chunk_gated_delta_product
+      - fused_recurrent_gated_delta_product
+    labels:
+      - fused
+      - FLA
+      - NoCPU
+    kind:
+      - Attention
+    stages:
+      - alpha: 'unreleased'
+    tests:
+      - tests/flag_attn/test_gated_delta_product.py
+    benchmark: benchmark/test_gated_delta_product_benchmark.py
