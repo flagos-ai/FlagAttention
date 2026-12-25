@@ -19,6 +19,8 @@ from __future__ import annotations
 import importlib
 
 _OPERATOR_EXPORTS = {
+    "hy3_attention_prepare": (".hpc_ops_attention", "hy3_attention_prepare"),
+    "hy3_attention_decode_bf16_dynamic": (".hpc_ops_attention.attention_decode_bf16_dynamic", "attention_decode"),
     "chunk_gdn2": (".FLA.gdn2", "chunk_gdn2"),
     "fused_attnres": (".FLA.attnres", "fused_attnres"),
     "diffkv_attention": (".diffkv.diffkv_attention", "diffkv_attention"),
