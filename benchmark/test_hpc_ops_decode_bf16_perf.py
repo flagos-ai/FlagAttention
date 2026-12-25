@@ -310,7 +310,6 @@ def report_performance_results():
     _print_performance_table()
 
 
-@pytest.mark.skipif(not test_backend.is_available(), reason="requires an available accelerator")
 @pytest.mark.parametrize(
     "method,case,mtp",
     [
@@ -319,7 +318,7 @@ def report_performance_results():
             case,
             mtp,
             id=f"{method}-{case}-mtp{mtp}",
-            marks=pytest.mark.hy3_attention if method == "dynamic" and mtp == 1 else (),
+            marks=test_backend.hy3_marks(f"bf16_{method}", mtp=mtp),
         )
         for method in BENCH_METHODS
         for case in BENCH_CASES
@@ -329,9 +328,6 @@ def report_performance_results():
 @pytest.mark.parametrize("layout", BENCH_LAYOUTS)
 def test_attention_decode_bf16_perf(hpc_baseline, mtp, case, method, layout, record_property):
     variant = f"bf16_{method}"
-    if not test_backend.supports_operator(f"hy3_attention_decode_{variant}"):
-        pytest.skip("selected Hy3 decode variant is unavailable on this device")
-
     hpc = hpc_baseline
     panel = make_inputs(
         OFFICIAL_CASES[case],

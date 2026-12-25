@@ -20,7 +20,11 @@ import pytest
 import torch
 from flag_attn.testing import backend as test_backend
 
-pytestmark = [] if test_backend.device == "npu" else [pytest.mark.hy3_attention]
+pytestmark = (
+    [pytest.mark.skip(reason="Ascend excludes HY3 FP8 prefill")]
+    if test_backend.device == "npu"
+    else test_backend.hy3_marks("prefill_fp8")
+)
 
 try:
     from benchmark.recording import benchmark_metric, record_benchmark_result
@@ -272,9 +276,6 @@ def _selected_flagattention_impl():
     return "NVIDIA dispatch" if test_backend.has_specialization("hy3_attention") else "Triton"
 
 
-@pytest.mark.skipif(
-    not test_backend.supports_operator("hy3_attention"), reason=test_backend.skip_reason("hy3_attention")
-)
 @pytest.mark.parametrize("q_len,kv_len", CASES)
 @pytest.mark.parametrize("quant_type", [0, 1])
 @pytest.mark.parametrize("masked", [False, True])

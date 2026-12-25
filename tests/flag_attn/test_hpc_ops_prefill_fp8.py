@@ -21,7 +21,11 @@ import torch
 from flag_attn import hy3_attention
 from flag_attn.testing import backend as test_backend
 
-pytestmark = [] if test_backend.device == "npu" else [pytest.mark.hy3_attention]
+pytestmark = (
+    [pytest.mark.skip(reason="Ascend excludes HY3 FP8 prefill")]
+    if test_backend.device == "npu"
+    else test_backend.hy3_marks("prefill_fp8")
+)
 
 BLOCK = 128
 HEAD_DIM = 128
@@ -198,9 +202,6 @@ def _reference(args):
     return output
 
 
-@pytest.mark.skipif(
-    not test_backend.supports_operator("hy3_attention"), reason=test_backend.skip_reason("hy3_attention")
-)
 @pytest.mark.parametrize("quant_type", [0, 1])
 @pytest.mark.parametrize("kv_layout", ["nhd", "hnd"])
 @pytest.mark.parametrize("masked", [False, True])

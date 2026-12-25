@@ -373,10 +373,19 @@ def report_performance_results():
     _print_performance_table()
 
 
-@pytest.mark.skipif(not test_backend.is_available(), reason="requires an available accelerator")
+def _decode_variant(quant_type, schedule):
+    return ("fp8_qk_" if quant_type == "qkpertoken_perhead_vperhead" else "fp8_kv_") + schedule
+
+
 @pytest.mark.parametrize("mtp", BENCH_MTP, ids=lambda value: f"mtp{value}")
-@pytest.mark.parametrize("quant_type", BENCH_QUANT_TYPES)
-@pytest.mark.parametrize("schedule", BENCH_SCHEDULES)
+@pytest.mark.parametrize(
+    "schedule,quant_type",
+    [
+        pytest.param(schedule, quant_type, marks=test_backend.hy3_marks(_decode_variant(quant_type, schedule)))
+        for schedule in BENCH_SCHEDULES
+        for quant_type in BENCH_QUANT_TYPES
+    ],
+)
 @pytest.mark.parametrize("case", BENCH_CASES)
 @pytest.mark.parametrize("layout", BENCH_LAYOUTS)
 def test_attention_decode_fp8_perf(
@@ -388,10 +397,7 @@ def test_attention_decode_fp8_perf(
     layout,
     record_property,
 ):
-    variant = ("fp8_qk_" if quant_type == "qkpertoken_perhead_vperhead" else "fp8_kv_") + schedule
-    if not test_backend.supports_operator(f"hy3_attention_decode_{variant}"):
-        pytest.skip("selected Hy3 decode variant is unavailable on this device")
-
+    variant = _decode_variant(quant_type, schedule)
     hpc = hpc_baseline
     panel = make_inputs(
         OFFICIAL_CASES[case],
