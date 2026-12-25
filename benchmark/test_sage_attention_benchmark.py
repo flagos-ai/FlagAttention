@@ -15,6 +15,7 @@
 """Benchmark SageAttention on the active backend, with a reference when available."""
 
 import argparse
+import warnings
 from functools import partial
 from inspect import signature
 
@@ -105,9 +106,7 @@ def _run_flagattention(
     return output
 
 
-def _accuracy_metrics(
-    actual: torch.Tensor, expected: torch.Tensor
-) -> tuple[float, float]:
+def _accuracy_metrics(actual: torch.Tensor, expected: torch.Tensor) -> tuple[float, float]:
     actual = actual.flatten()
     expected = expected.flatten()
     if actual.numel() > MAX_ACCURACY_ELEMENTS:
@@ -126,46 +125,66 @@ def _measure(shape, args, output_dtype, baseline):
     timing = dict(warmup=args.warmup, rep=args.rep, return_mode="median")
 
     def run_current():
-        return _run_flagattention(
-            q, k, v, output_dtype=output_dtype, maxnreg=args.maxnreg, is_causal=args.is_causal
-        )
+        return _run_flagattention(q, k, v, output_dtype=output_dtype, maxnreg=args.maxnreg, is_causal=args.is_causal)
 
     base_ms = cosine = relative_l2 = None
+    extra = {}
     if baseline is not None:
+
         def run_reference():
             return baseline(q, k, v, is_causal=args.is_causal).to(output_dtype)
 
-        expected = run_reference()
-        cosine, relative_l2 = _accuracy_metrics(run_current(), expected)
-        assert cosine >= 0.99 and relative_l2 <= 0.05, (shape, cosine, relative_l2)
-        del expected
-        base_ms = test_backend.do_bench(run_reference, **timing)
+        try:
+            expected = run_reference()
+            cosine, relative_l2 = _accuracy_metrics(run_current(), expected)
+            assert cosine >= 0.99 and relative_l2 <= 0.05, (shape, cosine, relative_l2)
+            del expected
+            base_ms = test_backend.do_bench(run_reference, **timing)
+        except _ReferenceUnavailable as exc:
+            # Leave latency_base unset for this shape so the recorder can use NV data.
+            warnings.warn(f"Reference unavailable for {shape}: {exc}", RuntimeWarning, stacklevel=2)
+            extra["native_baseline_skip_reason"] = str(exc)
 
     ms = test_backend.do_bench(run_current, **timing)
-    return ms, base_ms, cosine, relative_l2
+    return ms, base_ms, cosine, relative_l2, extra
 
 
 def _run_cases(args, record_property, baseline_name, baseline):
     output_dtype = getattr(torch, args.output_dtype)
     recorder = BenchmarkRecorder(
-        record_property, op_name="sage_attention", dtype=str(output_dtype), mode="api",
-        baseline=baseline_name, phase="forward", scope="quantization_and_attention", is_causal=args.is_causal,
+        record_property,
+        op_name="sage_attention",
+        dtype=str(output_dtype),
+        mode="api",
+        baseline=baseline_name,
+        phase="forward",
+        scope="quantization_and_attention",
+        is_causal=args.is_causal,
     )
     baseline_width = max(20, len(baseline_name + " (ms)")) if baseline else 0
     for index, length in enumerate(args.seq_lens):
         shape = (args.batch_size, args.num_heads, length, args.head_dim)
-        ms, base_ms, cosine, relative_l2 = _measure(shape, args, output_dtype, baseline)
+        ms, base_ms, cosine, relative_l2, extra = _measure(shape, args, output_dtype, baseline)
         row = recorder.add(
-            shape_detail=shape, latency=ms, latency_base=base_ms, accuracy=cosine,
-            cosine_similarity=cosine, relative_l2=relative_l2,
+            shape_detail=shape,
+            latency=ms,
+            latency_base=base_ms,
+            accuracy=cosine,
+            cosine_similarity=cosine,
+            relative_l2=relative_l2,
+            **extra,
         )
         if index == 0:
-            print(f"\nSageAttention on {test_backend.get_device_name()} | B={args.batch_size} H={args.num_heads} "
-                  f"D={args.head_dim} | output={args.output_dtype} | causal={args.is_causal}")
-            print(f"{'Seq Len':>8}  {'FlagAttn (ms)':>13}" +
-                  (f"  {baseline_name + ' (ms)':>{baseline_width}}  {'Baseline / FlagAttn':>20}" if baseline else ""))
+            print(
+                f"\nSageAttention on {test_backend.get_device_name()} | B={args.batch_size} H={args.num_heads} "
+                f"D={args.head_dim} | output={args.output_dtype} | causal={args.is_causal}"
+            )
+            print(
+                f"{'Seq Len':>8}  {'FlagAttn (ms)':>13}"
+                + (f"  {baseline_name + ' (ms)':>{baseline_width}}  {'Baseline / FlagAttn':>20}" if baseline else "")
+            )
         line = f"{length:8d}  {ms:13.3f}"
-        if base_ms is not None:
+        if row["speedup"] is not None:
             line += f"  {base_ms:{baseline_width}.3f}  {row['speedup']:19.2f}x"
         print(line, flush=True)
     recorder.record()
@@ -186,14 +205,42 @@ def _load_official_fp16_cuda():
     return core.sageattn_qk_int8_pv_fp16_cuda
 
 
-@torch.inference_mode()
-def benchmark(args, record_property=None):
-    if not test_backend.is_nvidia():
-        return _run_cases(args, record_property, None, None)
+class _ReferenceUnavailable(RuntimeError):
+    """An optional vendor reference cannot serve this benchmark."""
 
+
+def _load_official_triton(args):
+    """Load the official non-causal Triton path with direct output dtype selection."""
+    if args.is_causal:
+        return None, None
+    try:
+        from sageattention.triton.attn_qk_int8_per_block import forward
+        from sageattention.triton.quant_per_block import per_block_int8 as quantize
+        from triton.compiler.errors import CompilationError
+        from triton.runtime.errors import OutOfResources
+    except (ImportError, OSError) as exc:
+        warnings.warn(f"Cannot load SageAttention Triton: {exc}", RuntimeWarning, stacklevel=2)
+        return None, None
+
+    output_dtype = getattr(torch, args.output_dtype)
+
+    def reference(q, k, v, **_):
+        # Include Q/K quantization in the same timed scope as FlagAttention.
+        try:
+            qi, qs, ki, ks = quantize(q, k)
+            return forward(qi, ki, v, qs, ks, output_dtype=output_dtype, return_lse=False)[0]
+        except (NotImplementedError, CompilationError, OutOfResources) as exc:
+            raise _ReferenceUnavailable(str(exc)) from exc
+
+    return "SageAttention Triton", reference
+
+
+def _load_official_cuda(args):
+    if not test_backend.is_available():
+        return None, None
     fp16_cuda = _load_official_fp16_cuda()
     if fp16_cuda is None:
-        return _run_cases(args, record_property, "PyTorch SDPA", F.scaled_dot_product_attention)
+        return "PyTorch SDPA", F.scaled_dot_product_attention
 
     # The automatic sageattn dispatcher selects FP8 PV on Hopper.
     reference = partial(
@@ -205,10 +252,27 @@ def benchmark(args, record_property=None):
         smooth_v=False,
         return_lse=False,
     )
-    return _run_cases(args, record_property, "Sage CUDA FP16 (fp16+fp32)", reference)
+    return "Sage CUDA FP16 (fp16+fp32)", reference
+
+
+# Loaders return (name, reference) or (None, None) for NV baseline lookup.
+_BASELINE_LOADERS = {
+    "nvidia": _load_official_cuda,
+    "thead": _load_official_triton,
+}
+
+
+@torch.inference_mode()
+def benchmark(args, record_property=None):
+    loader = _BASELINE_LOADERS.get(test_backend.runtime.device.vendor_name)
+    name, reference = loader(args) if loader is not None else (None, None)
+    return _run_cases(args, record_property, name, reference)
 
 
 @pytest.mark.sage_attention
-@pytest.mark.skipif(not test_backend.supports_operator("sage_attention"), reason=test_backend.skip_reason("sage_attention"))
+@pytest.mark.skipif(
+    not test_backend.supports_operator("sage_attention"),
+    reason=test_backend.skip_reason("sage_attention"),
+)
 def test_sage_attention_benchmark(record_property):
     benchmark(parse_args([]), record_property=record_property)

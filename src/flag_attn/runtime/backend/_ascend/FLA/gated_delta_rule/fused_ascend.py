@@ -7,13 +7,10 @@
 from __future__ import annotations
 
 import os
-from collections import OrderedDict
 
 import torch
 import triton
 import triton.language as tl
-
-from .fast_launch import fast_launch
 
 from flag_attn.FLA.index import prepare_chunk_indices
 
@@ -160,7 +157,6 @@ def launch_factor_head_tile(
     heads_per_program: int = 16,
     num_warps: int = 4,
     num_stages: int = 2,
-    buf=None,
 ):
     """Launch fixed-length coalesced factor tiles (all math/output fp32)."""
     b, t, h = g.shape
@@ -168,8 +164,7 @@ def launch_factor_head_tile(
         triton.cdiv(t, chunk_size),
         b * triton.cdiv(h, heads_per_program),
     )
-    key = ("factor_ht", h, chunk_size, heads_per_program, beta.dtype)
-    _lk(buf, key, _factor_head_tile_kernel, grid, num_warps, num_stages)(
+    _factor_head_tile_kernel[grid](
         g,
         beta,
         g_cum,
@@ -181,6 +176,8 @@ def launch_factor_head_tile(
         h,
         chunk_size,
         heads_per_program,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
 
 
@@ -384,9 +381,10 @@ def launch_fold_group_kloop(
     if K != V or K % key_tile:
         raise ValueError("fold group kernel requires equal, tile-aligned K and V")
     grid = (triton.cdiv(T, chunk_size), B * triton.cdiv(H, heads_per_program))
-    fast_launch(_fold_group_kloop_kernel, grid, num_warps, num_stages)(
+    _fold_group_kloop_kernel[grid](
         q, k, v, e1, r1, b1, be1, qe, ke, kr, vb, T, H, Hg, K, V,
         chunk_size, heads_per_program, key_tile,
+        num_warps=num_warps, num_stages=num_stages,
     )
 
 
@@ -522,45 +520,30 @@ def _fold_headfirst_strided(g, q, k, v, beta, chunk_size):
     NC = triton.cdiv(T, BT)
     BH = 16
     factor_t = triton.cdiv(T, 32) * 32
-    if _scratch_enabled():
-        buf = _fast_scratch(B, T, H, K, V, BT, q.dtype, q.device)
-        g_cum = buf["g_cum"]
-        qe, ke, kr, vb = buf["qe"], buf["ke"], buf["kr"], buf["vb"]
-        factor_shape = (B, H, factor_t)
-        if "headfirst_e1" not in buf:
-            buf["headfirst_e1"] = torch.empty(
-                factor_shape, dtype=torch.float32, device=g.device,
-            )
-            buf["headfirst_r1"] = torch.empty_like(buf["headfirst_e1"])
-            buf["headfirst_b1"] = torch.empty_like(buf["headfirst_e1"])
-            buf["headfirst_be1"] = torch.empty_like(buf["headfirst_e1"])
-        e1 = buf["headfirst_e1"]
-        r1 = buf["headfirst_r1"]
-        b1 = buf["headfirst_b1"]
-        be1 = buf["headfirst_be1"]
-    else:
-        g_cum = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
-        fold_dtype = torch.float32 if q.dtype == torch.float16 else q.dtype
-        qe = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
-        ke = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
-        kr = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
-        vb = torch.empty(B, T, H, V, dtype=fold_dtype, device=v.device)
-        # Pad each head row so factor stores from adjacent CTAs never share a
-        # partially aligned tail cache line when T is not a multiple of 32.
-        factor_shape = (B, H, factor_t)
-        e1 = torch.empty(factor_shape, dtype=torch.float32, device=g.device)
-        r1 = torch.empty_like(e1)
-        b1 = torch.empty_like(e1)
-        be1 = torch.empty_like(e1)
+    g_cum = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
+    fold_dtype = torch.float32 if q.dtype == torch.float16 else q.dtype
+    qe = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
+    ke = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
+    kr = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
+    vb = torch.empty(B, T, H, V, dtype=fold_dtype, device=v.device)
+    # Pad each head row so factor stores from adjacent CTAs never share a
+    # partially aligned tail cache line when T is not a multiple of 32.
+    factor_shape = (B, H, factor_t)
+    e1 = torch.empty(factor_shape, dtype=torch.float32, device=g.device)
+    r1 = torch.empty_like(e1)
+    b1 = torch.empty_like(e1)
+    be1 = torch.empty_like(e1)
     warps, stages = _fold_config()
-    fast_launch(_factor_headfirst_stride_kernel, (NC, B * triton.cdiv(H, BH)), warps, stages)(
+    _factor_headfirst_stride_kernel[(NC, B * triton.cdiv(H, BH))](
         g, beta, g_cum, e1, r1, b1, be1, T,
         H, BT, BH, factor_t, *g.stride(), *beta.stride(),
+        num_warps=warps, num_stages=stages,
     )
-    fast_launch(_fold_headfirst_stride_kernel, (NC, B * H), warps, stages)(
+    _fold_headfirst_stride_kernel[(NC, B * H)](
         q, k, v, e1, r1, b1, be1, qe, ke, kr, vb, T,
         H, Hg, K, V, BT, factor_t,
         *q.stride(), *k.stride(), *v.stride(),
+        num_warps=warps, num_stages=stages,
     )
     return g_cum, qe, ke, kr, vb
 
@@ -734,7 +717,6 @@ def _prep_wu_kernel(
     chunk_indices,
     T,
     H: tl.constexpr,
-    Hg: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
     BT: tl.constexpr,
@@ -760,15 +742,8 @@ def _prep_wu_kernel(
         T = eos - bos
     else:
         bos = i_b * T
-    rep = H // Hg
-    i_hg = i_h // rep
-
     o_t = i_t * BT + tl.arange(0, BT)
     base = bos * H + i_h
-    # q/k are shared inside a GQA group but the decay is per head, so the
-    # pre-folded q_e/k_e/k_r/k_s tensors are indexed per head; only ``w`` and
-    # ``u`` are per H as well.
-    base_qk = (bos * Hg + i_hg) * K
 
     p_ke = tl.make_block_ptr(
         ke + base * K, (T, K), (H * K, 1), (i_t * BT, 0), (BT, K), (1, 0)
@@ -776,8 +751,8 @@ def _prep_wu_kernel(
     p_kr = tl.make_block_ptr(
         kr + base * K, (K, T), (1, H * K), (0, i_t * BT), (K, BT), (0, 1)
     )
-    b_ke = tl.load(p_ke, boundary_check=(0, 1))
-    b_kr = tl.load(p_kr, boundary_check=(0, 1))
+    b_ke = tl.load(p_ke, boundary_check=(0, 1), padding_option="zero")
+    b_kr = tl.load(p_kr, boundary_check=(0, 1), padding_option="zero")
     b_L = tl.dot(b_ke, b_kr)
     b_L = tl.where(o_t[:, None] > o_t[None, :], b_L, 0.0)
 
@@ -795,7 +770,7 @@ def _prep_wu_kernel(
     p_qe = tl.make_block_ptr(
         qe + base * K, (T, K), (H * K, 1), (i_t * BT, 0), (BT, K), (1, 0)
     )
-    b_qe = tl.load(p_qe, boundary_check=(0, 1))
+    b_qe = tl.load(p_qe, boundary_check=(0, 1), padding_option="zero")
     b_A = tl.dot(b_qe, b_kr)
     b_A = tl.where(o_t[:, None] >= o_t[None, :], b_A, 0)
     p_A = tl.make_block_ptr(
@@ -804,31 +779,23 @@ def _prep_wu_kernel(
     b_A = b_A.to(p_A.dtype.element_ty)
     tl.store(p_A, b_A, boundary_check=(0, 1))
 
-    p_w = tl.make_block_ptr(
-        w + base * K, (T, K), (H * K, 1), (i_t * BT, 0), (BT, K), (1, 0)
-    )
-    b_w = tl.dot(b_Ai.to(b_ke.dtype), b_ke)
-    b_w = b_w.to(p_w.dtype.element_ty)
-    if not PRECOMPUTE_AFFINE:
-        tl.store(p_w, b_w, boundary_check=(0, 1))
-
+    b_w = tl.dot(b_Ai.to(b_ke.dtype), b_ke).to(b_A.dtype)
     p_vb = tl.make_block_ptr(
         vb + base * V, (T, V), (H * V, 1), (i_t * BT, 0), (BT, BV), (1, 0)
     )
-    p_u = tl.make_block_ptr(
-        u + base * V, (T, V), (H * V, 1), (i_t * BT, 0), (BT, BV), (1, 0)
-    )
-    b_vb = tl.load(p_vb, boundary_check=(0, 1))
-    b_u = tl.dot(b_Ai.to(b_vb.dtype), b_vb)
-    b_u = b_u.to(p_u.dtype.element_ty)
+    b_vb = tl.load(p_vb, boundary_check=(0, 1), padding_option="zero")
+    b_u = tl.dot(b_Ai.to(b_vb.dtype), b_vb).to(b_A.dtype)
     if not PRECOMPUTE_AFFINE:
+        p_w = tl.make_block_ptr(
+            w + base * K, (T, K), (H * K, 1), (i_t * BT, 0), (BT, K), (1, 0)
+        )
+        p_u = tl.make_block_ptr(
+            u + base * V, (T, V), (H * V, 1), (i_t * BT, 0), (BT, BV), (1, 0)
+        )
+        tl.store(p_w, b_w, boundary_check=(0, 1))
         tl.store(p_u, b_u, boundary_check=(0, 1))
-
-    if PRECOMPUTE_AFFINE:
-        # Keep A/W/U in the input dtype for these products, matching the
-        # precision they have after the GM round trip the two-pass path
-        # performs in ``affine_precompute_ascend``.
-        b_qw = tl.dot(b_A, b_w.to(b_A.dtype))
+    else:
+        b_qw = tl.dot(b_A, b_w)
         p_qe2 = tl.make_block_ptr(
             qe2 + base * K, (T, K), (H * K, 1), (i_t * BT, 0), (BT, K), (1, 0)
         )
@@ -845,7 +812,7 @@ def _prep_wu_kernel(
             tl.dot(b_A, b_u).to(p_au.dtype.element_ty),
             boundary_check=(0, 1),
         )
-        b_kr = tl.load(p_kr, boundary_check=(0, 1))
+        b_kr = tl.load(p_kr, boundary_check=(0, 1), padding_option="zero")
         cbase_v = ((i_b * NT + i_t) * H + i_h) * K * V
         p_cu = tl.make_block_ptr(
             cu + cbase_v, (K, V), (V, 1), (0, 0), (K, BV), (1, 0)
@@ -967,97 +934,6 @@ def _fwd_h_o_kernel(
         tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
 
 
-# ---------------------------------------------------------------------------
-# exact two-pass state scan
-#
-# Per chunk the delta-rule recurrence is affine *with a matrix transition*:
-#     v_new = u - w S
-#     S'    = a S + kr (u - w S) = (a I - a kr w) S + a kr u
-# so a chunk-parallel pass can precompute
-#     qe2 = qe - A w        (o = qe2 S + A u)
-#     Au  = A u             (o = qe2 S + Au)
-#     Cu  = kr u            (S' = a (S + Cu - Mw S))
-#     Mw  = kr w
-# and the sequential part then needs only two dots per chunk (S' needs one:
-# Mw S; the output needs one: qe2 S) with no u/w/A/kr loads at all.
-#
-# NOTE: the "C_c = sum_j exp(G-g_j) k_j u_j^T, prefix-combine with a_c only"
-# recurrence would *not* be exact: the -a (kr w) S term is what Mw @ S below
-# evaluates, and dropping it changes the results by O(1) per chunk.
-# ---------------------------------------------------------------------------
-
-
-@triton.jit(do_not_specialize=["T"])
-def _affine_kernel(
-    qe,
-    a_in,
-    kr,
-    w,
-    u,
-    qe2,
-    au,
-    cu,
-    mw,
-    T,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    BT: tl.constexpr,
-    NT: tl.constexpr,
-):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
-    i_b, i_h = i_bh // H, i_bh % H
-    bos = i_b * T
-    base = bos * H + i_h
-    p_A = tl.make_block_ptr(
-        a_in + base * BT, (T, BT), (H * BT, 1), (i_t * BT, 0), (BT, BT), (1, 0)
-    )
-    p_w = tl.make_block_ptr(
-        w + base * K, (T, K), (H * K, 1), (i_t * BT, 0), (BT, K), (1, 0)
-    )
-    p_u = tl.make_block_ptr(
-        u + base * V, (T, V), (H * V, 1), (i_t * BT, 0), (BT, V), (1, 0)
-    )
-    p_qe = tl.make_block_ptr(
-        qe + base * K, (T, K), (H * K, 1), (i_t * BT, 0), (BT, K), (1, 0)
-    )
-    p_kr = tl.make_block_ptr(
-        kr + base * K, (K, T), (1, H * K), (0, i_t * BT), (K, BT), (0, 1)
-    )
-    b_A = tl.load(p_A, boundary_check=(0, 1))
-    b_w = tl.load(p_w, boundary_check=(0, 1))
-    b_u = tl.load(p_u, boundary_check=(0, 1))
-    b_qe = tl.load(p_qe, boundary_check=(0, 1))
-
-    b_qw = tl.dot(b_A, b_w.to(b_A.dtype))
-    p_qe2 = tl.make_block_ptr(
-        qe2 + base * K, (T, K), (H * K, 1), (i_t * BT, 0), (BT, K), (1, 0)
-    )
-    tl.store(
-        p_qe2,
-        (b_qe.to(tl.float32) - b_qw).to(p_qe2.dtype.element_ty),
-        boundary_check=(0, 1),
-    )
-    p_au = tl.make_block_ptr(
-        au + base * V, (T, V), (H * V, 1), (i_t * BT, 0), (BT, V), (1, 0)
-    )
-    tl.store(p_au, tl.dot(b_A, b_u).to(p_au.dtype.element_ty),
-             boundary_check=(0, 1))
-
-    b_kr = tl.load(p_kr, boundary_check=(0, 1))
-    cbase_v = ((i_b * NT + i_t) * H + i_h) * K * V
-    p_cu = tl.make_block_ptr(cu + cbase_v, (K, V), (V, 1), (0, 0), (K, V), (1, 0))
-    # Decay factors can be kept in fp32 for FP16 inputs to avoid overflow and
-    # underflow in the folded operands. Match the dot operand types here; for
-    # BF16 inputs this cast is a no-op.
-    b_u_state = b_u.to(b_kr.dtype)
-    b_w_state = b_w.to(b_kr.dtype)
-    tl.store(p_cu, tl.dot(b_kr, b_u_state).to(p_cu.dtype.element_ty))
-    cbase_m = ((i_b * NT + i_t) * H + i_h) * K * K
-    p_mw = tl.make_block_ptr(mw + cbase_m, (K, K), (K, 1), (0, 0), (K, K), (1, 0))
-    tl.store(p_mw, tl.dot(b_kr, b_w_state).to(p_mw.dtype.element_ty))
-
-
 @triton.jit(do_not_specialize=["T"])
 def _fwd_h_o_unroll2_kernel(
     qe, kr, a_in, w, u, g, o, h0, ht, scale, cu_seqlens,
@@ -1148,6 +1024,8 @@ def _fwd_h_o_unroll2_kernel(
         tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
 
 
+# The affine pass precomputes qe2 = qe - A @ w, Au, Cu and Mw.
+# The scan evaluates o = qe2 @ S + Au and S_next = exp(g) * (S + Cu - Mw @ S).
 @triton.jit(do_not_specialize=["T"])
 def _fwd_h_o_2pass_kernel(
     qe2,
@@ -1321,71 +1199,15 @@ def fwd_unroll2_enabled() -> bool:
     return forced not in _OFF_VALUES if forced else True
 
 
-# The fast path is host-bound, so its per-call intermediate tensors are cached
-# (keyed by shape/dtype/device) instead of being allocated and freed every
-# call.  ``o`` and the final state are always freshly allocated (they are
-# returned to the caller); only never-returned scratch is pooled.  The cache is
-# bounded, and can be disabled with FLAG_ATTN_ASCEND_GDN_SCRATCH=0.
-_SCRATCH_LIMIT = 8
-_scratch: "OrderedDict[tuple, dict]" = OrderedDict()
-
-
 _OFF_VALUES = {"0", "false", "off", "no"}
 # v1 fold trim: only materialise k_e/k_r in the strided fold and recompute
 # qe/vb inside the affine kernel, which removes the qe/vb GM round trips.
-# Only for BF16 fixed-length Raw-prep grids (jobs >= 2048); the FP16 path still
-# uses the full 4-output fold.
 _FOLD_TRIM_ENV = "FLAG_ATTN_ASCEND_GDN_FOLD_TRIM"
 
 
 def fold_trim_enabled() -> bool:
     forced = os.environ.get(_FOLD_TRIM_ENV, "").lower()
     return forced not in _OFF_VALUES if forced else True
-
-_SCRATCH_ENABLED = (
-    os.environ.get("FLAG_ATTN_ASCEND_GDN_SCRATCH", "1") not in _OFF_VALUES
-)
-
-
-def _scratch_enabled() -> bool:
-    return _SCRATCH_ENABLED
-
-
-def _fast_scratch(B, T, H, K, V, BT, dtype, device) -> dict:
-    key = (B, T, H, K, V, BT, dtype, device.type, device.index)
-    ent = _scratch.get(key)
-    if ent is not None:
-        _scratch.move_to_end(key)
-        return ent
-    if len(_scratch) >= _SCRATCH_LIMIT:
-        # Defensive: the evicted buffers may still be referenced by kernels that
-        # are queued but not executed yet.  A sync here is cheap (only happens
-        # when a new shape is first seen) and keeps eviction safe.
-        torch.npu.synchronize()
-        _scratch.popitem(last=False)
-    fp = torch.float32
-    fold_dtype = torch.float32 if dtype == torch.float16 else dtype
-    ent = {
-        "g_cum": torch.empty(B, T, H, dtype=fp, device=device),
-        "e1": torch.empty(B, T, H, dtype=fp, device=device),
-        "r1": torch.empty(B, T, H, dtype=fp, device=device),
-        "b1": torch.empty(B, T, H, dtype=fp, device=device),
-        "be1": torch.empty(B, T, H, dtype=fp, device=device),
-        "qe": torch.empty(B, T, H, K, dtype=fold_dtype, device=device),
-        "ke": torch.empty(B, T, H, K, dtype=fold_dtype, device=device),
-        "vb": torch.empty(B, T, H, V, dtype=fold_dtype, device=device),
-        "kr": torch.empty(B, T, H, K, dtype=fold_dtype, device=device),
-        "w": torch.empty(B, T, H, K, dtype=dtype, device=device),
-        "u": torch.empty(B, T, H, V, dtype=dtype, device=device),
-        "a": torch.empty(B, T, H, BT, dtype=dtype, device=device),
-    }
-    _scratch[key] = ent
-    return ent
-
-
-def clear_scratch_cache() -> None:
-    """Drop the scratch pool (e.g. before releasing the device)."""
-    _scratch.clear()
 
 
 def _fold_config() -> tuple[int, int]:
@@ -1404,25 +1226,6 @@ def _fwd_h_o_config() -> tuple[int, int]:
     return _HO_WARPS, _HO_STAGES
 
 
-def _lk(buf, key, fn, grid, warps, stages):
-    """Opt-in cached launcher for one GDN kernel site.
-
-    ``fast_launch`` returns a callable that behaves like ``fn[grid]`` but skips
-    Triton's per-call launch preparation after the first call.  ``key`` names
-    the site inside the per-shape scratch entry (``buf["lk"]``), so a hot launch
-    costs one small dictionary lookup; without scratch the launcher falls back
-    to its module-level site cache.  Fallback to the regular launch is handled
-    by the launcher itself (hooks, disabled via env, incompatible Triton build).
-    """
-    cache = None
-    if buf is not None:
-        cache = buf.get("lk")
-        if cache is None:
-            cache = buf["lk"] = {}
-    return fast_launch(fn, grid, warps, stages, key, cache)
-
-
-
 def fold_headfirst_strided_trim(g, q, k, v, beta, chunk_size):
     """v1 fold trim: write only k_e/k_r plus the fp32 factor buffers.
 
@@ -1437,37 +1240,25 @@ def fold_headfirst_strided_trim(g, q, k, v, beta, chunk_size):
     BH = 16
     factor_t = triton.cdiv(T, 32) * 32
     factor_shape = (B, H, factor_t)
-    if _scratch_enabled():
-        buf = _fast_scratch(B, T, H, K, V, BT, q.dtype, q.device)
-        g_cum = buf["g_cum"]
-        ke, kr = buf["ke"], buf["kr"]
-        if "headfirst_e1" not in buf:
-            buf["headfirst_e1"] = torch.empty(
-                factor_shape, dtype=torch.float32, device=g.device,
-            )
-            buf["headfirst_r1"] = torch.empty_like(buf["headfirst_e1"])
-            buf["headfirst_b1"] = torch.empty_like(buf["headfirst_e1"])
-            buf["headfirst_be1"] = torch.empty_like(buf["headfirst_e1"])
-        e1 = buf["headfirst_e1"]
-        r1 = buf["headfirst_r1"]
-        b1 = buf["headfirst_b1"]
-        be1 = buf["headfirst_be1"]
-    else:
-        g_cum = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
-        ke = torch.empty(B, T, H, K, dtype=q.dtype, device=q.device)
-        kr = torch.empty_like(ke)
-        e1 = torch.empty(factor_shape, dtype=torch.float32, device=g.device)
-        r1 = torch.empty_like(e1)
-        b1 = torch.empty_like(e1)
-        be1 = torch.empty_like(e1)
+    g_cum = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
+    # FP16 cannot represent the full range of exp(-g_cum).
+    fold_dtype = torch.float32 if q.dtype == torch.float16 else q.dtype
+    ke = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
+    kr = torch.empty_like(ke)
+    e1 = torch.empty(factor_shape, dtype=torch.float32, device=g.device)
+    r1 = torch.empty_like(e1)
+    b1 = torch.empty_like(e1)
+    be1 = torch.empty_like(e1)
     warps, stages = _fold_config()
-    fast_launch(_factor_headfirst_stride_kernel, (NC, B * triton.cdiv(H, BH)), warps, stages)(
+    _factor_headfirst_stride_kernel[(NC, B * triton.cdiv(H, BH))](
         g, beta, g_cum, e1, r1, b1, be1, T,
         H, BT, BH, factor_t, *g.stride(), *beta.stride(),
+        num_warps=warps, num_stages=stages,
     )
-    fast_launch(_fold_headfirst_stride_trim_kernel, (NC, B * H), warps, stages)(
+    _fold_headfirst_stride_trim_kernel[(NC, B * H)](
         k, r1, be1, ke, kr, T,
         H, Hg, K, V, BT, factor_t, *k.stride(),
+        num_warps=warps, num_stages=stages,
     )
     ctx = (q, v, e1, b1, factor_t, H // Hg)
     return g_cum, ke, kr, ctx
@@ -1482,8 +1273,7 @@ def fold_ascend(
     cu_seqlens: torch.LongTensor | None,
     chunk_size: int,
     head_first_strided: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-           torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return ``(g_cum, q_e, k_e, k_r, v_beta)``.
 
     Fixed-length inputs choose between the stride-aware fold, the one-launch
@@ -1506,18 +1296,12 @@ def fold_ascend(
         )
     ):
         return _fold_headfirst_strided(g, q, k, v, beta, BT)
-    buf = None
-    if _scratch_enabled():
-        buf = _fast_scratch(B, T, H, K, V, BT, k.dtype, k.device)
-        g_cum = buf["g_cum"]
-        qe, ke, kr, vb = buf["qe"], buf["ke"], buf["kr"], buf["vb"]
-    else:
-        g_cum = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
-        fold_dtype = torch.float32 if q.dtype == torch.float16 else q.dtype
-        qe = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
-        ke = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
-        kr = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
-        vb = torch.empty(B, T, H, V, dtype=fold_dtype, device=v.device)
+    g_cum = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
+    fold_dtype = torch.float32 if q.dtype == torch.float16 else q.dtype
+    qe = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
+    ke = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
+    kr = torch.empty(B, T, H, K, dtype=fold_dtype, device=q.device)
+    vb = torch.empty(B, T, H, V, dtype=fold_dtype, device=v.device)
     warps, stages = _fold_config()
     if (
         q.dtype != torch.float16
@@ -1528,20 +1312,17 @@ def fold_ascend(
         # Small/short workload: one launch (serialized 2D gathers are cheap when
         # the grid is small and the sequence is short).
         BK = 64 if K % 64 == 0 else K
-        key = ("gather", T, H, Hg, K, V, BT, BK, is_varlen, qe.dtype)
         grid = (NC, H if is_varlen else B * H, K // BK)
-        _lk(buf, key, _fold_gather_kernel, grid, warps, stages)(
+        _fold_gather_kernel[grid](
             q, k, v, g, beta, g_cum, qe, ke, kr, vb,
             cu_seqlens, chunk_indices, T, H, Hg, K, V, BT, BK, is_varlen,
+            num_warps=warps, num_stages=stages,
         )
         return g_cum, qe, ke, kr, vb
-    if _scratch_enabled():
-        e1, r1, b1, be1 = buf["e1"], buf["r1"], buf["b1"], buf["be1"]
-    else:
-        e1 = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
-        r1 = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
-        b1 = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
-        be1 = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
+    e1 = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
+    r1 = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
+    b1 = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
+    be1 = torch.empty(B, T, H, dtype=torch.float32, device=g.device)
     nchunk = _fold_nchunk(NC, is_varlen)
     use_head_tiled_factor = (
         _FACTOR_HEAD_TILE_ENABLED
@@ -1565,14 +1346,13 @@ def fold_ascend(
             heads_per_program=16,
             num_warps=warps,
             num_stages=stages,
-            buf=buf,
         )
     else:
-        key = ("factor", T, H, BT, is_varlen, nchunk, beta.dtype)
         grid = (NC // nchunk, H if is_varlen else B * H)
-        _lk(buf, key, _factor_kernel, grid, warps, stages)(
+        _factor_kernel[grid](
             g, beta, g_cum, e1, r1, b1, be1,
             cu_seqlens, chunk_indices, T, H, BT, is_varlen, nchunk,
+            num_warps=warps, num_stages=stages,
         )
     rep = H // Hg
     use_group_kloop = (
@@ -1597,11 +1377,11 @@ def fold_ascend(
             num_stages=stages,
         )
     else:
-        key = ("fold", T, H, Hg, K, V, BT, is_varlen, nchunk, qe.dtype)
         grid = (NC // nchunk, H if is_varlen else B * H)
-        _lk(buf, key, _fold_kernel, grid, warps, stages)(
+        _fold_kernel[grid](
             q, k, v, e1, r1, b1, be1, qe, ke, kr, vb,
             cu_seqlens, chunk_indices, T, H, Hg, K, V, BT, is_varlen, nchunk,
+            num_warps=warps, num_stages=stages,
         )
     return g_cum, qe, ke, kr, vb
 
@@ -1624,25 +1404,17 @@ def prep_w_u_ascend(
     is_varlen = cu_seqlens is not None
     chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if is_varlen else None
     NC = triton.cdiv(T, BT) if not is_varlen else len(chunk_indices)
-    buf = None
-    if _scratch_enabled():
-        buf = _fast_scratch(B, T, H, K, V, BT, output_dtype, ke.device)
-        w, u, a_masked = buf["w"], buf["u"], buf["a"]
-    else:
-        w = torch.empty(B, T, H, K, dtype=output_dtype, device=ke.device)
-        u = torch.empty(B, T, H, V, dtype=output_dtype, device=vb.device)
-        a_masked = torch.empty(B, T, H, BT, dtype=output_dtype, device=ke.device)
+    w = torch.empty(B, T, H, K, dtype=output_dtype, device=ke.device)
+    u = torch.empty(B, T, H, V, dtype=output_dtype, device=vb.device)
+    a_masked = torch.empty(B, T, H, BT, dtype=output_dtype, device=ke.device)
     warps, stages = _prep_wu_config()
-    key = (
-        "prep", T, H, H, K, V, BT, BV, max(1, BT.bit_length() - 2),
-        is_varlen, False, qe.dtype,
-    )
     grid = (NC, H if is_varlen else B * H)
-    _lk(buf, key, _prep_wu_kernel, grid, warps, stages)(
+    _prep_wu_kernel[grid](
         qe, ke, kr, vb, w, u, a_masked,
-        cu_seqlens, chunk_indices, T, H, H, K, V, BT, BV,
+        cu_seqlens, chunk_indices, T, H, K, V, BT, BV,
         max(1, BT.bit_length() - 2), is_varlen, False,
-        w, u, w, u, NC,
+        None, None, None, None, NC,
+        num_warps=warps, num_stages=stages,
     )
     return w, u, a_masked
 
@@ -1661,27 +1433,17 @@ def prep_affine_ascend(
     BT = int(chunk_size)
     NT = triton.cdiv(T, BT)
     output_dtype = output_dtype or ke.dtype
-    buf = None
-    if _scratch_enabled():
-        buf = _fast_scratch(B, T, H, K, V, BT, output_dtype, ke.device)
-        w, u, a_masked = buf["w"], buf["u"], buf["a"]
-    else:
-        w = torch.empty(B, T, H, K, dtype=output_dtype, device=ke.device)
-        u = torch.empty(B, T, H, V, dtype=output_dtype, device=vb.device)
-        a_masked = torch.empty(B, T, H, BT, dtype=output_dtype, device=ke.device)
+    a_masked = torch.empty(B, T, H, BT, dtype=output_dtype, device=ke.device)
     qe2 = qe.new_empty(B, T, H, K)
     au = torch.empty(B, T, H, V, dtype=output_dtype, device=vb.device)
     cu = qe.new_empty(B, NT, H, K, V)
     mw = qe.new_empty(B, NT, H, K, K)
     BV = min(V, 128)
-    key = (
-        "prep_affine", T, H, H, K, V, BT, BV, max(1, BT.bit_length() - 2),
-        False, True, NT, qe.dtype,
-    )
-    _lk(buf, key, _prep_wu_kernel, (NT, B * H), _PREP_WARPS, _PREP_STAGES)(
-        qe, ke, kr, vb, w, u, a_masked, None, None,
-        T, H, H, K, V, BT, BV, max(1, BT.bit_length() - 2), False,
+    _prep_wu_kernel[(NT, B * H)](
+        qe, ke, kr, vb, None, None, a_masked, None, None,
+        T, H, K, V, BT, BV, max(1, BT.bit_length() - 2), False,
         True, qe2, au, cu, mw, NT,
+        num_warps=_PREP_WARPS, num_stages=_PREP_STAGES,
     )
     return qe2, au, cu, mw, a_masked
 
@@ -1714,8 +1476,6 @@ def fwd_h_o_ascend(
         u.new_empty(N, H, K, V, dtype=torch.float32) if output_final_state else None
     )
     warps, stages = _fwd_h_o_config()
-    buf = (_fast_scratch(B, T, H, K, V, BT, u.dtype, u.device)
-           if _scratch_enabled() else None)
     NT = triton.cdiv(T, BT)
     unroll2 = (
         fwd_unroll2_enabled()
@@ -1729,67 +1489,29 @@ def fwd_h_o_ascend(
         and V <= 128
     )
     if unroll2:
-        key = (
-            "fwd_h_o_u2", T, H, Hg, K, V, BT, BV, NT,
-            g is not None, initial_state is not None,
-            final_state is not None, u.dtype,
-        )
         grid = (triton.cdiv(V, BV), N * H)
-        _lk(buf, key, _fwd_h_o_unroll2_kernel, grid,
-            num_warps or warps, num_stages or stages)(
+        _fwd_h_o_unroll2_kernel[grid](
             qe, kr, a_in, w, u, g, o, initial_state, final_state, scale,
             cu_seqlens, T, H, Hg, K, V, BT, BV,
             g is not None,
             initial_state is not None,
             final_state is not None,
             NT,
+            num_warps=num_warps or warps,
+            num_stages=num_stages or stages,
         )
         return o, final_state
-    key = (
-        "fwd_h_o", T, H, Hg, K, V, BT, BV, g is not None,
-        initial_state is not None, final_state is not None,
-        cu_seqlens is not None, u.dtype,
-    )
     grid = (triton.cdiv(V, BV), N * H)
-    _lk(buf, key, _fwd_h_o_kernel, grid,
-        num_warps or warps, num_stages or stages)(
+    _fwd_h_o_kernel[grid](
         qe, kr, a_in, w, u, g, o, initial_state, final_state, scale,
         cu_seqlens, T, H, Hg, K, V, BT, BV,
         g is not None,
         initial_state is not None,
         final_state is not None,
         cu_seqlens is not None,
+        num_warps=num_warps or warps, num_stages=num_stages or stages,
     )
     return o, final_state
-
-
-def affine_precompute_ascend(
-    qe: torch.Tensor,
-    a_in: torch.Tensor,
-    kr: torch.Tensor,
-    w: torch.Tensor,
-    u: torch.Tensor,
-    chunk_size: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Two-pass scan pass 1: chunk-parallel ``(qe2, Au, Cu, Mw)`` buffers."""
-    B, T, H, K = qe.shape
-    V = u.shape[-1]
-    BT = int(chunk_size)
-    NT = triton.cdiv(T, BT)
-    # Not the default path: allocate fresh (these buffers are large: Cu/Mw are
-    # K x V / K x K per chunk, so they are not pooled in the scratch cache).
-    qe2 = qe.new_empty(B, T, H, K)
-    au = u.new_empty(B, T, H, V)
-    cu = qe.new_empty(B, NT, H, K, V)
-    mw = qe.new_empty(B, NT, H, K, K)
-    warps, stages = _prep_wu_config()
-    buf = (_fast_scratch(B, T, H, K, V, BT, qe.dtype, qe.device)
-           if _scratch_enabled() else None)
-    _lk(buf, ("affine", T, H, K, V, BT, NT, qe.dtype), _affine_kernel, (NT, B * H), warps, stages)(
-        qe, a_in, kr, w, u, qe2, au, cu, mw,
-        T, H, K, V, BT, NT,
-    )
-    return qe2, au, cu, mw
 
 
 def fwd_h_o_2pass_ascend(
@@ -1830,18 +1552,12 @@ def fwd_h_o_2pass_ascend(
         else None
     )
     warps, stages = _fwd_h_o_config()
-    buf = (_fast_scratch(B, T, H, K, V, BT, au.dtype, au.device)
-           if _scratch_enabled() else None)
-    key = (
-        "fwd_h_o_2pass", T, H, K, V, BT, BV, NT,
-        initial_state is not None, final_state is not None, au.dtype,
-    )
-    _lk(buf, key, _fwd_h_o_2pass_kernel, (triton.cdiv(V, BV), B * H),
-        warps, stages)(
+    _fwd_h_o_2pass_kernel[(triton.cdiv(V, BV), B * H)](
         qe2, au, cu, mw, g, o, initial_state, final_state, scale,
         T, H, K, V, BT, BV, NT,
         initial_state is not None,
         final_state is not None,
+        num_warps=warps, num_stages=stages,
     )
     return o, final_state
 
@@ -1851,7 +1567,5 @@ __all__ = [
     "prep_w_u_ascend",
     "prep_affine_ascend",
     "fwd_h_o_ascend",
-    "affine_precompute_ascend",
     "fwd_h_o_2pass_ascend",
-    "clear_scratch_cache",
 ]

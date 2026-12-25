@@ -124,6 +124,19 @@ def get_preset(
     }
 
 
+def get_triton_preset(
+    query_rows: int, kv_capacity: int, *, is_local: bool,
+) -> tuple[int, int, int]:
+    """Return (query tile, KV tile, warps) for single-split SM90 launches."""
+    if query_rows > 8192:
+        return 32, 64 if is_local else 128, 4
+    if kv_capacity <= 128:
+        return 32, 64 if kv_capacity <= 64 else 128, 4
+    # Use smaller query tiles on sparse grids. Eight warps can process 256
+    # KV positions per iteration without splitting the KV reduction.
+    return 16 if query_rows <= 2048 else 32, 256, 8
+
+
 def get_tle_preset(
     max_seqlen_q: int,
     *,
@@ -137,8 +150,7 @@ def get_tle_preset(
 
     The TLE macro kernel masks query rows internally, so short decode and
     prefill workloads can use the same 64-row WGMMA tile as larger workloads.
-    Triton keeps using :func:`get_preset` and its smaller tiles where those are
-    faster.
+    The portable kernel uses a separate launch preset.
     """
     cfg = get_preset(
         max_seqlen_q,

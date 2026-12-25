@@ -10,8 +10,6 @@ import os
 
 import torch
 import triton
-
-from .fast_launch import fast_launch
 import triton.language as tl
 
 from flag_attn.FLA.index import prepare_chunk_indices, prepare_chunk_offsets
@@ -192,10 +190,7 @@ def chunk_gated_delta_rule_fwd_h_ascend(
     BV = min(V, int(bv) if bv else _default_bv(V))
 
     grid = (triton.cdiv(V, BV), N * H)
-    fast_launch(
-        _fwd_h_kernel, grid, num_warps or _default_warps(),
-        num_stages or _default_stages(),
-    )(
+    _fwd_h_kernel[grid](
         k=k,
         v=u,
         w=w,
@@ -218,7 +213,8 @@ def chunk_gated_delta_rule_fwd_h_ascend(
         STORE_FINAL_STATE=final_state is not None,
         SAVE_NEW_VALUE=save_new_value,
         IS_VARLEN=cu_seqlens is not None,
-
+        num_warps=num_warps or _default_warps(),
+        num_stages=num_stages or _default_stages(),
     )
     return h, v_new, final_state
 

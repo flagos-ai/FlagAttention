@@ -9,17 +9,22 @@ from pathlib import Path
 import torch
 import triton
 import triton.language as tl
-import triton.experimental.tle as tle
-import triton.experimental.tle.language.raw as tle_raw
+from triton.experimental.tle import dsa
+from triton.experimental.tle.language.raw import call as raw_call
 from triton.experimental.tle.raw import dialect
 
 
-_CPP = str(Path(__file__).resolve().with_name("raw_inverse_outer_dual.cpp"))
+_CPP = Path(__file__).resolve().with_name("raw_inverse_outer_dual.cpp")
+if not _CPP.is_file():
+    raise ImportError(f"Missing TLE-Raw source: {_CPP}")
 
 
-@dialect(name="cann", file=_CPP,
-         extern_func_name="raw_inverse32_outer_dual",
-         pipeline={"core": "vector", "pipe": "PIPE_V"})
+@dialect(
+    name="cann",
+    file=str(_CPP),
+    extern_func_name="raw_inverse32_outer_dual",
+    pipeline={"core": "vector", "pipe": "PIPE_V"},
+)
 def _raw_inverse32_outer_dual(*args, **kwargs):
     ...
 
@@ -37,31 +42,34 @@ def _dual_inverse_tile(L, job, BT: tl.constexpr):
     offsets = (tl.arange(0, 32).to(tl.uint32) * 128)[None, :]
 
     # One explicit arena: lower A/D @ rows 0/32, identity A/D @ 64/96,
-    # offsets @ 128, packed output @ 129, work A/D @ 195/300.
-    arena = tle.dsa.alloc([405, 32], dtype=tl.uint32,
-                          mem_addr_space=tle.dsa.ascend.UB)
-    lower_a_view = tle.dsa.subview(arena, [0, 0], [32, 32], [1, 1])
-    lower_d_view = tle.dsa.subview(arena, [32, 0], [32, 32], [1, 1])
-    identity_a_view = tle.dsa.subview(arena, [64, 0], [32, 32], [1, 1])
-    identity_d_view = tle.dsa.subview(arena, [96, 0], [32, 32], [1, 1])
-    offsets_view = tle.dsa.subview(arena, [128, 0], [1, 32], [1, 1])
-    inverse_view = tle.dsa.subview(arena, [129, 0], [66, 32], [1, 1])
-    tle.dsa.to_buffer(tl.cast(lower_a, tl.uint32, bitcast=True),
-                      tle.dsa.ascend.UB, bind_buffer=lower_a_view)
-    tle.dsa.to_buffer(tl.cast(lower_d, tl.uint32, bitcast=True),
-                      tle.dsa.ascend.UB, bind_buffer=lower_d_view)
+    # offsets @ 128, packed output @ 129, work A/D @ 195/230.
+    arena = dsa.alloc([265, 32], dtype=tl.uint32, mem_addr_space=dsa.ascend.UB)
+    lower_a_view = dsa.subview(arena, [0, 0], [32, 32], [1, 1])
+    lower_d_view = dsa.subview(arena, [32, 0], [32, 32], [1, 1])
+    identity_a_view = dsa.subview(arena, [64, 0], [32, 32], [1, 1])
+    identity_d_view = dsa.subview(arena, [96, 0], [32, 32], [1, 1])
+    offsets_view = dsa.subview(arena, [128, 0], [1, 32], [1, 1])
+    inverse_view = dsa.subview(arena, [129, 0], [66, 32], [1, 1])
+    dsa.to_buffer(
+        tl.cast(lower_a, tl.uint32, bitcast=True), dsa.ascend.UB, bind_buffer=lower_a_view
+    )
+    dsa.to_buffer(
+        tl.cast(lower_d, tl.uint32, bitcast=True), dsa.ascend.UB, bind_buffer=lower_d_view
+    )
     eye_bits = tl.cast(eye, tl.uint32, bitcast=True)
-    tle.dsa.to_buffer(eye_bits, tle.dsa.ascend.UB, bind_buffer=identity_a_view)
-    tle.dsa.to_buffer(eye_bits, tle.dsa.ascend.UB, bind_buffer=identity_d_view)
-    tle.dsa.to_buffer(offsets, tle.dsa.ascend.UB, bind_buffer=offsets_view)
-    result = tle_raw.call(
+    dsa.to_buffer(eye_bits, dsa.ascend.UB, bind_buffer=identity_a_view)
+    dsa.to_buffer(eye_bits, dsa.ascend.UB, bind_buffer=identity_d_view)
+    dsa.to_buffer(offsets, dsa.ascend.UB, bind_buffer=offsets_view)
+    result = raw_call(
         _raw_inverse32_outer_dual,
-        [tle.dsa.to_tensor(lower_a_view, writable=False),
-         tle.dsa.to_tensor(lower_d_view, writable=False),
-         tle.dsa.to_tensor(identity_a_view, writable=False),
-         tle.dsa.to_tensor(identity_d_view, writable=False),
-         tle.dsa.to_tensor(offsets_view, writable=False),
-         tle.dsa.to_tensor(inverse_view, writable=True)],
+        [
+            dsa.to_tensor(lower_a_view, writable=False),
+            dsa.to_tensor(lower_d_view, writable=False),
+            dsa.to_tensor(identity_a_view, writable=False),
+            dsa.to_tensor(identity_d_view, writable=False),
+            dsa.to_tensor(offsets_view, writable=False),
+            dsa.to_tensor(inverse_view, writable=True),
+        ],
         output_indices=[5],
     )
     return tl.reshape(tl.cast(result, tl.float32, bitcast=True), (2, 33, 32))

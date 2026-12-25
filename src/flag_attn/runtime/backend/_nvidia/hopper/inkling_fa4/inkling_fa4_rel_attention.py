@@ -12,27 +12,34 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hopper paged relative attention using TLE shared memory and WGMMA.
+"""Hopper launches for the portable Triton and specialized TLE kernels.
 
 Imported lazily by the NVIDIA dispatcher after device and shape checks.
 """
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Optional
 
 import torch
 import triton
-import triton.experimental.tle.language as tle
 import triton.language as tl
 
 from flag_attn.inkling_fa4.inkling_fa4_rel_attention import (
     _combine_split2_rows_kv_kernel,
     _combine_split_kv_kernel,
+    _fa4_rel_attn_paged_kernel,
     _validate_inputs,
 )
 
 from . import launch_configs
+
+try:
+    import triton.experimental.tle.language as tle
+except ImportError:
+    # The plain Triton kernel also runs on installations without FlagTree.
+    tle = None
 
 
 def _tle_alloc_fn(size: int, align: int, stream: Optional[int]):
@@ -43,11 +50,12 @@ def _tle_alloc_fn(size: int, align: int, stream: Optional[int]):
 
 
 @torch.no_grad()
-def inkling_fa4_rel_attention_tle(
+def inkling_fa4_rel_attention_hopper(
     q: torch.Tensor,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
     *,
+    use_tle: bool,
     block_table: torch.Tensor,
     cache_seqlens: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
@@ -116,9 +124,7 @@ def inkling_fa4_rel_attention_tle(
     block_size = key_cache.shape[1]
     if block_size != 16 or head_dim_q != 128 or head_dim_v != 128:
         raise NotImplementedError(
-            "experimental Hopper N64 macro path currently requires "
-            "block_size=16 and Q/K/V head_dim=128; use the Triton path "
-            "for other shapes"
+            "Hopper launches require block_size=16 and Q/K/V head_dim=128"
         )
     if out is None:
         out = torch.empty(
@@ -134,22 +140,30 @@ def inkling_fa4_rel_attention_tle(
     if max_seqlen_q == 0:
         raise ValueError("max_seqlen_q must be positive for non-empty q")
 
-    # gpu.alloc uses Triton's runtime scratch allocator. Installing the same
-    # allocator used by the FlagTree Hopper tutorials is required before the
-    # first explicit TLE SMEM kernel launch.
-    triton.set_allocator(_tle_alloc_fn)
-
     q_heads_per_kv_head = num_heads // num_kv_heads
-    # Use the page-table capacity as a synchronization-free upper bound for KV
-    # work.  Reading cache_seqlens.max().item() here would serialize every
-    # serving invocation with the CPU.
-    max_seqlen_k_bound = block_table.shape[1] * block_size
+    if not use_tle:
+        block_q, block_k, warps = launch_configs.get_triton_preset(
+            q.shape[0] * num_heads, block_table.shape[1] * block_size, is_local=is_local,
+        )
+        grid = (triton.cdiv(max_seqlen_q * q_heads_per_kv_head, block_q), batch_size * num_kv_heads, 1)
+        _hopper_fa4_rel_attn_paged_kernel[grid](
+            q, key_cache, value_cache, rel_logits, out, block_table, cache_seqlens, cu_seqlens_q,
+            *out.stride(), *block_table.stride(), softmax_scale,
+            num_heads, num_kv_heads, rel_extent, block_q, block_k, resolved_causal, is_local,
+            window_left or 0, window_right or 0,
+            num_warps=warps, num_stages=2,
+        )
+        return out
+
+    # Explicit TLE shared memory needs a runtime scratch allocator.
+    triton.set_allocator(_tle_alloc_fn)
     cfg = launch_configs.get_tle_preset(
         max_seqlen_q,
-        max_seqlen_k=max_seqlen_k_bound,
+        max_seqlen_k=block_table.shape[1] * block_size,
         head_dim_q=head_dim_q,
         head_dim_v=head_dim_v,
         q_heads_per_kv_head=q_heads_per_kv_head,
+        arch="sm90",
     )
     block_q = cfg["BLOCK_Q"]
     pack_gqa = q_heads_per_kv_head > 1
@@ -187,23 +201,11 @@ def inkling_fa4_rel_attention_tle(
         block_table,
         cache_seqlens,
         cu_seqlens_q,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        key_cache.stride(0),
-        key_cache.stride(1),
-        key_cache.stride(2),
-        key_cache.stride(3),
-        value_cache.stride(0),
-        value_cache.stride(1),
-        value_cache.stride(2),
-        value_cache.stride(3),
-        rel_logits.stride(0),
-        rel_logits.stride(1),
-        rel_logits.stride(2),
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
+        *q.stride(),
+        *key_cache.stride(),
+        *value_cache.stride(),
+        *rel_logits.stride(),
+        *out.stride(),
         partial_out.stride(0),
         partial_out.stride(1) if split_kv else 0,
         partial_out.stride(2) if split_kv else 0,
@@ -211,8 +213,7 @@ def inkling_fa4_rel_attention_tle(
         partial_max.stride(0) if split_kv else 0,
         partial_max.stride(1) if split_kv else 0,
         partial_max.stride(2) if split_kv else 0,
-        block_table.stride(0),
-        block_table.stride(1),
+        *block_table.stride(),
         softmax_scale,
         NUM_HEADS=num_heads,
         NUM_KV_HEADS=num_kv_heads,
@@ -233,11 +234,9 @@ def inkling_fa4_rel_attention_tle(
         LOCAL=is_local,
         WINDOW_LEFT=0 if window_left is None else window_left,
         WINDOW_RIGHT=0 if window_right is None else window_right,
-        TLE_NUM_STAGES=cfg["num_stages"],
-        # warp_specialize creates one four-warp producer partition and one
-        # four-warp consumer partition from this four-warp default launch.
-        num_warps=4,
+        num_warps=cfg["num_warps"],
         num_stages=cfg["num_stages"],
+        TLE_NUM_STAGES=cfg["num_stages"],
     )
     if split_kv:
         total_output_rows = q.shape[0] * num_heads
@@ -291,6 +290,11 @@ def inkling_fa4_rel_attention_tle(
                 num_warps=4,
             )
     return out
+
+
+# Preserve the original direct Hopper entry point.
+inkling_fa4_rel_attention_tle = partial(inkling_fa4_rel_attention_hopper, use_tle=True)
+
 
 @triton.jit
 def _v3_slot_phase(macro_iter, num_slots: tl.constexpr):
@@ -1237,3 +1241,30 @@ def _fa4_rel_attn_paged_tle_kernel(
         )
         tl.store(out_ptrs, output, mask=q_valid[:, None] & d_v_valid[None, :])
 
+
+@triton.jit
+def _hopper_fa4_rel_attn_paged_kernel(
+    Q, K, V, Rel, Out, Table, Lengths, CuQ,
+    stride_ot, stride_oh, stride_od, stride_tb, stride_tp, scale,
+    H: tl.constexpr, HKV: tl.constexpr, EXTENT: tl.constexpr,
+    BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr,
+    CAUSAL: tl.constexpr, LOCAL: tl.constexpr, LEFT: tl.constexpr, RIGHT: tl.constexpr,
+):
+    # SM90 dispatch guarantees contiguous Q/K/V with head dimension 128 and
+    # 16-token pages. Keep the output and page-table strides dynamic.
+    # The three partial results and their strides are unused for a single split.
+    _fa4_rel_attn_paged_kernel(
+        Q, K, V, Rel, Out, Out, Out, Out, Table, Lengths, CuQ,
+        H * 128, 128, 1,
+        16 * HKV * 128, HKV * 128, 128, 1,
+        16 * HKV * 128, HKV * 128, 128, 1,
+        H * EXTENT, EXTENT, 1,
+        stride_ot, stride_oh, stride_od,
+        0, 0, 0, 0, 0, 0, 0, stride_tb, stride_tp, scale,
+        NUM_HEADS=H, NUM_KV_HEADS=HKV, SCHEDULER_HEADS=HKV,
+        Q_HEADS_PER_KV_HEAD=H // HKV, PACK_GQA=H != HKV,
+        NUM_SPLITS=1, SPLIT_KV=False,
+        HEAD_DIM_Q=128, HEAD_DIM_V=128, BLOCK_D_Q=128, BLOCK_D_V=128,
+        REL_EXTENT=EXTENT, BLOCK_SIZE=16, BLOCK_Q=BLOCK_Q, BLOCK_K=BLOCK_K,
+        CAUSAL=CAUSAL, LOCAL=LOCAL, WINDOW_LEFT=LEFT, WINDOW_RIGHT=RIGHT,
+    )

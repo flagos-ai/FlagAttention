@@ -138,18 +138,17 @@ pip install -e ".[triton,test]"
 pip install -e ".[test]"
 ```
 
-当前包初始化过程会加载 YAML 调优配置和 PyTorch 参考实现，因此目前所有安装方式都还需要 PyYAML 和 pytest；可编辑安装的 `test` extra 会安装这两个依赖。仅当某个算子明确要求尚未发布的功能（例如匹配版本的 TLE）时，才建议使用 Triton nightly。
+`PyYAML` 已在包依赖中声明，用于读取 YAML 调优配置（未安装时会自动降级为空配置）；`flag_attn.testing` 采用懒加载，仅在运行测试时才需要通过 `[test]` extra 安装 `pytest`。仅当某个算子明确要求尚未发布的功能（例如匹配版本的 TLE）时，才建议使用 Triton nightly。
 
 构建 wheel 或源码发行包：
 
 ```sh
 pip install -U build setuptools setuptools-scm
 python -m build --no-isolation
-pip install PyYAML pytest
 pip install dist/flag_attn-*.whl
 ```
 
-项目没有 `setup.py`，构建使用 PEP 517 和 setuptools-scm。Debian/RPM 运行时说明见 [`packaging/INSTALL.md`](./packaging/INSTALL.md)。当前发行包的依赖声明与安装说明不一定会同时提供 PyYAML 和 pytest，请确保运行 `import flag_attn` 的 Python 环境中已安装这两个包。
+项目没有 `setup.py`，构建使用 PEP 517 和 setuptools-scm。Debian/RPM 运行时说明见 [`packaging/INSTALL.md`](./packaging/INSTALL.md)。当前发行包的依赖声明已包含 `PyYAML`，无需再为普通导入安装 `pytest`。
 
 ## 快速开始
 
@@ -373,6 +372,8 @@ pytest -m "sage_attention" --record json --output accuracy_sage_attention.json -
 `OP_NAME` 是 pytest marker。算子清单中的 `chunk_gated_delta_rule_fwd` 和 `chunk_kda_enflame` 与原有的短名称 marker 都可使用。没有匹配测试的 marker 会得到 `NotRun` 精度、`Skipped` 性能，且没有加速比数据。
 
 ## 性能测试
+
+各硬件平台的算子性能数据见仓库根目录的[`FlagAttention-performance.md`](./FlagAttention-performance.md)（英文）。
 
 已有的 benchmark 入口会随算子登记在 [`conf/operators.yaml`](./conf/operators.yaml) 中，并非每个清单项都有 benchmark。可以通过统一调度器运行，也可以按文件类型直接执行：
 

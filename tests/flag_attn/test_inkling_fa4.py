@@ -232,6 +232,10 @@ def test_dispatched_kernel(operator):
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
         run_case(operator, [(1, 65)], 4, 2, 23, None)
     kernels = {event.name for event in profile.events()}
-    specialized = operator.keywords["backend"] != "triton" and tle_available()[0]
-    expected = "_v3_fa4_rel_attn_paged_ws_kernel" if specialized else "_fa4_rel_attn_paged_kernel"
+    if operator.keywords["backend"] == "tle":
+        expected = "_v3_fa4_rel_attn_paged_ws_kernel"
+    elif test_backend.cuda_capability() == (9, 0):
+        expected = "_hopper_fa4_rel_attn_paged_kernel"
+    else:
+        expected = "_fa4_rel_attn_paged_kernel"
     assert any(expected in name for name in kernels), kernels

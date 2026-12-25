@@ -14,6 +14,7 @@
 
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -163,6 +164,52 @@ def test_causal_matches_dequantized_reference(
 
     torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(actual_lse, expected_lse, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.sage_attention
+@pytest.mark.skipif(test_backend.device != "npu", reason="Ascend paired attention")
+@pytest.mark.parametrize("output_dtype", [torch.float16, torch.bfloat16])
+def test_ascend_paired_softmax(output_dtype):
+    torch.manual_seed(42)
+    q = torch.randn((1, 8, 1024, 128), device=test_backend.device, dtype=torch.float16)
+    k = torch.randn((1, 4, 2048, 128), device=q.device, dtype=q.dtype)
+    v = torch.randn_like(k)
+
+    # Two KV panels per head. Exercise cancellation, FP16 limits and ordinary GQA.
+    q[:, :6] = 0.125
+    k[:, 0, :1024], k[:, 0, 1024:] = 0.00039, 0.00031113
+    v[:, 0, :1024], v[:, 0, 1024:] = 64.0, -64.0
+    k[:, 1] = 0.000424
+    k[:, 2] = -0.48974609375
+    k[:, 2, 0] = 0.0
+    v[:, 1:3] = torch.finfo(v.dtype).max
+    v[:, 1:3, :, 1::2] = -torch.finfo(v.dtype).max
+
+    qi, qs, ki, ks = per_block_int8(q, k)
+    out, lse = sage_attention(qi, ki, v, qs, ks, output_dtype=output_dtype, return_lse=True)
+    expected, expected_lse = _reference(qi, ki, v, qs, ks, "HND")
+    torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse, expected_lse, atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.sage_attention
+@pytest.mark.skipif(test_backend.device != "npu", reason="Ascend strided fallback")
+def test_ascend_strided_inputs():
+    def strided(x):
+        storage = x.new_zeros((*x.shape[:-1], 2 * x.shape[-1]))
+        storage[..., ::2] = x
+        return storage[..., ::2]
+
+    torch.manual_seed(42)
+    q = torch.randn((1, 2, 256, 64), device=test_backend.device, dtype=torch.float16)
+    k = torch.randn((1, 1, 128, 64), device=q.device, dtype=q.dtype)
+    v = torch.randn_like(k)
+    qi, qs, ki, ks = per_block_int8(q, k)
+    inputs = (qi, ki, v, qs, ks)
+    out, lse = sage_attention(*(strided(x) for x in inputs), return_lse=True)
+    expected, expected_lse = _reference(*inputs, "HND")
+    torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse, expected_lse, atol=2e-4, rtol=2e-4)
 
 
 @pytest.mark.sage_attention
@@ -349,7 +396,7 @@ def test_benchmark_times_quantization_and_attention(monkeypatch, capsys, is_caus
 
     monkeypatch.setattr(bench, "per_block_int8", quantize)
     monkeypatch.setattr(bench, "sage_attention", attention)
-    monkeypatch.setattr(test_backend, "is_nvidia", lambda: True)
+    monkeypatch.setattr(test_backend.runtime, "device", SimpleNamespace(vendor_name="nvidia"))
     monkeypatch.setattr(bench, "_load_official_fp16_cuda", lambda: baseline)
     monkeypatch.setattr(bench.test_backend, "do_bench", timer)
     monkeypatch.delenv("FLAG_ATTN_BENCHMARK_LOG_PATH", raising=False)
@@ -370,7 +417,7 @@ def test_benchmark_times_quantization_and_attention(monkeypatch, capsys, is_caus
 
 @pytest.mark.sage_attention
 def test_benchmark_falls_back_to_sdpa_without_fp16_cuda(monkeypatch):
-    monkeypatch.setattr(test_backend, "is_nvidia", lambda: True)
+    monkeypatch.setattr(test_backend.runtime, "device", SimpleNamespace(vendor_name="nvidia"))
     monkeypatch.setattr(bench, "_load_official_fp16_cuda", lambda: None)
     monkeypatch.setattr(bench, "_run_cases", lambda args, record, name, fn: (name, fn))
     assert bench.benchmark(bench.parse_args([])) == ("PyTorch SDPA", bench.F.scaled_dot_product_attention)
@@ -378,7 +425,7 @@ def test_benchmark_falls_back_to_sdpa_without_fp16_cuda(monkeypatch):
 
 @pytest.mark.sage_attention
 def test_benchmark_without_backend_baseline(monkeypatch, capsys):
-    monkeypatch.setattr(test_backend, "is_nvidia", lambda: False)
+    monkeypatch.setattr(test_backend.runtime, "device", SimpleNamespace(vendor_name="unregistered"))
     monkeypatch.setattr(bench, "_load_official_fp16_cuda", lambda: pytest.fail("unexpected CUDA import"))
     monkeypatch.setattr(bench.F, "scaled_dot_product_attention", lambda *a, **kw: pytest.fail("unexpected SDPA call"))
     monkeypatch.delenv("FLAG_ATTN_BENCHMARK_LOG_PATH", raising=False)
