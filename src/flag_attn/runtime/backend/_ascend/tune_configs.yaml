@@ -12,20 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-sage_attention_fwd:
-  - META: {BLOCK_M: 64, BLOCK_N: 64}
-    num_warps: 4
-    num_stages: 1
-  - META: {BLOCK_M: 64, BLOCK_N: 64}
-    num_warps: 8
-    num_stages: 1
-  - META: {BLOCK_M: 128, BLOCK_N: 64}
-    num_warps: 4
-    num_stages: 1
-  - META: {BLOCK_M: 128, BLOCK_N: 64}
-    num_warps: 8
-    num_stages: 1
-
 gka_chunk_fwd_kernel_h:
   - META: {BK: 64, BV: 64}
     num_warps: 4

@@ -121,6 +121,9 @@ include = [
 ]
 namespaces = false
 
+[tool.setuptools.package-data]
+"flag_attn.runtime.backend._ascend.sage" = ["*.cpp"]
+
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
 testpaths = [
