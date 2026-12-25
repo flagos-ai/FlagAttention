@@ -99,7 +99,7 @@ def paired_compression_kernel(
             tl.store(Out1 + (s1.to(index_ty) + index) * HKV * D + head * D + dim, fine, (index < e1 - s1) & (dim < D))
 
 
-def compress_pair(k, cu_seqlens_k, lengths, *, single_token=False):
+def compress_pair(k, cu_seqlens_k, lengths):
     """Allocate each packed buffer from the validated per-sequence lengths."""
     batch = len(lengths)
     fine = [max(0, (length - 32) // 16 + 1) for length in lengths]
@@ -109,9 +109,8 @@ def compress_pair(k, cu_seqlens_k, lengths, *, single_token=False):
     k1 = torch.empty((sum(fine), hkv, d), dtype=k.dtype, device=k.device)
     k2 = torch.empty((sum(coarse), hkv, d), dtype=k.dtype, device=k.device)
     cu1, cu2 = torch.empty_like(cu_seqlens_k), torch.empty_like(cu_seqlens_k)
-    # A single decode sequence needs no prefix scan. One compression
-    # program publishes both lengths for the subsequent kernels.
-    inline_metadata = single_token and batch == 1 and n1 > 0
+    # One sequence needs no prefix scan. The first compression tile writes both lengths.
+    inline_metadata = batch == 1 and n1 > 0
     if not inline_metadata:
         compression_metadata_kernel[(1,)](
             cu_seqlens_k, cu1, cu2, BATCH=batch, BB=triton.next_power_of_2(batch), num_warps=4

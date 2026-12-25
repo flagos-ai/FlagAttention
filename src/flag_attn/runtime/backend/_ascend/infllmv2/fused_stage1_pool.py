@@ -1,11 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # Licensed under the Apache License, Version 2.0.
-"""Streaming rounded Stage1 scores directly into block pooling.
-
-This preserves the original coarse normalization and fine dot tiling. A single
-rounded score is carried across fine tiles; no complete token-score tensor is
-written. The internal launcher is used only for its supported compression geometry.
-"""
+"""Compute Stage1 block scores without materializing the full token-score matrix."""
 
 import torch
 import triton
@@ -158,6 +153,100 @@ def stage1_pool_kernel(
                 tl.store(out_ptr + offsets, float("inf"), q_mask[:, None] & (block[None, :] < pool_limit))
 
 
+@triton.jit
+def _prefill_lse_kernel(
+    q_ptr,
+    k2_ptr,
+    lse_ptr,
+    scale,
+    length: tl.constexpr,
+    d: tl.constexpr,
+    group: tl.constexpr,
+    block_q: tl.constexpr,
+    block_n: tl.constexpr,
+):
+    hk = tl.program_id(1)
+    rows = tl.arange(0, block_q * group)
+    dims = tl.arange(0, d)
+    cols = tl.arange(0, block_n)
+    k2_len: tl.constexpr = length // 64 - 1
+    for tile in tl.range(tl.program_id(0), length // block_q, tl.num_programs(0)):
+        start = tile * block_q
+        offset = (hk * length + start) * group + rows
+        q = tl.load(q_ptr + offset[:, None] * d + dims[None, :])
+        right = (start + rows // group + 1) // 64 - 1
+        maximum = tl.full((block_q * group,), float("-inf"), tl.float32)
+        mass = tl.zeros((block_q * group,), tl.float32)
+        for base in tl.range(0, tl.maximum(0, (start + block_q) // 64 - 1), block_n):
+            pos = base + cols
+            k = tl.load(k2_ptr + (hk * k2_len + pos[None, :]) * d + dims[:, None], pos[None, :] < k2_len, 0.0)
+            logits = tl.dot(q, k) * scale
+            # Only the last tile can extend beyond the first query's visible keys.
+            if base + block_n >= start // 64:
+                logits = tl.where(pos[None, :] < right[:, None], logits, float("-inf"))
+            new_max = tl.maximum(maximum, tl.max(logits, axis=1))
+            alpha = tl.where(maximum == float("-inf"), 0.0, tl.exp(maximum - new_max))
+            probs = tl.exp(logits - new_max[:, None])
+            mass = mass * alpha + tl.sum(probs, axis=1)
+            maximum = new_max
+        tl.store(lse_ptr + offset, tl.where(mass > 0.0, maximum + tl.log(mass), float("inf")))
+
+
+@triton.jit
+def _prefill_pool_kernel(
+    q_ptr,
+    k1_ptr,
+    lse_ptr,
+    out_ptr,
+    scale,
+    length: tl.constexpr,
+    width: tl.constexpr,
+    d: tl.constexpr,
+    group: tl.constexpr,
+    init_blocks: tl.constexpr,
+    local_blocks: tl.constexpr,
+    block_q: tl.constexpr,
+    block_n: tl.constexpr,
+):
+    hk = tl.program_id(1)
+    rows = tl.arange(0, block_q * group)
+    dims = tl.arange(0, d)
+    cols = tl.arange(0, block_n)
+    blocks = tl.arange(0, block_n // 4)
+    k1_len: tl.constexpr = length // 16 - 1
+    window = (cols[None, :] >= blocks[:, None] * 4 - 1) & (cols[None, :] < blocks[:, None] * 4 + 4)
+    for tile in tl.range(tl.program_id(0), length // block_q, tl.num_programs(0)):
+        start = tile * block_q
+        offset = (hk * length + start) * group + rows
+        q = tl.load(q_ptr + offset[:, None] * d + dims[None, :])
+        lse = tl.load(lse_ptr + offset)
+        dest = out_ptr + (hk * length + start + tl.arange(0, block_q)) * width
+        # Each query tile lies within one causal block. A full tile of
+        # forced local blocks keeps even the final K1 load entirely visible.
+        current = start // 64
+        limit = tl.maximum(current - local_blocks, 0)
+        tiles = tl.cdiv(limit, block_n // 4)
+        previous = tl.full((block_q, block_n // 4), float("-inf"), tl.float32)
+        for t in tl.range(0, tiles):
+            pos = t * block_n + cols
+            k = tl.load(k1_ptr + (hk * k1_len + pos[None, :]) * d + dims[:, None])
+            probs = tl.exp(tl.dot(q, k) * scale - lse[:, None])
+            probs = tl.where(probs < float("inf"), probs, 0.0)
+            scores = tl.sum(tl.reshape(probs, (block_q, group, block_n)), axis=1)
+            # Max commutes with rounding nonnegative scores. Carry the one
+            # overlapping compressed key across consecutive pooling tiles.
+            pooled = tl.max(tl.where(window[None, :, :], scores[:, None, :], float("-inf")), axis=2)
+            pooled = tl.where(blocks[None, :] == 0, tl.maximum(pooled, previous), pooled)
+            last = tl.max(tl.where(cols[None, :] == block_n - 1, scores, float("-inf")), axis=1)
+            previous = tl.broadcast_to(last[:, None], (block_q, block_n // 4))
+            block = t * (block_n // 4) + blocks
+            forced = (block < init_blocks) | (block >= limit)
+            tl.store(dest[:, None] + block[None, :], tl.where(forced[None, :], float("inf"), pooled))
+        for t in tl.range(tiles, tl.cdiv(current + 1, block_n // 4)):
+            block = t * (block_n // 4) + blocks
+            tl.store(dest[:, None] + block[None, :], float("inf"))
+
+
 def stage1_pool(q, k1, k2, cu_q, cu_k1, cu_k2, cu_k, max_q, max_k, scale, causal, init_blocks, local_blocks):
     """Internal valid-block scores for the 32/16,128/64 compression geometry."""
     from .forward import _query_grid
@@ -169,6 +258,31 @@ def stage1_pool(q, k1, k2, cu_q, cu_k1, cu_k2, cu_k, max_q, max_k, scale, causal
     max_blocks = triton.cdiv(triton.cdiv(max_k, 64), 32) * 32
     out = torch.empty((hkv, q.shape[0], max_blocks), device=q.device, dtype=q.dtype)
     grid = _query_grid(max_q, hkv, cu_q.numel() - 1)
+    # Head-major tiles share K across queries. Keep the original path for
+    # decode, ragged inputs and layouts requiring masked loads or wide offsets.
+    length = q.shape[0]
+    if (
+        causal
+        and cu_q.numel() == 2
+        and length == max_k
+        and length % 64 == 0
+        and hq == 16 * hkv
+        and local_blocks >= 16
+        and length > local_blocks * 64
+        and max(q.numel(), out.numel()) <= 2**31 - 1
+    ):
+        packed_q = q.view(length, hkv, -1).transpose(0, 1).contiguous()
+        lse = torch.empty((hkv, length, 16), dtype=torch.float32, device=q.device)
+        factor = d**-0.5 if scale is None else scale
+        _prefill_lse_kernel[grid](
+            packed_q, k2.transpose(0, 1).contiguous(), lse, factor,
+            length, d, 16, block_q=8, block_n=128, num_stages=1,
+        )
+        _prefill_pool_kernel[grid](
+            packed_q, k1.transpose(0, 1).contiguous(), lse, out, factor,
+            length, max_blocks, d, 16, init_blocks, local_blocks, block_q=16, block_n=64, num_stages=1,
+        )
+        return out
     stage1_pool_kernel[grid](
         q,
         k1,

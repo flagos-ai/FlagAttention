@@ -66,7 +66,7 @@ def _sparse_pipeline(q, k, v, cu_q, cu_k, max_q, config, scale, kv_lengths):
         geometry = (config.k1_kernel_size, config.k1_stride, config.k2_kernel_size, config.k2_stride)
         fast = geometry == (32, 16, 128, 64)
         if fast:
-            k1, cu1, k2, cu2 = compress_pair(k, cu_k, kv_lengths, single_token=max_q == 1)
+            k1, cu1, k2, cu2 = compress_pair(k, cu_k, kv_lengths)
         else:
             k1, cu1 = forward.compress_k(k, cu_k, config.k1_kernel_size, config.k1_stride, _lengths_k=kv_lengths)
             k2, cu2 = forward.compress_k(k, cu_k, config.k2_kernel_size, config.k2_stride, _lengths_k=kv_lengths)
@@ -128,7 +128,12 @@ def _sparse_pipeline(q, k, v, cu_q, cu_k, max_q, config, scale, kv_lengths):
     if config.topk == 64 and max_k >= 4096 and _can_use_paged_inference(q, k, v, max_q, config):
         from .paged import paged_inference
 
-        return paged_inference(q, k, v, selected, cu_q, cu_k, max_q, scale, kv_lengths)
+        del pooled
+        local = config.local_blocks + 1
+        return paged_inference(
+            q, k, v, selected, cu_q, cu_k, max_q, scale, kv_lengths,
+            share_local=config.topk // 2 <= local <= config.topk - config.init_blocks,
+        )
     return sparse_attention(
         q, k, v, selected, cu_q, cu_k, max_q, config.block_size, scale, config.causal,
         selection_is_compact=True, _validated_max_k=max_k,

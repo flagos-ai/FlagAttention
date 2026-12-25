@@ -7,7 +7,7 @@ import torch_npu
 import triton
 import triton.language as tl
 
-from .forward import _check_key_tile, _query_grid, sparse_attention_forward
+from .forward import _check_key_tile, sparse_attention_forward
 from .kernels import _unsafe_for_paged
 
 
@@ -25,79 +25,6 @@ def _sequence_for_position(Offsets, position, BATCH: tl.constexpr):
             upper = tl.where(active & ~after, middle, upper)
         batch = lower
     return batch
-
-
-@triton.jit
-def causal_tail_attention_kernel(
-    q_ptr,
-    k_ptr,
-    v_ptr,
-    selected_ptr,
-    out_ptr,
-    lse_ptr,
-    cu_q_ptr,
-    cu_k_ptr,
-    hq: tl.constexpr,
-    hkv: tl.constexpr,
-    group: tl.constexpr,
-    d: tl.constexpr,
-    total_q,
-    scale,
-    topk: tl.constexpr,
-    sparse_block: tl.constexpr,
-    block_m: tl.constexpr,
-    max_q: tl.constexpr,
-    wide_offsets: tl.constexpr = False,
-):
-    index_ty: tl.constexpr = tl.int64 if wide_offsets else tl.int32
-    for q_local in tl.range(tl.program_id(0), max_q, tl.num_programs(0)):
-        hk = tl.program_id(1)
-        batch = tl.program_id(2)
-        q_start = tl.load(cu_q_ptr + batch)
-        q_end = tl.load(cu_q_ptr + batch + 1)
-        if q_start + q_local < q_end:
-            k_start = tl.load(cu_k_ptr + batch)
-            k_end = tl.load(cu_k_ptr + batch + 1)
-            q_len = q_end - q_start
-            k_len = k_end - k_start
-            q_index = (q_start + q_local).to(index_ty)
-            offs_m = tl.arange(0, block_m)
-            offs_n = tl.arange(0, sparse_block)
-            offs_d = tl.arange(0, d)
-            heads = hk * group + offs_m
-            m_mask = offs_m < group
-            q_ptrs = q_ptr + q_index * hq * d + heads[:, None] * d + offs_d[None, :]
-            qv = tl.load(q_ptrs, mask=m_mask[:, None], other=0.0)
-            causal_limit = k_len - q_len + q_local + 1
-            visible = tl.maximum(0, tl.minimum(k_len, causal_limit))
-            # At most one selected page can intersect the causal boundary.
-            tail_id, tail_len = visible // sparse_block, visible % sparse_block
-            found = True
-            if selected_ptr is not None:
-                ranks = tl.arange(0, topk)
-                picks = tl.load(selected_ptr + (hk.to(tl.int64) * total_q + q_index) * topk + ranks)
-                found = tl.sum(((picks == tail_id) & (ranks < tl.cdiv(visible, sparse_block))).to(tl.int32), 0) > 0
-            n_mask = found & (offs_n < tail_len)
-            pos = tl.where(n_mask, tail_id * sparse_block + offs_n, 0)
-            offset = ((k_start.to(tl.int64) + pos[:, None]) * hkv + hk) * d + offs_d[None, :]
-            kval = tl.load(k_ptr + offset, n_mask[:, None], other=0.0)
-            vval = tl.load(v_ptr + offset, n_mask[:, None], other=0.0)
-            # Zero masked K/V before the dot so future nonfinite values cannot leak.
-            logits = tl.dot(qv, tl.trans(kval), out_dtype=tl.float32) * scale
-            valid = m_mask[:, None] & n_mask[None, :]
-            logits = tl.where(valid, logits, float("-inf"))
-            m_i = tl.max(logits, axis=1)
-            probs = tl.where(valid, tl.exp(logits - m_i[:, None]), 0.0)
-            l_i = tl.sum(probs, axis=1)
-            acc = tl.dot(probs.to(vval.dtype), vval, out_dtype=tl.float32)
-            result = tl.where(l_i[:, None] > 0.0, acc / l_i[:, None], 0.0)
-            tl.store(
-                out_ptr + q_index * hq * d + heads[:, None] * d + offs_d[None, :],
-                result,
-                mask=m_mask[:, None],
-            )
-            lse = tl.where(l_i > 0.0, m_i + tl.log(l_i), float("-inf"))
-            tl.store(lse_ptr + q_index * hq + heads, lse, mask=m_mask)
 
 
 @triton.jit
@@ -151,6 +78,7 @@ def pack_kv_pages_kernel(
     TOTAL_PAGES: tl.constexpr,
     BATCH: tl.constexpr,
     BS: tl.constexpr,
+    TOKEN_MAJOR: tl.constexpr,
 ):
     pid = tl.program_id(0)
     programs = tl.num_programs(0)
@@ -166,7 +94,7 @@ def pack_kv_pages_kernel(
         bad_q = bad_q | unsafe
         tl.store(SafeQ + pos, tl.where(unsafe, 0.0, value), pos < NQ)
     bad_kv = tl.full((BS, D), False, tl.int1)
-    for task in tl.range(pid, blocks + 1, programs):
+    for task in tl.range(pid, blocks + (0 if TOKEN_MAJOR else 1), programs):
         if task < blocks:
             kval, vval = _load_kv_page(K, V, CuK, PageOffsets, task, n, d, HKV, D, TOTAL_PAGES, BATCH, BS)
         else:
@@ -177,7 +105,12 @@ def pack_kv_pages_kernel(
         bad_kv = bad_kv | unsafe_k | unsafe_v
         kval = tl.where(unsafe_k, 0.0, kval)
         vval = tl.where(unsafe_v, 0.0, vval)
-        dest = (task.to(tl.int64) * BS + n[:, None]) * D + d[None, :]
+        if TOKEN_MAJOR:
+            per_head: tl.constexpr = blocks // HKV
+            token = task % per_head * BS + n
+            dest = (token[:, None] * HKV + task // per_head) * D + d[None, :]
+        else:
+            dest = (task.to(tl.int64) * BS + n[:, None]) * D + d[None, :]
         tl.store(PK + dest, kval)
         tl.store(PV + dest, vval)
     kv_exception = tl.sum(tl.sum(bad_kv.to(tl.int32), 1), 0) != 0
@@ -202,7 +135,6 @@ def page_table_kernel(
     PageOffsets,
     Table,
     Mask,
-    Meta,
     TOTAL_Q: tl.constexpr,
     ROWS: tl.constexpr,
     OFFSET,
@@ -225,72 +157,108 @@ def page_table_kernel(
         else:
             page_base = tl.load(PageOffsets + batch) + hk * tl.cdiv(ke - ks, BS)
         visible = ke - ks - (qe - qs) + qi - qs + 1
-        complete = visible // BS
         selected = rank
         legal = rank < tl.cdiv(visible, BS)
         if Selected is not None:
             selected = tl.load(Selected + (hk.to(tl.int64) * TOTAL_Q + qi) * TOPK + rank)
             legal = legal & (selected >= 0)
-        partial = legal & (selected == complete) & (visible % BS != 0)
-        # Fully masked ranks always point to the initialized zero sentinel.
-        full = legal & (selected < complete)
-        page = tl.where(full, page_base + selected, sentinel)
+        valid = legal & (selected < tl.cdiv(visible, BS))
+        page = tl.where(valid, page_base + selected, sentinel)
         tl.store(Table + pair * TOPK + rank, page)
-        tl.store(Mask + (pair.to(tl.int64) * TOPK + rank[:, None]) * BS + n[None, :], ~full[:, None])
-        # Keep the 32-byte owner stride; only two words are consumed by merge.
-        tl.store(Meta + pair * 4 + 2, tl.sum(partial.to(tl.int32), 0))
-        tl.store(Meta + pair * 4 + 3, tl.sum(full.to(tl.int32), 0))
+        active = valid[:, None] & (selected[:, None] * BS + n[None, :] < visible)
+        tl.store(Mask + (pair.to(tl.int64) * TOPK + rank[:, None]) * BS + n[None, :], ~active)
 
 
 @triton.jit
-def merge_page_tail_kernel(
-    Full,
-    FullLSE,
-    PartialLSE,
-    Meta,
+def _merge_regions_kernel(
+    Local,
+    LocalLSE,
+    Remote,
+    RemoteLSE,
     Out,
-    ROWS: tl.constexpr,
-    OFFSET,
+    count,
     HKV: tl.constexpr,
     G: tl.constexpr,
-    GP: tl.constexpr,
     D: tl.constexpr,
+    BS: tl.constexpr,
 ):
-    g, d = tl.arange(0, GP), tl.arange(0, D)
-    for pair in tl.range(tl.program_id(0), ROWS * HKV, tl.num_programs(0)):
-        qi = OFFSET + pair // HKV
-        hk = pair % HKV
-        sg = tl.minimum(g, G - 1)
-        count = tl.load(Meta + pair * 4 + 2)
-        full_count = tl.load(Meta + pair * 4 + 3)
-        lf = tl.load(FullLSE + pair * G + sg)
-        lp = tl.load(PartialLSE + qi.to(tl.int64) * HKV * G + hk * G + sg)
-        good_f = (full_count == 0) | (tl.abs(lf) < float("inf"))
-        good_p = (count == 0) | (tl.abs(lp) < float("inf"))
-        lf = tl.where(full_count > 0, lf, float("-inf"))
-        lp = tl.where(count > 0, lp, float("-inf"))
-        base = tl.maximum(lf, lp)
-        wf = tl.where(full_count > 0, tl.exp(lf - base), 0.0)
-        wp = tl.where(count > 0, tl.exp(lp - base), 0.0)
-        dest = (qi.to(tl.int64) * HKV * G + hk * G + sg[:, None]) * D + d[None, :]
-        op = tl.load(Out + dest).to(tl.float32)
-        of = tl.load(Full + (pair.to(tl.int64) * G + sg[:, None]) * D + d[None, :]).to(tl.float32)
-        of = tl.where(full_count > 0, of, 0.0)
-        op = tl.where(count > 0, op, 0.0)
-        denom = wf + wp
-        result = tl.where(
-            (denom[:, None] > 0) & good_f[:, None] & good_p[:, None],
-            (of * wf[:, None] + op * wp[:, None]) / denom[:, None],
-            0.0,
+    heads, dims = tl.arange(0, G), tl.arange(0, D)
+    lanes = heads[:, None] * D + dims[None, :]
+    for pair in tl.range(tl.program_id(0), count, tl.num_programs(0)):
+        row, hk = pair // HKV, pair % HKV
+        # Local rows are grouped by page and KV head. Restore token order.
+        local = (row // BS * HKV + hk) * BS + row % BS
+        a = tl.load(Local + local * G * D + lanes).to(tl.float32)
+        b = tl.load(Remote + pair * G * D + lanes).to(tl.float32)
+        la = tl.load(LocalLSE + local * G + heads)
+        lb = tl.load(RemoteLSE + pair * G + heads)
+        maximum = tl.maximum(la, lb)
+        wa, wb = tl.exp(la - maximum), tl.exp(lb - maximum)
+        merged = (a * wa[:, None] + b * wb[:, None]) / (wa + wb)[:, None]
+        tl.store(Out + pair * G * D + lanes, merged)
+
+
+def _shared_local_attention(q, pk, pv, selected, out, flags, causal, scale, cores):
+    """Share the contiguous half of each page list across a full query block."""
+    hkv, total, topk = selected.shape
+    bs, d = pk.shape[-2], q.shape[-1]
+    g = q.shape[1] // hkv
+    half = topk // 2
+    prefix = topk * bs
+    pages = total // bs
+    shifts = torch.arange(hkv, dtype=torch.int32, device=q.device) * pages
+    starts = torch.arange(topk, pages, dtype=torch.int32, device=q.device) + 1 - half
+    ranks = torch.arange(half, dtype=torch.int32, device=q.device)
+    local_table = (starts[:, None, None] + shifts[None, :, None] + ranks).reshape(-1, half)
+    remote_table = selected[:, prefix:, :half].transpose(0, 1).contiguous()
+    remote_table.add_(shifts[None, :, None])
+    remote_table = remote_table.view(-1, half)
+
+    # A tie with another +inf score can displace a forced page. Since IDs
+    # increase strictly, checking the first shared ID proves the entire suffix.
+    first = selected[:, prefix:, half].reshape(hkv, -1, bs)
+    missing = (first != starts[None, :, None]).any()
+    flags[:1].add_(missing.to(torch.int32) * 4)  # Bit 2 is distinct from Q/KV safety flags.
+
+    # All page lists have the same length. BSH accepts one value for the batch.
+    kv_lengths = [half * bs]
+    # Bound attention workspace independently of sequence length.
+    for start in range(0, pages - topk, 64):
+        chunks = min(64, pages - topk - start)
+        begin = prefix + start * bs
+        queries = q[begin : begin + chunks * bs]
+        packed = queries.view(chunks, bs, hkv, g * d).transpose(1, 2).contiguous()
+        local, lse = torch_npu.npu_fused_infer_attention_score(
+            packed.view(-1, bs, g * d), pk, pv,
+            block_table=local_table[start * hkv : (start + chunks) * hkv], block_size=bs,
+            actual_seq_lengths_kv=kv_lengths,
+            num_heads=g, num_key_value_heads=1, input_layout="BSH", scale=scale,
+            atten_mask=causal, sparse_mode=3, inner_precise=0, softmax_lse_flag=True,
         )
-        tl.store(Out + dest, result, g[:, None] < G)
+        local_lse = lse.transpose(1, 2).contiguous()
+        # Independent page lists let all queries in this batch share one launch.
+        pairs = chunks * bs * hkv
+        pos = start * bs * hkv
+        remote, remote_lse = torch_npu.npu_fused_infer_attention_score(
+            queries.view(pairs, 1, g * d), pk, pv,
+            block_table=remote_table[pos : pos + pairs], block_size=bs,
+            actual_seq_lengths_kv=kv_lengths,
+            num_heads=g, num_key_value_heads=1, input_layout="BSH", scale=scale,
+            sparse_mode=0, inner_precise=0, softmax_lse_flag=True,
+        )
+        _merge_regions_kernel[(min(cores, pairs),)](
+            local, local_lse, remote, remote_lse, out[begin:], pairs, hkv, g, d, bs,
+        )
+        del packed, local, lse, local_lse, remote, remote_lse
 
 
-def paged_inference(q, k, v, selected, cuq, cuk, max_q, softmax_scale, kv_lengths, *, dense_blocks=None):
-    """Run CANN on complete visible pages and merge the exact native tail.
+def paged_inference(
+    q, k, v, selected, cuq, cuk, max_q, softmax_scale, kv_lengths, *, dense_blocks=None, share_local=False,
+):
+    """Mask each partial final page at token granularity in the CANN call.
 
-    Sparse selection must contain distinct increasing visible IDs with
-    trailing -1 padding. Dense inference generates its identity selection.
+    The selector returns all visible blocks while they fit in Top-K,
+    then distinct increasing IDs. Dense inference uses identity selection.
     """
     if torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
         # The CANN page path writes raw kernel outputs and therefore has no
@@ -325,10 +293,10 @@ def paged_inference(q, k, v, selected, cuq, cuk, max_q, softmax_scale, kv_length
             num_warps=4,
         )
     tokens = topk * block_size
-    capacity = min(tile_q, total) * hkv
-    # BSH uses a flat GQA head dimension and a [page, token, D] KV cache.
-    # Every pair has Q length one and KV head count one, so the views
-    # preserve the existing token order without a transpose or a copy.
+    prefix = min(total, tokens) if batch == 1 and total == k.shape[0] else 0
+    # A single dense call can read token-major KV directly. Other batches
+    # need head-major pages for independent per-query block tables.
+    token_major = prefix == total
     pk = torch.empty((pages, block_size, d), device=q.device, dtype=q.dtype)
     pv = torch.empty_like(pk)
     safe_q = torch.empty_like(q)
@@ -336,38 +304,41 @@ def paged_inference(q, k, v, selected, cuq, cuk, max_q, softmax_scale, kv_length
     first_unsafe = torch.empty(pages - 1, dtype=torch.int32, device=q.device)
     pack_kv_pages_kernel[(flags.numel(),)](
         q, k, v, cuk, safe_q, pk, pv, page_offsets, flags, first_unsafe, q.numel(),
-        HKV=hkv, D=d, TOTAL_PAGES=pages, BATCH=batch, BS=block_size, num_warps=4,
+        HKV=hkv, D=d, TOTAL_PAGES=pages, BATCH=batch, BS=block_size, TOKEN_MAJOR=token_major, num_warps=4,
     )
-    out = torch.empty_like(q)
-    partial_lse = torch.empty((total, hq), device=q.device, dtype=torch.float32)
-    grid = _query_grid(max_q, hkv, batch)
-    causal_tail_attention_kernel[grid](
-        q,
-        k,
-        v,
-        selected,
-        out,
-        partial_lse,
-        cuq,
-        cuk,
-        hq=hq,
-        hkv=hkv,
-        group=g,
-        d=d,
-        total_q=total,
-        scale=scale,
-        topk=topk,
-        sparse_block=block_size,
-        block_m=max(16, triton.next_power_of_2(g)),
-        max_q=max_q,
-        wide_offsets=q.numel() > 2**31 - 1,
-        num_warps=4,
-        num_stages=2,
-    )
-    table = torch.empty((capacity, topk), device=q.device, dtype=torch.int32)
-    mask = torch.empty((capacity, tokens), device=q.device, dtype=torch.bool)
-    meta = torch.empty((capacity, 4), device=q.device, dtype=torch.int64)
-    for offset in range(0, total, tile_q):
+    # In a single full sequence, every visible block fits in Top-K up to
+    # this point. Use a single causal prefill instead of one page list per query.
+    single_call = token_major or (prefix == 0 and total <= tile_q)
+    out = None if single_call else torch.empty_like(q)
+    if prefix:
+        size = min(prefix, 2048)
+        causal = torch.ones((size, size), device=q.device, dtype=torch.bool).triu_(1)
+        if token_major:
+            kp = pk[:-1].view(1, -1, hkv, d)[:, :prefix]
+            vp = pv[:-1].view(1, -1, hkv, d)[:, :prefix]
+        else:
+            kp = pk[:-1].view(1, hkv, -1, d)[:, :, :prefix].transpose(1, 2).contiguous()
+            vp = pv[:-1].view(1, hkv, -1, d)[:, :, :prefix].transpose(1, 2).contiguous()
+        first = torch_npu.npu_fused_infer_attention_score(
+            safe_q[None, :prefix], kp, vp, atten_mask=causal, num_heads=hq, num_key_value_heads=hkv,
+            input_layout="BSND", scale=scale, sparse_mode=2 if prefix >= 2048 else 0, next_tokens=0,
+        )[0]
+        if out is None:
+            out = first[0]
+        else:
+            out[:prefix].copy_(first[0])
+        del first, kp, vp
+        if share_local and total > prefix and total % block_size == 0 and g == 16 and q.dtype == torch.bfloat16:
+            # Both local and remote attention consume CANN's paged NZ layout.
+            pk = pk.view(pages, block_size, 1, d // 16, 16).permute(0, 2, 3, 1, 4).contiguous()
+            pv = pv.view(pages, block_size, 1, d // 16, 16).permute(0, 2, 3, 1, 4).contiguous()
+            _shared_local_attention(safe_q, pk, pv, selected, out, flags, causal, scale, cores)
+            prefix = total
+    capacity = min(tile_q, total - prefix) * hkv
+    if capacity:
+        table = torch.empty((capacity, topk), device=q.device, dtype=torch.int32)
+        mask = torch.empty((capacity, tokens), device=q.device, dtype=torch.bool)
+    for offset in range(prefix, total, tile_q):
         rows = min(tile_q, total - offset)
         pairs = rows * hkv
         page_table_kernel[(min(cores, pairs),)](
@@ -377,7 +348,6 @@ def paged_inference(q, k, v, selected, cuq, cuk, max_q, softmax_scale, kv_length
             page_offsets,
             table,
             mask,
-            meta,
             TOTAL_Q=total,
             ROWS=rows,
             OFFSET=offset,
@@ -390,14 +360,10 @@ def paged_inference(q, k, v, selected, cuq, cuk, max_q, softmax_scale, kv_length
             num_stages=1,
             multibuffer=False,
         )
-        # A complete page occupies a rank smaller than the number of
-        # complete pages visible to the last query in this tile.
-        # For one packed sequence, tensor extents give that bound without a
-        # device read. Keep one zero-sentinel page for an all-masked batch.
         page_tokens = tokens
         if batch == 1:
             visible = k.shape[0] - total + offset + rows
-            page_tokens = min(tokens, max(block_size, visible // block_size * block_size))
+            page_tokens = min(tokens, triton.cdiv(visible, block_size) * block_size)
         result = torch_npu.npu_fused_infer_attention_score(
             safe_q[offset : offset + rows].view(pairs, 1, g * d),
             pk,
@@ -407,28 +373,17 @@ def paged_inference(q, k, v, selected, cuq, cuk, max_q, softmax_scale, kv_length
             input_layout="BSH",
             block_table=table[:pairs],
             block_size=block_size,
-            actual_seq_lengths_kv=[page_tokens] * pairs,
+            actual_seq_lengths_kv=[page_tokens],
             atten_mask=mask[:pairs, None, None, :],
             scale=scale,
             sparse_mode=0,
             inner_precise=0,
-            softmax_lse_flag=True,
         )
-        norm = result[1].contiguous()
-        merge_page_tail_kernel[(min(cores, pairs),)](
-            result[0].contiguous(),
-            norm,
-            partial_lse,
-            meta,
-            out,
-            ROWS=rows,
-            OFFSET=offset,
-            HKV=hkv,
-            G=g,
-            GP=triton.next_power_of_2(g),
-            D=d,
-            num_warps=4,
-        )
+        value = result[0].view(rows, hq, d)
+        if out is None:
+            out = value
+        else:
+            out[offset : offset + rows].copy_(value)
     # CANN consumed sanitized inputs. Replace its result only when the
     # original inputs require native softmax semantics, on the same stream.
     return sparse_attention_forward(

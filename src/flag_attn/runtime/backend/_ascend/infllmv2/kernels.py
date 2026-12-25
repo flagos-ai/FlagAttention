@@ -5,6 +5,13 @@
 import triton
 import triton.language as tl
 
+try:
+    from triton.language.extra.cann.extension import sort as _ascend_sort
+except ImportError:
+    _ascend_sort = None
+
+_HAS_ASCEND_SORT = tl.constexpr(_ascend_sort is not None and hasattr(tl, "gather"))
+
 
 @triton.jit
 def reverse_index_kernel(
@@ -200,9 +207,10 @@ def pool_scores_kernel(
 
 @triton.jit
 def _unsafe_for_paged(x):
-    # D <= 128 and |scale| <= 1 keep a dot of values below 2**60
-    # within FP32. FP16 already bounds finite inputs much more tightly.
-    limit: tl.constexpr = 0x5D80 if x.dtype == tl.bfloat16 else 0x7C00
+    # Keep |logit| below 2**15 for D <= 128 and |scale| <= 1. This
+    # protects the finite CANN mask and preserves FP32 LSE differences
+    # when combining two regions. Retry magnitudes >= 16 natively.
+    limit: tl.constexpr = 0x4180 if x.dtype == tl.bfloat16 else 0x4C00
     return (x.to(tl.int16, bitcast=True) & 0x7FFF) >= limit
 
 
@@ -228,6 +236,12 @@ def _paged_pair_needs_retry(
     resolved = legal & ((tl.load(Flags + page % PROGRAMS, legal, 0) & 2) != 0)
     first = tl.load(PageFirst + page, resolved, BS)
     kv_bad = tl.max((resolved & (first < tl.minimum(BS, visible - safe * BS))).to(tl.int32), 0) != 0
+    if Selected is not None:
+        # Bit 2 requests a check for displaced local blocks in shared prefill.
+        shared = (tl.load(Flags) & 4) != 0
+        expected = tl.cdiv(visible, BS) - TOPK // 2
+        missed = tl.max(((ranks == TOPK // 2) & (block != expected)).to(tl.int32), 0) != 0
+        kv_bad = kv_bad | (shared & (visible > TOPK * BS) & missed)
     # A causal page exposes a prefix, so its first unsafe token is sufficient.
     dims = tl.arange(0, triton.next_power_of_2(G * D))
     q = tl.load(Q + q_index.to(tl.int64) * HQ * D + hk * G * D + dims, dims < G * D, 0)
@@ -464,23 +478,32 @@ def select_blocks_persistent_kernel(
                     ).to(tl.int32)
                     key = tl.where(is_nan, 2147483647, key)
                     key = tl.where(lane < valid_blocks, key, -2147483648)
-                selected = tl.full((topk,), 2147483647, tl.int32)
-                for r in tl.range(0, topk):
-                    largest = tl.max(key, axis=0)
-                    if pack_bf16:
-                        chosen = 4095 - (largest & 4095)
-                    else:
-                        chosen = tl.min(tl.where(key == largest, lane, 2147483647), axis=0)
-                    selected = tl.where(rank == r, chosen, selected)
-                    if pack_bf16:
-                        key = tl.where(lane == chosen, -1, key)
-                    else:
-                        key = tl.where(lane == chosen, -2147483648, key)
-                if topk <= 64:
-                    position = tl.sum((selected[:, None] > selected[None, :]).to(tl.int32), axis=1)
-                    tl.store(base + position, selected)
+                if _HAS_ASCEND_SORT and pack_bf16 and max_q > 1 and 32 <= topk and topk <= block_b:
+                    # Shift the 28-bit key range into positive normal FP32 bit patterns.
+                    # The score order and all 12 block-ID tie bits stay exact.
+                    ordered_keys = _ascend_sort((key + 0x30000000).to(tl.float32, bitcast=True), 0, True)
+                    best = tl.gather(ordered_keys, rank, 0).to(tl.int32, bitcast=True)
+                    ids = 4095 - (best & 4095)
+                    selected = _ascend_sort(ids.to(tl.float32), 0, False).to(tl.int32)
+                    tl.store(base + rank, selected)
                 else:
+                    selected = tl.full((topk,), 2147483647, tl.int32)
                     for r in tl.range(0, topk):
-                        chosen = tl.min(selected, axis=0)
-                        tl.store(base + r, chosen)
-                        selected = tl.where(selected == chosen, 2147483647, selected)
+                        largest = tl.max(key, axis=0)
+                        if pack_bf16:
+                            chosen = 4095 - (largest & 4095)
+                        else:
+                            chosen = tl.min(tl.where(key == largest, lane, 2147483647), axis=0)
+                        selected = tl.where(rank == r, chosen, selected)
+                        if pack_bf16:
+                            key = tl.where(lane == chosen, -1, key)
+                        else:
+                            key = tl.where(lane == chosen, -2147483648, key)
+                    if topk <= 64:
+                        position = tl.sum((selected[:, None] > selected[None, :]).to(tl.int32), axis=1)
+                        tl.store(base + position, selected)
+                    else:
+                        for r in tl.range(0, topk):
+                            chosen = tl.min(selected, axis=0)
+                            tl.store(base + r, chosen)
+                            selected = tl.where(selected == chosen, 2147483647, selected)
