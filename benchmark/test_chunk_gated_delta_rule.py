@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gated delta rule benchmarks against the external vLLM implementation."""
+"""Gated delta rule benchmarks against vLLM on NVIDIA and T-Head PPU, and FLA on Ascend."""
 
 import importlib
 from contextlib import contextmanager, nullcontext
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Callable
 
 import pytest
@@ -30,6 +30,14 @@ from flag_attn.testing import backend as test_backend
 from flag_attn import chunk_gated_delta_rule
 from flag_attn.utils import has_triton_tle
 
+_fla_gdn = None
+if test_backend.device == "npu":
+    try:
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _fla_gdn
+    except ImportError:
+        pass
+
+_IS_PPU = test_backend.runtime.device.vendor_name == "thead"
 ASSERT_RATIO = 0.01
 WARMUP = 10
 REPETITIONS = 50
@@ -50,6 +58,8 @@ def _cuda_tle_available() -> bool:
 
 @lru_cache(maxsize=1)
 def _require_vllm_reference():
+    if not (test_backend.is_nvidia() or _IS_PPU):
+        return None
     try:
         return importlib.import_module("vllm.third_party.flash_linear_attention.ops.chunk").chunk_gated_delta_rule_fwd
     except (ImportError, RuntimeError) as exc:
@@ -88,6 +98,8 @@ def _call_vllm_reference(inputs):
 def _call_flag_attn(inputs):
     q, k, v, g, beta, scale = inputs
     o, state = chunk_gated_delta_rule(q, k, v, beta, g, head_first=False, scale=scale, output_final_state=True)
+    if test_backend.device == "npu":
+        return o, state
     return o, state.transpose(-1, -2).contiguous()
 
 
@@ -109,30 +121,40 @@ def _assert_close(name: str, actual: torch.Tensor, expected: torch.Tensor) -> No
 def _benchmark_case(dtype: torch.dtype, shape: tuple[int, int, int, int, int]):
     torch.manual_seed(42)
     inputs = _make_inputs(shape, dtype)
-    compare_vllm = test_backend.is_nvidia() and _require_vllm_reference() is not None
-    vllm_ms = None
-    if compare_vllm:
+    reference = None
+    compare_vllm = _require_vllm_reference() is not None
+    if compare_vllm and test_backend.is_nvidia():
         triton.set_allocator(
             lambda size, alignment, stream: torch.empty(size, device=inputs[0].device, dtype=torch.uint8)
         )
-        expected_o, expected_final_state = _call_vllm_reference(inputs)
-        vllm_ms = test_backend.do_bench(
-            benchmark_callable(lambda: _call_vllm_reference(inputs)),
+    if compare_vllm:
+        reference = partial(_call_vllm_reference, inputs)
+        expected_o, expected_final_state = reference()
+    elif _fla_gdn is not None:
+        q, k, v, g, beta, scale = inputs
+        reference = partial(_fla_gdn, q, k, v, g, beta, scale=scale, output_final_state=True)
+
+    baseline_ms = None
+    if reference is not None:
+        baseline_ms = test_backend.do_bench(
+            benchmark_callable(reference),
             warmup=WARMUP, rep=REPETITIONS, return_mode="median"
         )
     with _use_optimized_tle() if _cuda_tle_available() else nullcontext():
-        actual_o, actual_final_state = _call_flag_attn(inputs)
-        if compare_vllm:
-            _assert_close("o", actual_o, expected_o)
-            _assert_close("final_state", actual_final_state, expected_final_state)
-        else:
-            assert torch.isfinite(actual_o).all()
-            assert torch.isfinite(actual_final_state).all()
+        candidate = partial(_call_flag_attn, inputs)
+        if test_backend.device != "npu":
+            actual_o, actual_final_state = candidate()
+            if compare_vllm:
+                _assert_close("o", actual_o, expected_o)
+                _assert_close("final_state", actual_final_state, expected_final_state)
+            else:
+                assert torch.isfinite(actual_o).all()
+                assert torch.isfinite(actual_final_state).all()
         flag_attn_ms = test_backend.do_bench(
-            benchmark_callable(lambda: _call_flag_attn(inputs)),
+            benchmark_callable(candidate),
             warmup=WARMUP, rep=REPETITIONS, return_mode="median"
         )
-    return vllm_ms, flag_attn_ms
+    return baseline_ms, flag_attn_ms
 
 
 def _shape_name(shape: tuple[int, int, int, int, int]) -> str:
@@ -143,29 +165,28 @@ def _dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).removeprefix("torch.")
 
 
-def _speedup(vllm_ms: float | None, flag_attn_ms: float):
-    return vllm_ms / flag_attn_ms if vllm_ms is not None and flag_attn_ms > 0 else None
+def _speedup(baseline_ms: float | None, flag_attn_ms: float):
+    return baseline_ms / flag_attn_ms if baseline_ms is not None and flag_attn_ms > 0 else None
 
 
 def _print_header() -> None:
     print(f"\n{'=' * 92}")
     print("  chunk_gated_delta_rule benchmark — FWD ONLY")
-    print("  provider: vllm_chunk_gated_delta_rule vs flag_attn_chunk_gated_delta_rule")
     print(f"  warmup={WARMUP}ms  rep={REPETITIONS}ms")
     print(f"{'=' * 92}")
     print(
         f"{'B':>3} {'T':>6} {'H':>4} {'K':>4} {'V':>4} {'dtype':>8} "
-        f"{'vllm(ms)':>10} {'flag_attn(ms)':>14} {'vllm/flag_attn':>14}"
+        f"{'baseline(ms)':>12} {'flag_attn(ms)':>14} {'speedup':>9}"
     )
 
 
-def _print_row(dtype, shape, vllm_ms, flag_attn_ms) -> None:
+def _print_row(dtype, shape, baseline_ms, flag_attn_ms) -> None:
     B, T, H, K, V = shape
-    baseline = "N/A" if vllm_ms is None else f"{vllm_ms:.3f}"
-    ratio = _speedup(vllm_ms, flag_attn_ms)
+    baseline = "N/A" if baseline_ms is None else f"{baseline_ms:.3f}"
+    ratio = _speedup(baseline_ms, flag_attn_ms)
     speedup = "N/A" if ratio is None else f"{ratio:.2f}x"
     print(
-        f"{B:>3} {T:>6} {H:>4} {K:>4} {V:>4} {_dtype_name(dtype):>8} {baseline:>10} {flag_attn_ms:>14.3f} {speedup:>14}"
+        f"{B:>3} {T:>6} {H:>4} {K:>4} {V:>4} {_dtype_name(dtype):>8} {baseline:>12} {flag_attn_ms:>14.3f} {speedup:>9}"
     )
 
 
@@ -179,15 +200,15 @@ def _record_result(
     record_property: Callable[[str, object], None] | None,
     dtype: torch.dtype,
     shape: tuple[int, int, int, int, int],
-    vllm_ms: float,
+    baseline_ms: float | None,
     flag_attn_ms: float,
 ) -> None:
     if record_property is None:
         return
     prefix = f"{_shape_name(shape)}_{_dtype_name(dtype)}"
-    record_property(f"{prefix}.vllm_ms", vllm_ms)
+    record_property(f"{prefix}.baseline_ms", baseline_ms)
     record_property(f"{prefix}.flagattention_ms", flag_attn_ms)
-    record_property(f"{prefix}.speedup_vs_vllm", _speedup(vllm_ms, flag_attn_ms))
+    record_property(f"{prefix}.speedup_vs_baseline", _speedup(baseline_ms, flag_attn_ms))
 
 
 @pytest.mark.op_timeout(1200)
@@ -204,11 +225,15 @@ def run_benchmark(
 ) -> None:
     if not test_backend.is_available():
         raise RuntimeError("GDN benchmark requires an available accelerator")
-    compare_vllm = test_backend.is_nvidia() and _require_vllm_reference() is not None
+    baseline = None
+    if _require_vllm_reference() is not None:
+        baseline = "vLLM"
+    elif _fla_gdn is not None:
+        baseline = "FLA"
 
     if record_property is not None:
         record_property("scope", "operator_only")
-        record_property("baseline", "vLLM" if compare_vllm else None)
+        record_property("baseline", baseline)
 
     _print_header()
     for dtype in DTYPES:
@@ -217,21 +242,15 @@ def run_benchmark(
             op_name="chunk_gated_delta_rule",
             dtype=str(dtype),
             mode="operator_gpu_graph" if graph_benchmark_enabled() else "kernel",
-            baseline="vLLM" if compare_vllm else None,
+            baseline=baseline,
             phase="forward",
         )
         print("\ndtype:", dtype)
         for shape in SHAPES:
-            vllm_ms, flag_attn_ms = _benchmark_case(dtype, shape)
-            _print_row(dtype, shape, vllm_ms, flag_attn_ms)
-            recorder.add(shape_detail=shape, latency_base=vllm_ms, latency=flag_attn_ms)
-            _record_result(
-                record_property,
-                dtype,
-                shape,
-                vllm_ms,
-                flag_attn_ms,
-            )
+            baseline_ms, flag_attn_ms = _benchmark_case(dtype, shape)
+            _print_row(dtype, shape, baseline_ms, flag_attn_ms)
+            recorder.add(shape_detail=shape, latency_base=baseline_ms, latency=flag_attn_ms)
+            _record_result(record_property, dtype, shape, baseline_ms, flag_attn_ms)
             test_backend.device_fn.empty_cache()
         recorder.record()
     _print_footer()
