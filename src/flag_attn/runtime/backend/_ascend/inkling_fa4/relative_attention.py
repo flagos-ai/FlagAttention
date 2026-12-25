@@ -30,18 +30,10 @@ def _rel_attn_paged_kernel(
     stride_v_t,
     stride_v_h,
     stride_v_d,
-    stride_rel_t,
-    stride_rel_h,
-    stride_rel_d,
     stride_out_t,
     stride_out_h,
     stride_out_d,
-    stride_po_s,
-    stride_po_t,
-    stride_po_h,
-    stride_pl_s,
-    stride_pl_t,
-    stride_pl_h,
+    total_q,
     stride_bt_b,
     stride_bt_block,
     softmax_scale,
@@ -68,6 +60,9 @@ def _rel_attn_paged_kernel(
     pid_m = tl.program_id(0)
     pid_sh = tl.program_id(1)
     pid_split = tl.program_id(2)
+    # Pair early and late causal tiles on adjacent heads to balance KV work.
+    if CAUSAL and BLOCK_M > 1 and not HAS_LEFT:
+        pid_m = tl.where(pid_sh % 2 == 0, pid_m, tl.num_programs(0) - 1 - pid_m)
     seq = pid_sh // NUM_HEADS
     head = pid_sh - seq * NUM_HEADS
     kv_head = head // KV_GROUP
@@ -78,13 +73,12 @@ def _rel_attn_paged_kernel(
     q_len = q_end - q_start
 
     rows = tl.arange(0, BLOCK_M)
-    token = pid_m * BLOCK_M + rows
-    # Rows past the sequence end duplicate its last token so that the KV range
-    # stays exactly the range the valid rows need.
-    token_c = tl.minimum(token, tl.maximum(q_len - 1, 0))
+    tile_start = pid_m * BLOCK_M
+    token = tile_start + rows
     row_valid = token < q_len
-    q_pos = (k_len - q_len) + token_c
-    q_glob = q_start + token_c
+    first_pos = k_len - q_len + tile_start
+    q_pos = first_pos + rows
+    q_glob = q_start + token
     offs_d = tl.arange(0, BLOCK_D)
     mask_d = offs_d < HEAD_DIM
     mask_v = offs_d < VALUE_HEAD_DIM
@@ -106,9 +100,9 @@ def _rel_attn_paged_kernel(
         kv_lo = 0
         kv_hi = k_len
     if CAUSAL:
-        kv_hi = tl.minimum(kv_hi, tl.max(q_pos) + 1)
+        kv_hi = tl.minimum(kv_hi, first_pos + BLOCK_M)
     if HAS_LEFT:
-        kv_lo = tl.maximum(kv_lo, tl.min(q_pos) - WINDOW_LEFT)
+        kv_lo = tl.maximum(kv_lo, first_pos - WINDOW_LEFT)
 
     m_i = tl.full([BLOCK_M], -float("inf"), tl.float32)
     l_i = tl.zeros([BLOCK_M], tl.float32)
@@ -123,7 +117,7 @@ def _rel_attn_paged_kernel(
         iter_hi = kv_hi
         kv_span = kv_hi - kv_lo
     # Column offsets of the bias row slice: constant for the whole loop.
-    bias_col = tl.arange(0, BLOCK_N) * stride_rel_d
+    bias_col = tl.arange(0, BLOCK_N)
     tl.static_assert(BLOCK_N >= BLOCK_M)
     # Peel the causal boundary tile from the reverse traversal.
     for phase in tl.static_range(2 if BIAS_ALL_IN_RANGE and BLOCK_M > 1 else 1):
@@ -186,12 +180,7 @@ def _rel_attn_paged_kernel(
 
             # Start each bias row at the relative index of the tile's first key.
             bias_start = q_pos - ((iter_hi - 1) - j0)
-            bias_row = (
-                rel_ptr
-                + q_glob * stride_rel_t
-                + head * stride_rel_h
-                + bias_start * stride_rel_d
-            )
+            bias_row = rel_ptr + (q_glob * NUM_HEADS + head) * REL_EXTENT + bias_start
             if BIAS_ALL_IN_RANGE:
                 if BLOCK_M > 1 and phase == 0:
                     # Only the first reverse tile can contain future keys.
@@ -208,15 +197,10 @@ def _rel_attn_paged_kernel(
                         other=0.0,
                     ).to(tl.float32)
             else:
-                rel_dist = bias_start[:, None] + tl.arange(0, BLOCK_N)[None, :]
+                rel_dist = bias_start[:, None] + bias_col[None, :]
                 in_range = (rel_dist >= 0) & (rel_dist < REL_EXTENT)
-                clamp_lo = tl.maximum(rel_dist, 0)
-                safe_idx = tl.minimum(clamp_lo, REL_EXTENT - 1)
                 rel_bias = tl.load(
-                    rel_ptr
-                    + q_glob[:, None] * stride_rel_t
-                    + head[:, None] * stride_rel_h
-                    + safe_idx * stride_rel_d,
+                    bias_row[:, None] + bias_col[None, :],
                     mask=row_valid[:, None] & k_valid[None, :] & in_range,
                     other=0.0,
                 ).to(tl.float32)
@@ -275,20 +259,14 @@ def _rel_attn_paged_kernel(
         l_has = l_i > 0.0
         l_safe = tl.where(l_has, l_i, 1.0)
         lse = tl.where(l_has, m_i + tl.log(l_safe), -float("inf"))
+        partial_row = (pid_split * total_q + q_glob) * NUM_HEADS + head
         tl.store(
-            partial_out_ptr
-            + pid_split * stride_po_s
-            + q_glob[:, None] * stride_po_t
-            + head[:, None] * stride_po_h
-            + offs_d[None, :],
+            partial_out_ptr + partial_row[:, None] * VALUE_HEAD_DIM + offs_d[None, :],
             acc / l_safe[:, None],
             mask=row_valid[:, None] & mask_v[None, :],
         )
         tl.store(
-            partial_lse_ptr
-            + pid_split * stride_pl_s
-            + q_glob * stride_pl_t
-            + head * stride_pl_h,
+            partial_lse_ptr + partial_row,
             lse,
             mask=row_valid,
         )
@@ -309,12 +287,6 @@ def _combine_splits_kernel(
     partial_out_ptr,
     partial_lse_ptr,
     out_ptr,
-    stride_po_s,
-    stride_po_t,
-    stride_po_h,
-    stride_pl_s,
-    stride_pl_t,
-    stride_pl_h,
     stride_out_t,
     stride_out_h,
     stride_out_d,
@@ -339,10 +311,7 @@ def _combine_splits_kernel(
         m_run = tl.maximum(
             m_run,
             tl.load(
-                partial_lse_ptr
-                + s * stride_pl_s
-                + q_idx * stride_pl_t
-                + head * stride_pl_h,
+                partial_lse_ptr + s * total_rows + rows,
                 mask=row_valid,
                 other=-float("inf"),
             ),
@@ -351,21 +320,14 @@ def _combine_splits_kernel(
     acc = tl.zeros([ROWS, BLOCK_D], tl.float32)
     for s in range(0, num_splits):
         lse_s = tl.load(
-            partial_lse_ptr
-            + s * stride_pl_s
-            + q_idx * stride_pl_t
-            + head * stride_pl_h,
+            partial_lse_ptr + s * total_rows + rows,
             mask=row_valid,
             other=-float("inf"),
         )
         weight = tl.where(m_run == -float("inf"), 0.0, tl.exp(lse_s - m_run))
         den += weight
         part = tl.load(
-            partial_out_ptr
-            + s * stride_po_s
-            + q_idx[:, None] * stride_po_t
-            + head[:, None] * stride_po_h
-            + offs_d[None, :],
+            partial_out_ptr + (s * total_rows + rows[:, None]) * HEAD_DIM + offs_d[None, :],
             mask=row_valid[:, None] & mask_d[None, :],
             other=0.0,
         )

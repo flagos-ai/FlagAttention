@@ -13,8 +13,7 @@ import triton
 
 from .relative_attention import _combine_splits_kernel, _rel_attn_paged_kernel
 
-# Short queries use fewer rows and wider KV tiles; longer queries use 64x64
-# tiles to keep the fp32 scores and working state within the Ascend UB.
+# Default tiles for long and short queries, respectively.
 _BLOCK_M = 64
 _BLOCK_N = 64
 _SMALL_Q_BLOCK_M = 16
@@ -22,8 +21,9 @@ _SMALL_Q_BLOCK_N = 128
 _SMALL_Q = 64
 _NUM_WARPS = 4
 _COMBINE_ROWS = 16
-_MAX_HEAD_DIM = 256
+_MAX_HEAD_DIM = 512
 _MAX_SPLITS = 32  # Automatic scheduling limit.
+_MAX_SPLIT_QLEN = 64
 # Target grid size for automatic split-KV scheduling.
 _TARGET_PROGRAMS = 128
 
@@ -31,20 +31,41 @@ _TARGET_PROGRAMS = 128
 def _plan(batch, num_heads, head_dim_q, head_dim_v, block_size,
           rel_extent, max_seqlen_q, num_splits, causal, window_left, window_right,
           kv_upper, contiguous_features):
-    if max(head_dim_q, head_dim_v) > 128:
-        # Bound the UB working set for wide QK or value heads.
-        block_m, block_n = _SMALL_Q_BLOCK_M, _BLOCK_N
-    elif max_seqlen_q == 1 and contiguous_features:
+    block_d = max(16, triton.next_power_of_2(max(head_dim_q, head_dim_v)))
+    if block_d > 128 or not contiguous_features:
+        # Wide heads and strided loads require smaller KV tiles to fit in UB.
+        block_m = _SMALL_Q_BLOCK_M
+        block_n = 16 if block_d > 128 else 32
+    elif max_seqlen_q == 1:
         block_m, block_n = 1, _SMALL_Q_BLOCK_N
+    elif 32 <= max_seqlen_q <= _SMALL_Q and kv_upper <= _BLOCK_N:
+        block_m, block_n = 32, _BLOCK_N
     elif max_seqlen_q <= _SMALL_Q:
-        block_m, block_n = _SMALL_Q_BLOCK_M, _SMALL_Q_BLOCK_N
+        block_m = 32 if window_left is not None and max_seqlen_q >= 32 else _SMALL_Q_BLOCK_M
+        block_n = _SMALL_Q_BLOCK_N
     else:
         block_m, block_n = _BLOCK_M, _BLOCK_N
+        # Wider KV tiles amortize the online softmax when no bias-range mask is needed.
+        if (
+            causal and window_left is None and window_right is None
+            and kv_upper <= rel_extent and num_splits == 1
+            and head_dim_q == head_dim_v == 128
+        ):
+            block_n = 128
     num_q_blocks = triton.cdiv(max_seqlen_q, block_m)
     base_programs = num_q_blocks * batch * num_heads
-    splits = _choose_splits(num_splits, base_programs, kv_upper, block_n, max_seqlen_q)
-    if (block_m == 1 and block_size == 16 and head_dim_q == head_dim_v == 128
-            and triton.cdiv(kv_upper, splits) >= 256):
+    paged_decode = block_m == 1 and block_size == 16 and head_dim_q == head_dim_v == 128
+    splits = _choose_splits(
+        num_splits,
+        base_programs,
+        kv_upper,
+        block_n,
+        max_seqlen_q,
+        paged_decode=paged_decode,
+        contiguous_features=contiguous_features,
+        block_d=block_d,
+    )
+    if paged_decode and triton.cdiv(kv_upper, splits) >= 256:
         block_n = 64
     split_kv = splits > 1
     has_left = window_left is not None
@@ -55,23 +76,36 @@ def _plan(batch, num_heads, head_dim_q, head_dim_v, block_size,
         num_q_blocks,
         block_m,
         block_n,
-        max(16, triton.next_power_of_2(max(head_dim_q, head_dim_v))),
+        block_d,
         has_left,
         has_right,
         bool(causal) and kv_upper <= rel_extent,
     )
 
 
-# Long queries use query-tile parallelism without an additional combine launch.
-_MAX_SPLIT_QLEN = 64
-
-
-def _choose_splits(num_splits, base_programs, kv_upper, block_n, max_seqlen_q):
+def _choose_splits(
+    num_splits,
+    base_programs,
+    kv_upper,
+    block_n,
+    max_seqlen_q,
+    *,
+    paged_decode,
+    contiguous_features,
+    block_d,
+):
     if num_splits > 1:
         return num_splits
-    max_splits = max(1, min(_MAX_SPLITS, triton.cdiv(max(kv_upper, 1), block_n)))
+    # Long queries already have enough query tiles to run in parallel.
     if max_seqlen_q > _MAX_SPLIT_QLEN:
         return 1
+
+    # Avoid partial buffers and a merge launch for short KV spans.
+    unsplit_limit = 2048 if paged_decode else 512
+    if contiguous_features and block_d <= 128 and kv_upper <= unsplit_limit:
+        return 1
+
+    max_splits = max(1, min(_MAX_SPLITS, triton.cdiv(max(kv_upper, 1), block_n)))
     want = max(1, _TARGET_PROGRAMS // max(1, base_programs))
     splits = 1
     while splits < want and splits < max_splits:
@@ -188,7 +222,7 @@ def inkling_fa4_rel_attention(
 
     On Ascend, num_splits=1 selects an automatic split count; values greater
     than one select exactly that count. The common implementation uses one
-    split for num_splits=1. Q/K and V dimensions are limited to 256 here.
+    split for num_splits=1.
     """
     selected = (backend or "auto").strip().lower()
     if selected not in {"auto", "triton", "base", "tle", "triton_tle", "triton-tle"}:
@@ -199,12 +233,9 @@ def inkling_fa4_rel_attention(
            rel_logits, rel_extent, out, max_seqlen_q, window_size, num_splits)
 
     batch_size = cache_seqlens.shape[0]
-    num_heads = q.shape[1]
-    num_kv_heads = key_cache.shape[2]
-    head_dim_q = q.shape[2]
+    total_q, num_heads, head_dim_q = q.shape
+    _, block_size, num_kv_heads, _ = key_cache.shape
     head_dim_v = value_cache.shape[3]
-    block_size = key_cache.shape[1]
-    total_q = q.shape[0]
 
     if out is None:
         out = torch.empty((total_q, num_heads, head_dim_v), dtype=q.dtype, device=q.device)
@@ -237,20 +268,18 @@ def inkling_fa4_rel_attention(
         q.stride(2) == 1 and key_cache.stride(3) == 1 and value_cache.stride(3) == 1,
     )
 
+    # Strided stores in the main kernel can exhaust UB. Split-KV writes
+    # through its own contiguous partial buffer and merges smaller row tiles.
+    dst = out
+    if not split_kv and out.stride(2) != 1:
+        out = torch.empty_like(out, memory_format=torch.contiguous_format)
+
     if split_kv:
-        partial_out = torch.empty(
-            (splits, total_q, num_heads, head_dim_v), dtype=torch.float32, device=q.device
-        )
-        partial_lse = torch.empty(
-            (splits, total_q, num_heads), dtype=torch.float32, device=q.device
-        )
-        po_strides = partial_out.stride()
-        pl_strides = partial_lse.stride()
+        shape = (splits, total_q, num_heads)
+        partial_out = torch.empty((*shape, head_dim_v), dtype=torch.float32, device=q.device)
+        partial_lse = torch.empty(shape, dtype=torch.float32, device=q.device)
     else:
-        partial_out = out
-        partial_lse = out
-        po_strides = (0, 0, 0, 0)
-        pl_strides = (0, 0, 0)
+        partial_out = partial_lse = None
 
     grid = (num_q_blocks, batch_size * h_grid, splits)
     _rel_attn_paged_kernel[grid](
@@ -264,31 +293,12 @@ def inkling_fa4_rel_attention(
         block_table,
         cache_seqlens,
         cu_seqlens_q,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        key_cache.stride(0),
-        key_cache.stride(1),
-        key_cache.stride(2),
-        key_cache.stride(3),
-        value_cache.stride(0),
-        value_cache.stride(1),
-        value_cache.stride(2),
-        value_cache.stride(3),
-        rel_logits.stride(0),
-        rel_logits.stride(1),
-        rel_logits.stride(2),
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        po_strides[0],
-        po_strides[1],
-        po_strides[2],
-        pl_strides[0],
-        pl_strides[1],
-        pl_strides[2],
-        block_table.stride(0),
-        block_table.stride(1),
+        *q.stride(),
+        *key_cache.stride(),
+        *value_cache.stride(),
+        *out.stride(),
+        total_q,
+        *block_table.stride(),
         float(softmax_scale),
         NUM_HEADS=num_heads,
         KV_GROUP=kv_group,
@@ -313,26 +323,22 @@ def inkling_fa4_rel_attention(
 
     if split_kv:
         total_rows = total_q * num_heads
-        combine_grid = (triton.cdiv(total_rows, _COMBINE_ROWS),)
+        # Keep the FP32 accumulator within the original 16 x 128 tile budget.
+        combine_rows = min(_COMBINE_ROWS, _COMBINE_ROWS * 128 // block_d)
+        combine_grid = (triton.cdiv(total_rows, combine_rows),)
         _combine_splits_kernel[combine_grid](
             partial_out,
             partial_lse,
             out,
-            po_strides[0],
-            po_strides[1],
-            po_strides[2],
-            pl_strides[0],
-            pl_strides[1],
-            pl_strides[2],
-            out.stride(0),
-            out.stride(1),
-            out.stride(2),
+            *out.stride(),
             total_rows,
             splits,
             NUM_HEADS=num_heads,
             HEAD_DIM=head_dim_v,
             BLOCK_D=block_d,
-            ROWS=_COMBINE_ROWS,
-            num_warps=4,
+            ROWS=combine_rows,
+            num_warps=_NUM_WARPS,
         )
-    return out
+    if dst is not out:
+        dst.copy_(out)
+    return dst

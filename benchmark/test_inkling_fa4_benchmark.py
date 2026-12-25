@@ -43,7 +43,7 @@ except ModuleNotFoundError:
     from recording import BenchmarkRecorder
 
 from flag_attn import inkling_fa4_rel_attention
-from flag_attn.inkling_fa4 import tle_available
+from flag_attn.inkling_fa4 import inkling_fa4_rel_attention_triton, tle_available
 from flag_attn.testing import backend as test_backend
 
 pytestmark = pytest.mark.inkling_fa4_rel_attention
@@ -51,7 +51,11 @@ pytestmark = pytest.mark.inkling_fa4_rel_attention
 HEAD_DIM = 128
 BLOCK_SIZE = 16
 DTYPE = torch.bfloat16
-BACKEND_NAMES = ("triton", "tle", "official_cute")
+BACKEND_NAMES = (
+    ("triton", "nvidia", "official_cute")
+    if test_backend.is_nvidia()
+    else ("triton", "tle", "official_cute")
+)
 
 
 @dataclass(frozen=True)
@@ -280,6 +284,11 @@ def resolve_backends(names: list[str], flash_root: str | None) -> dict[str, Back
     for name in dict.fromkeys(names):
         if name == "official_cute":
             fn, reason = _load_official_cute(flash_root) if test_backend.is_nvidia() else (None, "CuTe requires NVIDIA")
+        elif name == "triton" and test_backend.is_nvidia():
+            # The public backend="triton" can still select Hopper-specific tiles.
+            fn, reason = inkling_fa4_rel_attention_triton, ""
+        elif name == "nvidia" and test_backend.is_nvidia():
+            fn, reason = partial(inkling_fa4_rel_attention, backend="auto"), ""
         elif name == "tle":
             available, reason = tle_available()
             fn = partial(inkling_fa4_rel_attention, backend=name) if available else None
@@ -297,8 +306,11 @@ def _format_columns(columns: list[tuple[str, int]]) -> str:
     return "  ".join(f"{value:>{width}s}" for value, width in columns)
 
 
-def _print_results(rows, providers) -> None:
-    columns = ["case", *(f"{name} (ms)" for name in providers)]
+def _print_results(rows, providers, primary) -> None:
+    # Keep the provider keys for dispatch and recording. Only the primary
+    # result's display name is shared across devices.
+    labels = ["flagattention" if name == primary else name for name in providers]
+    columns = ["case", *(f"{label} (ms)" for label in labels)]
     widths = [max([len("case")] + [len(row["case"]) for row in rows])]
     widths.extend(max(len(column), 12) for column in columns[1:])
     header = _format_columns(list(zip(columns, widths)))
@@ -307,7 +319,7 @@ def _print_results(rows, providers) -> None:
     print(header)
     print(separator)
     for row in rows:
-        values = [row["case"], *(f"{row[column]:.6f}" for column in columns[1:])]
+        values = [row["case"], *(f"{row[name]:.6f}" for name in providers)]
         print(_format_columns(list(zip(values, widths))), flush=True)
 
 
@@ -341,6 +353,10 @@ class InklingFA4Benchmark(Benchmark):
         for _ in range(3):
             run()
         test_backend.device_fn.synchronize()
+        if test_backend.device == "npu":
+            from triton.backends.ascend.testing import do_bench_npu
+
+            return float(do_bench_npu(run, warmup=self.args.warmup, active=self.args.rep))
         return float(test_backend.do_bench(
             run, warmup=self.args.warmup, rep=self.args.rep,
             return_mode="median",
@@ -359,9 +375,8 @@ class InklingFA4Benchmark(Benchmark):
             self.backends["official_cute"].fn
             if "official_cute" in self.backends else None
         )
-        primary = (
-            "tle" if "tle" in self.backends
-            else ("triton" if "triton" in self.backends else None)
+        primary = next(
+            (name for name in ("nvidia", "tle", "triton") if name in self.backends), None
         )
         self.set_gems(self.backends[primary].fn if primary is not None else None)
         self.init_user_config()
@@ -370,9 +385,10 @@ class InklingFA4Benchmark(Benchmark):
             for (data,) in self.get_input_iter(DTYPE)
         }
 
-        print(f"GPU: {test_backend.get_device_name()} | dtype: bf16 | latency: median ms")
+        metric, unit = ("kernel mean", "iterations") if test_backend.device == "npu" else ("median", "ms")
+        print(f"GPU: {test_backend.get_device_name()} | dtype: bf16 | latency: {metric} ms")
         print(
-            f"warmup={self.args.warmup} ms | rep={self.args.rep} ms "
+            f"warmup={self.args.warmup} {unit} | rep={self.args.rep} {unit} "
             f"| relative logits={self.args.rel}"
         )
         with torch.inference_mode():
@@ -389,10 +405,7 @@ class InklingFA4Benchmark(Benchmark):
                         name: self.get_latency(make_runner(backend, data))
                         for name, backend in self.backends.items()
                     }
-                    rows.append({
-                        "case": case.name,
-                        **{f"{name} (ms)": value for name, value in latencies.items()},
-                    })
+                    rows.append({"case": case.name, **latencies})
                     if primary is not None:
                         recorder.add(
                             shape_detail={
@@ -404,7 +417,7 @@ class InklingFA4Benchmark(Benchmark):
                             backend=primary,
                         )
                 print(f"inkling_fa4-bf16-splits-{splits}-rel-{self.args.rel}:")
-                _print_results(rows, self.backends)
+                _print_results(rows, self.backends, primary)
             recorder.record()
 
 
