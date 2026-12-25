@@ -76,13 +76,6 @@ QUANT_TYPE = "qkpertoken_perhead_vperhead"
 SUPPORTED_TEST_MTP = (1, 2, 4)
 
 
-def _supports_sm90_fp8_backend():
-    return hasattr(torch, "float8_e4m3fn") and (
-        test_backend.supports_operator("hy3_attention_decode_fp8_qk_static")
-        or test_backend.supports_operator("hy3_attention_decode_fp8_qk_dynamic")
-    )
-
-
 @pytest.fixture(autouse=True)
 def _triton_allocator():
     if test_backend.is_available():
@@ -313,7 +306,6 @@ def _pytorch_reference(panel, mtp: int, quant_type: str) -> torch.Tensor:
     return torch.stack(outputs).reshape(batch * mtp, num_head_q, HEAD_DIM)
 
 
-@pytest.mark.skipif(not _supports_sm90_fp8_backend(), reason="requires FP8 storage and an available accelerator")
 @pytest.mark.parametrize("num_batch", [1, 16, 200], ids=lambda value: f"batch{value}")
 @pytest.mark.parametrize("num_seq_q", SUPPORTED_TEST_MTP, ids=lambda value: f"mtp{value}")
 @pytest.mark.parametrize("max_seq_kv", [1024, 4096], ids=lambda value: f"kv{value}")
@@ -327,7 +319,13 @@ def _pytorch_reference(panel, mtp: int, quant_type: str) -> torch.Tensor:
 @pytest.mark.parametrize("new_kv_included", [True])
 @pytest.mark.parametrize("use_output", [False])
 @pytest.mark.parametrize("splitk", [True])
-@pytest.mark.parametrize("use_dynamic_sched", [False, True])
+@pytest.mark.parametrize(
+    "use_dynamic_sched",
+    [
+        pytest.param(False, marks=test_backend.hy3_marks("fp8_qk_static")),
+        pytest.param(True, marks=test_backend.hy3_marks("fp8_qk_dynamic")),
+    ],
+)
 @pytest.mark.parametrize("kvcache_shape", ["NHD", "HND"])
 @torch.no_grad()
 def test_attn_fp8_sm90(
@@ -344,8 +342,6 @@ def test_attn_fp8_sm90(
     kvcache_shape: str,
 ):
     variant = "fp8_qk_dynamic" if use_dynamic_sched else "fp8_qk_static"
-    if not test_backend.supports_operator(f"hy3_attention_decode_{variant}"):
-        pytest.skip("selected Hy3 decode variant is unavailable on this device")
     assert block_size == BLOCK_SIZE
     assert head_dim == HEAD_DIM
     assert new_kv_included
@@ -362,10 +358,9 @@ def test_attn_fp8_sm90(
         kvcache_shape,
         QUANT_TYPE,
     )
-    schedule = "dynamic" if use_dynamic_sched else "static"
     inputs = _inputs(panel)
-    workspace = hy3_attention_prepare(inputs, variant=f"fp8_qk_{schedule}")
-    actual = hy3_attention(inputs, workspace, stage="decode", variant=f"fp8_qk_{schedule}").detach().clone()
+    workspace = hy3_attention_prepare(inputs, variant=variant)
+    actual = hy3_attention(inputs, workspace, stage="decode", variant=variant).detach().clone()
     expected = _pytorch_reference(panel, num_seq_q, QUANT_TYPE)
     test_backend.device_fn.synchronize()
 

@@ -62,76 +62,126 @@ DynamicBF16Workspace = AscendBF16MTP1Workspace
 
 
 def _validate(inputs: DynamicBF16Inputs) -> tuple[int, int, int]:
-    if inputs.layout not in ("NHD", "HND"):
+    q = inputs.q
+    k_cache = inputs.k_cache
+    v_cache = inputs.v_cache
+    block_ids = inputs.block_ids
+    kv_lens = inputs.kv_lens
+    layout = inputs.layout
+
+    if layout not in ("NHD", "HND"):
         raise ValueError("layout must be 'NHD' or 'HND'")
-    if inputs.q.dtype != torch.bfloat16 or inputs.q.ndim != 3 or inputs.q.shape[-1] != HEAD_DIM:
+    if q.dtype != torch.bfloat16 or q.ndim != 3 or q.shape[-1] != HEAD_DIM:
         raise ValueError("q must be BF16 [batch * MTP, Hq, 128]")
-    if inputs.q.stride(2) != 1:
+    if q.stride(2) != 1:
         raise ValueError("q head dimension must be contiguous")
-    if inputs.mtp not in (1, 2, 3, 4):
+
+    batch = kv_lens.numel()
+    q_leading = q.shape[0]
+    if batch == 0 or q_leading % batch:
+        raise ValueError("q leading dimension must equal batch * MTP")
+    mtp = q_leading // batch
+    if mtp not in (1, 2, 3, 4):
         raise NotImplementedError("Ascend BF16 dynamic decode supports MTP=1, MTP=2, MTP=3, or MTP=4")
 
-    tensors = (
-        inputs.q,
-        inputs.k_cache,
-        inputs.v_cache,
-        inputs.block_ids,
-        inputs.kv_lens,
-    )
-    if inputs.q.device.type != "npu":
+    dev = q.device
+    if dev.type != "npu":
         raise ValueError("Ascend BF16 dynamic decode requires NPU tensors")
-    if any(tensor.device != inputs.q.device for tensor in tensors[1:]):
+    if (
+        k_cache.device != dev
+        or v_cache.device != dev
+        or block_ids.device != dev
+        or kv_lens.device != dev
+    ):
         raise ValueError("all inputs must be on the same NPU device")
 
-    for name, cache in (("k_cache", inputs.k_cache), ("v_cache", inputs.v_cache)):
-        if cache.dtype != torch.bfloat16:
-            raise ValueError(f"{name} must be bfloat16")
-        if cache.ndim != 4 or cache.shape[1] != BLOCK_SIZE or cache.shape[3] != HEAD_DIM:
-            raise ValueError(f"{name} must have logical shape [block,64,Hkv,128]")
-        if cache.stride(3) != 1:
-            raise ValueError(f"{name} head dimension must be contiguous")
-    if inputs.block_ids.dtype != torch.int32 or inputs.block_ids.ndim != 2:
+    if k_cache.dtype != torch.bfloat16:
+        raise ValueError("k_cache must be bfloat16")
+    if k_cache.ndim != 4 or k_cache.shape[1] != BLOCK_SIZE or k_cache.shape[3] != HEAD_DIM:
+        raise ValueError("k_cache must have logical shape [block,64,Hkv,128]")
+    if k_cache.stride(3) != 1:
+        raise ValueError("k_cache head dimension must be contiguous")
+    if v_cache.dtype != torch.bfloat16:
+        raise ValueError("v_cache must be bfloat16")
+    if v_cache.ndim != 4 or v_cache.shape[1] != BLOCK_SIZE or v_cache.shape[3] != HEAD_DIM:
+        raise ValueError("v_cache must have logical shape [block,64,Hkv,128]")
+    if v_cache.stride(3) != 1:
+        raise ValueError("v_cache head dimension must be contiguous")
+
+    if block_ids.dtype != torch.int32 or block_ids.ndim != 2:
         raise ValueError("block_ids must be rank-2 int32")
-    if inputs.kv_lens.dtype != torch.int32 or inputs.kv_lens.ndim != 1:
+    if kv_lens.dtype != torch.int32 or kv_lens.ndim != 1:
         raise ValueError("kv_lens must be rank-1 int32")
 
-    hq = int(inputs.q.shape[1])
-    hkv = int(inputs.k_cache.shape[2])
+    hq = int(q.shape[1])
+    hkv = int(k_cache.shape[2])
     if (hkv, hq) not in ((1, 8), (4, 32)):
         raise ValueError("BF16 dynamic decode requires official GQA8 heads")
-    if inputs.v_cache.shape[2] != hkv:
+    if v_cache.shape[2] != hkv:
         raise ValueError("K and V caches must have the same number of heads")
     if hkv > 1:
-        inferred_k = "HND" if inputs.k_cache.stride(2) > inputs.k_cache.stride(1) else "NHD"
-        inferred_v = "HND" if inputs.v_cache.stride(2) > inputs.v_cache.stride(1) else "NHD"
-        if inferred_k != inputs.layout or inferred_v != inputs.layout:
+        inferred_k = "HND" if k_cache.stride(2) > k_cache.stride(1) else "NHD"
+        inferred_v = "HND" if v_cache.stride(2) > v_cache.stride(1) else "NHD"
+        if inferred_k != layout or inferred_v != layout:
             raise ValueError("explicit layout does not match cache strides")
-    return inputs.mtp, hq, hkv
+    return mtp, hq, hkv
 
 
 def prepare_dynamic_bf16_workspace(
     inputs: DynamicBF16Inputs,
 ) -> DynamicBF16Workspace:
-    _validate(inputs)
-    if inputs.mtp == 1:
-        return prepare_ascend_bf16_mtp1_workspace(inputs)
-    if inputs.mtp == 2:
-        return prepare_ascend_bf16_mtp2_workspace(inputs)
-    if inputs.mtp == 3:
-        return prepare_ascend_bf16_mtp3_workspace(inputs)
-    return prepare_ascend_bf16_mtp4_workspace(inputs)
+    mtp, _, _ = _validate(inputs)
+    if mtp == 1:
+        ws = prepare_ascend_bf16_mtp1_workspace(inputs)
+    elif mtp == 2:
+        ws = prepare_ascend_bf16_mtp2_workspace(inputs)
+    elif mtp == 3:
+        ws = prepare_ascend_bf16_mtp3_workspace(inputs)
+    else:
+        ws = prepare_ascend_bf16_mtp4_workspace(inputs)
+    ws._validated_key = (
+        inputs.q,
+        inputs.k_cache,
+        inputs.v_cache,
+        inputs.block_ids,
+        inputs.kv_lens,
+        inputs.layout,
+    )
+    ws._validated_mtp = mtp
+    return ws
 
 
 def attention_decode_bf16_dynamic(
     inputs: DynamicBF16Inputs,
     workspace: DynamicBF16Workspace,
 ) -> torch.Tensor:
-    _validate(inputs)
-    if inputs.mtp == 1:
+    vkey = getattr(workspace, "_validated_key", None)
+    if (
+        vkey is not None
+        and inputs.q is vkey[0]
+        and inputs.k_cache is vkey[1]
+        and inputs.v_cache is vkey[2]
+        and inputs.block_ids is vkey[3]
+        and inputs.kv_lens is vkey[4]
+        and inputs.layout == vkey[5]
+    ):
+        mtp = workspace._validated_mtp
+    else:
+        mtp, _, _ = _validate(inputs)
+        workspace._validated_key = (
+            inputs.q,
+            inputs.k_cache,
+            inputs.v_cache,
+            inputs.block_ids,
+            inputs.kv_lens,
+            inputs.layout,
+        )
+        workspace._validated_mtp = mtp
+    if mtp == 1:
         return attention_decode_ascend_bf16_mtp1(inputs, workspace)
-    if inputs.mtp == 2:
+    if mtp == 2:
         return attention_decode_ascend_bf16_mtp2(inputs, workspace)
-    if inputs.mtp == 3:
+    if mtp == 3:
         return attention_decode_ascend_bf16_mtp3(inputs, workspace)
     return attention_decode_ascend_bf16_mtp4(inputs, workspace)
 

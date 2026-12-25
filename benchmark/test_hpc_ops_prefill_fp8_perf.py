@@ -15,12 +15,16 @@
 
 import math
 from dataclasses import dataclass
-from statistics import median
 
 import pytest
 import torch
-
 from flag_attn.testing import backend as test_backend
+
+pytestmark = (
+    [pytest.mark.skip(reason="Ascend excludes HY3 FP8 prefill")]
+    if test_backend.device == "npu"
+    else test_backend.hy3_marks("prefill_fp8")
+)
 
 try:
     from benchmark.recording import benchmark_metric, record_benchmark_result
@@ -68,8 +72,8 @@ KV_HEADS = 4
 HEAD_DIM = 128
 MASK_SKIP_RATIO = 0.75
 SEED = 10086
-DEFAULT_GRAPH_WARMUP = 5
-DEFAULT_GRAPH_ITERS = 50
+DEFAULT_WARMUP_MS = 5
+DEFAULT_REP_MS = 50
 
 
 @dataclass(frozen=True)
@@ -130,8 +134,8 @@ def _print_performance_table():
         return "| " + " | ".join(value.ljust(widths[index]) for index, value in enumerate(row)) + " |"
 
     first = PERF_RESULTS[0]
-    print("\n\nBSA FP8 prefill performance summary (CUDA Graph replay median)")
-    print(f"Warmup replays: {first['warmup']}; Timed samples: {first['repetitions']}")
+    print("\n\nBSA FP8 prefill performance summary (do_bench median)")
+    print(f"Warmup: {first['warmup_ms']} ms; Measurement: {first['rep_ms']} ms")
     print(separator)
     print(format_row(rows[0]))
     print(separator)
@@ -262,7 +266,7 @@ def _make_inputs(q_len, kv_len, quant_type, masked, kv_layout):
     )
 
 
-def _requested_count(request, option, default):
+def _requested_ms(request, option, default):
     invocation_args = tuple(map(str, request.config.invocation_params.args))
     explicitly_set = any(arg == option or arg.startswith(f"{option}=") for arg in invocation_args)
     return int(request.config.getoption(option)) if explicitly_set else default
@@ -272,47 +276,6 @@ def _selected_flagattention_impl():
     return "NVIDIA dispatch" if test_backend.has_specialization("hy3_attention") else "Triton"
 
 
-def _bench_cuda_graph(call_fn, warmup, repetitions):
-    """Measure CUDA Graph replay with CUDA events, matching hpc-ops-sc."""
-    if not test_backend.graph_available() or not hasattr(test_backend.device_fn, "Event"):
-        return test_backend.do_bench(call_fn, warmup=warmup, rep=repetitions, return_mode="median")
-    # Compile/autotune and initialize both provider dispatch paths before
-    # capture.  None of this host-side setup belongs to kernel timing.
-    call_fn()
-    for _ in range(warmup):
-        call_fn()
-    test_backend.device_fn.synchronize()
-
-    capture_stream = test_backend.device_fn.Stream()
-    capture_stream.wait_stream(test_backend.device_fn.current_stream())
-    with test_backend.device_fn.stream(capture_stream):
-        graph = test_backend.device_fn.CUDAGraph()
-        with test_backend.device_fn.graph(graph, stream=capture_stream):
-            call_fn()
-    test_backend.device_fn.current_stream().wait_stream(capture_stream)
-    for _ in range(warmup):
-        graph.replay()
-    test_backend.device_fn.synchronize()
-
-    events = [
-        (
-            test_backend.device_fn.Event(enable_timing=True),
-            test_backend.device_fn.Event(enable_timing=True),
-        )
-        for _ in range(repetitions)
-    ]
-    for start, end in events:
-        start.record()
-        graph.replay()
-        end.record()
-    test_backend.device_fn.synchronize()
-    return float(median(start.elapsed_time(end) for start, end in events))
-
-
-@pytest.mark.hy3_attention
-@pytest.mark.skipif(
-    not test_backend.supports_operator("hy3_attention"), reason=test_backend.skip_reason("hy3_attention")
-)
 @pytest.mark.parametrize("q_len,kv_len", CASES)
 @pytest.mark.parametrize("quant_type", [0, 1])
 @pytest.mark.parametrize("masked", [False, True])
@@ -342,9 +305,9 @@ def test_attention_blocksparse_prefill_fp8_perf(request, q_len, kv_len, quant_ty
             baseline="hpc CUDA" if hpc_ms is not None else None,
         )
 
-    warmup = _requested_count(request, "--warmup", DEFAULT_GRAPH_WARMUP)
-    repetitions = _requested_count(request, "--iter", DEFAULT_GRAPH_ITERS)
-    if warmup < 0 or repetitions < 1:
+    warmup_ms = _requested_ms(request, "--warmup", DEFAULT_WARMUP_MS)
+    rep_ms = _requested_ms(request, "--iter", DEFAULT_REP_MS)
+    if warmup_ms < 0 or rep_ms < 1:
         raise ValueError("--warmup must be >= 0 and --iter must be >= 1")
     flagattention_impl = _selected_flagattention_impl()
     flagattention_output = torch.empty_like(inputs.q, dtype=torch.bfloat16)
@@ -367,7 +330,7 @@ def test_attention_blocksparse_prefill_fp8_perf(request, q_len, kv_len, quant_ty
             sparsity_bucket=inputs.sparsity_bucket,
         )
 
-    flagattention_ms = _bench_cuda_graph(run_flagattention, warmup, repetitions)
+    flagattention_ms = test_backend.do_bench(run_flagattention, warmup=warmup_ms, rep=rep_ms, return_mode="median")
 
     if hpc is None:
         PERF_RESULTS.append(
@@ -381,8 +344,8 @@ def test_attention_blocksparse_prefill_fp8_perf(request, q_len, kv_len, quant_ty
                 "flagattention_impl": flagattention_impl,
                 "flagattention_ms": flagattention_ms,
                 "hpc_ms": None,
-                "warmup": warmup,
-                "repetitions": repetitions,
+                "warmup_ms": warmup_ms,
+                "rep_ms": rep_ms,
             }
         )
         record_result(flagattention_ms, None)
@@ -412,7 +375,7 @@ def test_attention_blocksparse_prefill_fp8_perf(request, q_len, kv_len, quant_ty
             output=hpc_output,
         )
 
-    hpc_ms = _bench_cuda_graph(run_hpc_cuda, warmup, repetitions)
+    hpc_ms = test_backend.do_bench(run_hpc_cuda, warmup=warmup_ms, rep=rep_ms, return_mode="median")
     record_result(flagattention_ms, hpc_ms)
     PERF_RESULTS.append(
         {
@@ -425,7 +388,7 @@ def test_attention_blocksparse_prefill_fp8_perf(request, q_len, kv_len, quant_ty
             "flagattention_impl": flagattention_impl,
             "flagattention_ms": flagattention_ms,
             "hpc_ms": hpc_ms,
-            "warmup": warmup,
-            "repetitions": repetitions,
+            "warmup_ms": warmup_ms,
+            "rep_ms": rep_ms,
         }
     )

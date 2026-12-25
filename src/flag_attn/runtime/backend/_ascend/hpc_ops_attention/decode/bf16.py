@@ -25,17 +25,36 @@ Backend entry points are registered only in ``_ascend/__init__.py``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+import re
 
 import torch
 import triton
 import triton.language as tl
 import triton.experimental.tle as tle  # noqa: F401
+from triton.compiler.errors import CompilationError, MLIRCompilationError
+from triton.experimental.tle.language import raw
 from triton.experimental.tle.language.dsa import (
     tile_alloc,
     tile_copy,
     tile_to_tensor,
 )
+from triton.experimental.tle.language.dsa.ascend import (
+    PIPE,
+    sync_block_set,
+    sync_block_wait,
+)
+from triton.experimental.tle.raw import dialect
+from triton.experimental.tle.raw.cann.runtime import _find_ccec, _find_llvm_link
 
+from .launch import (
+    _ENTER_CALLS,
+    _EXIT_CALLS,
+    _get_raw_stream,
+    cached_launch,
+    resolve_launcher,
+)
 from .mtp_reduce import (
     _bf16_mtp_finalize_groups_kernel,
     _bf16_mtp_finalize_kernel,
@@ -49,7 +68,7 @@ USE_TLE = False
 PAGES_PER_SPLIT = 8
 # Candidate MTP1 split sizes, in 64-token pages. Longer splits amortize program
 # overhead but add tail-page work; limit candidates to bound L1 scratch use.
-PAGES_PER_SPLIT_CHOICES = (8, 16)
+PAGES_PER_SPLIT_CHOICES = (8, 16, 32)
 # Relative program and per-page costs used by the MTP1 split-size model.
 # Both weights use microsecond units; only their ratio affects selection.
 PRODUCER_PROGRAM_COST_US = 0.133
@@ -57,7 +76,792 @@ PRODUCER_PAGE_COST_US = 0.0522
 # Pages combined in one MTP1 PV dot. The gather kernel places them in a
 # contiguous scratch operand while QK continues to read the paged cache.
 PAGES_PER_DOT = 8
-SPLITS_PER_REDUCTION = 16
+SPLITS_PER_REDUCTION = 32
+RAW_TILE_TOKENS = 512
+_RAW_SOURCE = Path(__file__).with_name("raw_gather_pages.cpp")
+
+
+@lru_cache(maxsize=1)
+def _raw_toolchain_available() -> bool:
+    if not _RAW_SOURCE.is_file():
+        return False
+    try:
+        _find_llvm_link(_find_ccec())
+    except RuntimeError:
+        return False
+    return True
+
+
+def _supports_raw_decode(inputs) -> bool:
+    if inputs.q.dtype != torch.bfloat16:
+        return False
+    if inputs.k_cache.shape[1] != 64 or inputs.k_cache.shape[3] != 128:
+        return False
+    for cache in (inputs.k_cache, inputs.v_cache):
+        strides = cache.stride()
+        if (
+            strides[3] != 1
+            or cache.data_ptr() % 32 != 0
+            or not (128 <= strides[1] <= 65535)
+            or any(stride % 16 != 0 for stride in strides[:3])
+        ):
+            return False
+    return True
+
+
+@lru_cache(maxsize=16)
+def _zero_page(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    zeros = torch.zeros((64, 128), dtype=dtype, device=device)
+    torch.npu.synchronize(device)
+    return zeros
+
+
+if _RAW_SOURCE.is_file():
+    @dialect(
+        name="cann",
+        file=str(_RAW_SOURCE),
+        extern_func_name="hy3_gather_pages_bf16",
+        pipeline={"core": "cube", "pipe": "PIPE_MTE2"},
+    )
+    def _gather_pages(*args):
+        ...
+else:
+    _gather_pages = None
+
+
+@triton.jit
+def _load_pages(
+    source,
+    page_ids,
+    zeros,
+    end,
+    WIDTH: tl.constexpr,
+    TILE: tl.constexpr,
+    PAGE_STRIDE: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+):
+    return raw.call(
+        _gather_pages,
+        [
+            source,
+            page_ids,
+            zeros,
+            tl.full((), TILE, tl.int64),
+            tl.full((), WIDTH, tl.int64),
+            tl.full((), PAGE_STRIDE, tl.int64),
+            tl.full((), ROW_STRIDE, tl.int64),
+            tl.full((), 0, tl.int64),
+            end.to(tl.int64),
+            tl.full((TILE, WIDTH), 0, tl.bfloat16),
+        ],
+        output_indices=[9],
+    )
+
+
+@triton.jit
+def _bf16_mtp1_raw_kernel(
+    TASK_MAP,
+    Q,
+    K,
+    V,
+    BLOCK_IDS,
+    KV_LENS,
+    ZEROS,
+    SPLIT_OUT,
+    SPLIT_LSE,
+    OUT,
+    CACHE_ROWS: tl.constexpr,
+    TABLE_WIDTH: tl.constexpr,
+    HEADS_PER_GROUP: tl.constexpr,
+    D: tl.constexpr,
+    TILE: tl.constexpr,
+    TILES_PER_SPLIT: tl.constexpr,
+    Q_SB: tl.constexpr,
+    Q_SH: tl.constexpr,
+    K_SBLOCK: tl.constexpr,
+    K_STOKEN: tl.constexpr,
+    K_SHEAD: tl.constexpr,
+    V_SBLOCK: tl.constexpr,
+    V_STOKEN: tl.constexpr,
+    V_SHEAD: tl.constexpr,
+    BID_SB: tl.constexpr,
+    SO_SB: tl.constexpr,
+    SO_SP: tl.constexpr,
+    SO_SH: tl.constexpr,
+    SL_SB: tl.constexpr,
+    SL_SP: tl.constexpr,
+    O_SB: tl.constexpr,
+    O_SH: tl.constexpr,
+    USE_TASK_MAP: tl.constexpr,
+    DIRECT_OUTPUT: tl.constexpr,
+):
+    if USE_TASK_MAP:
+        task = tl.program_id(0) * 3
+        batch = tl.load(TASK_MAP + task)
+        hkv = tl.load(TASK_MAP + task + 1)
+        split_id = tl.load(TASK_MAP + task + 2)
+    else:
+        batch = tl.program_id(0)
+        hkv = tl.program_id(1)
+        split_id = tl.program_id(2)
+
+    seq_len = tl.load(KV_LENS + batch)
+    split_start = split_id * (TILES_PER_SPLIT * TILE)
+    if split_start >= seq_len:
+        return
+
+    q_ptr = tl.make_block_ptr(
+        base=Q + batch * Q_SB + hkv * HEADS_PER_GROUP * Q_SH,
+        shape=(HEADS_PER_GROUP, D),
+        strides=(Q_SH, 1),
+        offsets=(0, 0),
+        block_shape=(HEADS_PER_GROUP, D),
+        order=(1, 0),
+    )
+    q = tl.load(q_ptr)
+
+    k_src = tl.make_block_ptr(
+        K + hkv.to(tl.int64) * K_SHEAD,
+        (CACHE_ROWS, D),
+        (K_STOKEN, 1),
+        (0, 0),
+        (TILE, D),
+        (1, 0),
+    )
+    v_src = tl.make_block_ptr(
+        V + hkv.to(tl.int64) * V_SHEAD,
+        (CACHE_ROWS, D),
+        (V_STOKEN, 1),
+        (0, 0),
+        (TILE, D),
+        (1, 0),
+    )
+    zero_page = tl.make_block_ptr(ZEROS, (64, D), (D, 1), (0, 0), (64, D), (1, 0))
+    scale = tl.rsqrt(tl.full((), D, tl.float32)) * 1.4426950408889634
+    offs_n = tl.arange(0, TILE)
+    pages_per_tile: tl.constexpr = TILE // 64
+    table_base = BLOCK_IDS + batch.to(tl.int64) * BID_SB
+
+    if TILES_PER_SPLIT == 1:
+        first_page = split_start // 64
+        valid_end = tl.minimum(TILE, seq_len - split_start)
+        page_ids = tl.make_block_ptr(
+            table_base,
+            (TABLE_WIDTH, 1),
+            (1, 1),
+            (first_page, 0),
+            (pages_per_tile, 1),
+            (1, 0),
+        )
+        key = _load_pages(k_src, page_ids, zero_page, valid_end, D, TILE, K_SBLOCK, K_STOKEN)
+        scores = tl.dot(q, tl.trans(key)) * scale
+        value = _load_pages(v_src, page_ids, zero_page, valid_end, D, TILE, V_SBLOCK, V_STOKEN)
+        scores = tl.where((offs_n < valid_end)[None, :], scores, -float("inf"))
+        row_max = tl.max(scores, 1)
+        p = tl.exp2(scores - row_max[:, None])
+        split_sum = tl.sum(p, 1)
+        acc = tl.dot(p.to(tl.bfloat16), value)
+    else:
+        row_max = tl.full((HEADS_PER_GROUP,), -1.0e30, tl.float32)
+        split_sum = tl.zeros((HEADS_PER_GROUP,), tl.float32)
+        acc = tl.zeros((HEADS_PER_GROUP, D), tl.float32)
+        split_end = tl.minimum(split_start + TILES_PER_SPLIT * TILE, seq_len)
+        for tile_idx in tl.static_range(0, TILES_PER_SPLIT):
+            tile_start = split_start + tile_idx * TILE
+            if tile_start < split_end:
+                first_page = tile_start // 64
+                valid_end = tl.minimum(TILE, split_end - tile_start)
+                page_ids = tl.make_block_ptr(
+                    table_base,
+                    (TABLE_WIDTH, 1),
+                    (1, 1),
+                    (first_page, 0),
+                    (pages_per_tile, 1),
+                    (1, 0),
+                )
+                key = _load_pages(k_src, page_ids, zero_page, valid_end, D, TILE, K_SBLOCK, K_STOKEN)
+                scores = tl.dot(q, tl.trans(key)) * scale
+                value = _load_pages(v_src, page_ids, zero_page, valid_end, D, TILE, V_SBLOCK, V_STOKEN)
+                scores = tl.where((offs_n < valid_end)[None, :], scores, -float("inf"))
+                next_max = tl.maximum(row_max, tl.max(scores, 1))
+                rescale = tl.exp2(row_max - next_max)
+                p = tl.exp2(scores - next_max[:, None])
+                split_sum = split_sum * rescale + tl.sum(p, 1)
+                acc = tl.dot(p.to(tl.bfloat16), value, acc * rescale[:, None])
+                row_max = next_max
+
+    partial = acc / tl.where(split_sum > 0.0, split_sum, 1.0)[:, None]
+    offs_h = tl.arange(0, HEADS_PER_GROUP)
+    offs_d = tl.arange(0, D)
+    hq = hkv * HEADS_PER_GROUP + offs_h
+    if DIRECT_OUTPUT:
+        tl.store(OUT + batch * O_SB + hq[:, None] * O_SH + offs_d[None, :], partial)
+    else:
+        tl.store(
+            SPLIT_OUT + batch * SO_SB + split_id * SO_SP + hq[:, None] * SO_SH + offs_d[None, :],
+            partial,
+        )
+        tl.store(
+            SPLIT_LSE + batch * SL_SB + split_id * SL_SP + hq,
+            tl.log2(split_sum) + row_max,
+        )
+
+
+@triton.jit
+def _bf16_mtp1_bucket_raw_kernel(
+    TASK_MAP,
+    Q,
+    K,
+    V,
+    BLOCK_IDS,
+    KV_LENS,
+    ZEROS,
+    SPLIT_OUT,
+    SPLIT_LSE,
+    OUT,
+    KV_ROWS: tl.constexpr,
+    MAX_BLOCKS: tl.constexpr,
+    HEADS_PER_GROUP: tl.constexpr,
+    D: tl.constexpr,
+    TILE: tl.constexpr,
+    MAX_TASKS: tl.constexpr,
+    Q_SB: tl.constexpr,
+    Q_SH: tl.constexpr,
+    K_SBLOCK: tl.constexpr,
+    K_STOKEN: tl.constexpr,
+    K_SHEAD: tl.constexpr,
+    V_SBLOCK: tl.constexpr,
+    V_STOKEN: tl.constexpr,
+    V_SHEAD: tl.constexpr,
+    BID_SB: tl.constexpr,
+    H_Q: tl.constexpr,
+    O_SB: tl.constexpr,
+    O_SH: tl.constexpr,
+):
+    """20-CTA persistent bucketed MTP1 decode with direct-output fast path."""
+    cta = tl.program_id(0)
+    offs_h = tl.arange(0, HEADS_PER_GROUP)
+    offs_d = tl.arange(0, D)
+    offs_t = tl.arange(0, TILE)
+    scale = tl.rsqrt(tl.full((), D, tl.float32)) * 1.4426950408889634
+
+    slot = 0
+    has_task = True
+    while (slot < MAX_TASKS) & has_task:
+        base = (cta * MAX_TASKS + slot) * 6
+        batch = tl.load(TASK_MAP + base + 0)
+        has_task = batch >= 0
+        if has_task:
+            hkv = tl.load(TASK_MAP + base + 1)
+            first_page = tl.load(TASK_MAP + base + 2)
+            num_pages = tl.load(TASK_MAP + base + 3)
+            chunk_id = tl.load(TASK_MAP + base + 4)
+            is_only = tl.load(TASK_MAP + base + 5)
+
+            seq_len = tl.load(KV_LENS + batch)
+            hq = hkv * HEADS_PER_GROUP + offs_h
+            q = tl.load(Q + batch * Q_SB + hq[:, None] * Q_SH + offs_d[None, :])
+
+            row_max = tl.full((HEADS_PER_GROUP,), -float("inf"), tl.float32)
+            split_sum = tl.zeros((HEADS_PER_GROUP,), tl.float32)
+            split_acc = tl.zeros((HEADS_PER_GROUP, D), tl.float32)
+
+            p_off = 0
+            TILE_PAGES: tl.constexpr = TILE // 64
+            while p_off < num_pages:
+                cur_page = first_page + p_off
+                rem_tokens = seq_len - cur_page * 64
+                tile_pages = tl.minimum(TILE_PAGES, num_pages - p_off)
+                end = tl.minimum(tile_pages * 64, rem_tokens)
+                page_ids = tl.make_block_ptr(
+                    base=BLOCK_IDS + batch * BID_SB,
+                    shape=(cur_page + TILE_PAGES, 1),
+                    strides=(1, 1),
+                    offsets=(cur_page, 0),
+                    block_shape=(TILE_PAGES, 1),
+                    order=(1, 0),
+                )
+                k = _load_pages(K + hkv * K_SHEAD, page_ids, ZEROS, end, D, TILE, K_SBLOCK, K_STOKEN)
+                scores = tl.dot(q, tl.trans(k)) * scale
+                scores = tl.where(offs_t[None, :] < end, scores, -float("inf"))
+                tile_max = tl.max(scores, axis=1)
+                new_max = tl.maximum(row_max, tile_max)
+                rescale = tl.exp2(row_max - new_max)
+                p = tl.exp2(scores - new_max[:, None])
+                v = _load_pages(V + hkv * V_SHEAD, page_ids, ZEROS, end, D, TILE, V_SBLOCK, V_STOKEN)
+                split_sum = split_sum * rescale + tl.sum(p, axis=1)
+                split_acc = split_acc * rescale[:, None] + tl.dot(p.to(tl.bfloat16), v)
+                row_max = new_max
+                p_off += TILE_PAGES
+
+            partial = split_acc / split_sum[:, None]
+            if is_only == 1:
+                tl.store(OUT + batch * O_SB + hq[:, None] * O_SH + offs_d[None, :], partial.to(tl.bfloat16))
+            else:
+                so_row = (batch * 20 + chunk_id) * H_Q + hq
+                tl.store(SPLIT_OUT + so_row[:, None] * D + offs_d[None, :], partial)
+                tl.store(SPLIT_LSE + so_row, row_max + tl.log2(split_sum))
+        slot += 1
+
+
+@triton.jit
+def _bf16_mtp1_flatten_tiles_kernel(
+    TASK_MAP,
+    KV_LENS,
+    TILE_MAP,
+    TILE_COUNTS,
+    MAX_TASKS: tl.constexpr,
+    MAX_TILES: tl.constexpr,
+    TILE_PAGES: tl.constexpr,
+):
+    """Flatten per-CTA tasks into a continuous tile queue for non-draining RING=2 pipelining."""
+    cta = tl.program_id(0)
+    slot = 0
+    t_idx = 0
+    has_task = True
+    while (slot < MAX_TASKS) & has_task:
+        base = (cta * MAX_TASKS + slot) * 6
+        batch = tl.load(TASK_MAP + base + 0)
+        if batch < 0:
+            has_task = False
+        else:
+            hkv = tl.load(TASK_MAP + base + 1)
+            first_page = tl.load(TASK_MAP + base + 2)
+            num_pages = tl.load(TASK_MAP + base + 3)
+            chunk_id = tl.load(TASK_MAP + base + 4)
+            is_only = tl.load(TASK_MAP + base + 5)
+            seq_len = tl.load(KV_LENS + batch)
+            num_tiles = (num_pages + TILE_PAGES - 1) // TILE_PAGES
+            t = 0
+            while t < num_tiles:
+                p_off = t * TILE_PAGES
+                cur_page = first_page + p_off
+                rem_tokens = seq_len - cur_page * 64
+                tile_pages = tl.minimum(TILE_PAGES, num_pages - p_off)
+                end = tl.minimum(tile_pages * 64, rem_tokens)
+                flags = (1 if t == 0 else 0) + (2 if t == num_tiles - 1 else 0) + (4 if is_only == 1 else 0)
+                if t_idx < MAX_TILES:
+                    tbase = (cta * MAX_TILES + t_idx) * 6
+                    tl.store(TILE_MAP + tbase + 0, batch)
+                    tl.store(TILE_MAP + tbase + 1, hkv)
+                    tl.store(TILE_MAP + tbase + 2, cur_page)
+                    tl.store(TILE_MAP + tbase + 3, end)
+                    tl.store(TILE_MAP + tbase + 4, chunk_id)
+                    tl.store(TILE_MAP + tbase + 5, flags)
+                    t_idx += 1
+                t += 1
+        slot += 1
+    tl.store(TILE_COUNTS + cta, t_idx)
+
+
+@triton.jit
+def _bf16_mtp1_bucket_manual_cv_kernel(
+    TILE_MAP,
+    TILE_COUNTS,
+    Q,
+    K,
+    V,
+    BLOCK_IDS,
+    ZEROS,
+    SPLIT_OUT,
+    SPLIT_LSE,
+    OUT,
+    SWORK,
+    PWORK,
+    PVWORK,
+    KV_ROWS: tl.constexpr,
+    MAX_BLOCKS: tl.constexpr,
+    HEADS_PER_GROUP: tl.constexpr,
+    D: tl.constexpr,
+    TILE: tl.constexpr,
+    MAX_TILES: tl.constexpr,
+    Q_SB: tl.constexpr,
+    Q_SH: tl.constexpr,
+    K_SBLOCK: tl.constexpr,
+    K_STOKEN: tl.constexpr,
+    K_SHEAD: tl.constexpr,
+    V_SBLOCK: tl.constexpr,
+    V_STOKEN: tl.constexpr,
+    V_SHEAD: tl.constexpr,
+    BID_SB: tl.constexpr,
+    H_Q: tl.constexpr,
+    O_SB: tl.constexpr,
+    O_SH: tl.constexpr,
+):
+    """20-CTA persistent bucketed MTP1 decode with continuous cross-task RING=2 Cube/Vector pipeline."""
+    cta = tl.program_id(0)
+    cta_tiles = tl.load(TILE_COUNTS + cta)
+    if cta_tiles <= 0:
+        return
+
+    offs_h = tl.arange(0, HEADS_PER_GROUP)
+    offs_d = tl.arange(0, D)
+    offs_t = tl.arange(0, TILE)
+    scale = tl.rsqrt(tl.full((), D, tl.float32)) * 1.4426950408889634
+    TILE_PAGES: tl.constexpr = TILE // 64
+    RING: tl.constexpr = 2
+
+    with tle.scope(core_mode="cube"):
+        for r in tl.static_range(RING):
+            sync_block_set("cube", "vector", RING + r, PIPE.PIPE_MTE2, PIPE.PIPE_MTE3)
+    with tle.scope(core_mode="vector"):
+        for r in tl.static_range(RING):
+            sync_block_set("vector", "cube", r, PIPE.PIPE_MTE2, PIPE.PIPE_FIX)
+            sync_block_set("vector", "cube", 2 * RING + r, PIPE.PIPE_MTE2, PIPE.PIPE_FIX)
+
+    row_max = tl.full((HEADS_PER_GROUP,), -float("inf"), tl.float32)
+    split_sum = tl.zeros((HEADS_PER_GROUP,), tl.float32)
+    split_acc = tl.zeros((HEADS_PER_GROUP, D), tl.float32)
+    previous_rescale = tl.zeros((HEADS_PER_GROUP,), tl.float32)
+    previous_sum = tl.zeros((HEADS_PER_GROUP,), tl.float32)
+    previous_lse = tl.zeros((HEADS_PER_GROUP,), tl.float32)
+    q_loaded = False
+    q = tl.zeros((HEADS_PER_GROUP, D), tl.bfloat16)
+
+    for tick in range(cta_tiles + 1):
+        ring = tick % RING
+        prev = tick - 1
+        pring = prev % RING
+        with tle.scope(core_mode="cube"):
+            if tick < cta_tiles:
+                tbase = (cta * MAX_TILES + tick) * 6
+                batch = tl.load(TILE_MAP + tbase + 0)
+                hkv = tl.load(TILE_MAP + tbase + 1)
+                cur_page = tl.load(TILE_MAP + tbase + 2)
+                end = tl.load(TILE_MAP + tbase + 3)
+                flags = tl.load(TILE_MAP + tbase + 5)
+                if ((flags & 1) != 0) | (not q_loaded):
+                    hq = hkv * HEADS_PER_GROUP + offs_h
+                    q = tl.load(Q + batch * Q_SB + hq[:, None] * Q_SH + offs_d[None, :])
+                    q_loaded = True
+                sync_block_wait("vector", "cube", ring, PIPE.PIPE_MTE2, PIPE.PIPE_FIX)
+                page_ids = tl.make_block_ptr(
+                    base=BLOCK_IDS + batch * BID_SB,
+                    shape=(cur_page + TILE_PAGES, 1),
+                    strides=(1, 1),
+                    offsets=(cur_page, 0),
+                    block_shape=(TILE_PAGES, 1),
+                    order=(1, 0),
+                )
+                k = _load_pages(K + hkv * K_SHEAD, page_ids, ZEROS, end, D, TILE, K_SBLOCK, K_STOKEN)
+                score = tl.dot(q, tl.trans(k))
+                sb = tl.make_block_ptr(
+                    SWORK + (cta * RING + ring) * HEADS_PER_GROUP * TILE,
+                    (HEADS_PER_GROUP, TILE),
+                    (TILE, 1),
+                    (0, 0),
+                    (HEADS_PER_GROUP, TILE),
+                    (1, 0),
+                )
+                tl.store(sb, score)
+                sync_block_set("cube", "vector", ring, PIPE.PIPE_FIX, PIPE.PIPE_MTE2)
+            if tick > 0:
+                ptbase = (cta * MAX_TILES + prev) * 6
+                pbatch = tl.load(TILE_MAP + ptbase + 0)
+                phkv = tl.load(TILE_MAP + ptbase + 1)
+                pcur_page = tl.load(TILE_MAP + ptbase + 2)
+                pend = tl.load(TILE_MAP + ptbase + 3)
+                sync_block_wait("vector", "cube", RING + pring, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)
+                sync_block_wait("vector", "cube", 2 * RING + pring, PIPE.PIPE_MTE2, PIPE.PIPE_FIX)
+                pb = tl.make_block_ptr(
+                    PWORK + (cta * RING + pring) * HEADS_PER_GROUP * TILE,
+                    (HEADS_PER_GROUP, TILE),
+                    (TILE, 1),
+                    (0, 0),
+                    (HEADS_PER_GROUP, TILE),
+                    (1, 0),
+                )
+                p = tl.load(pb)
+                ppage_ids = tl.make_block_ptr(
+                    base=BLOCK_IDS + pbatch * BID_SB,
+                    shape=(pcur_page + TILE_PAGES, 1),
+                    strides=(1, 1),
+                    offsets=(pcur_page, 0),
+                    block_shape=(TILE_PAGES, 1),
+                    order=(1, 0),
+                )
+                v = _load_pages(V + phkv * V_SHEAD, ppage_ids, ZEROS, pend, D, TILE, V_SBLOCK, V_STOKEN)
+                pv = tl.dot(p, v)
+                pvdst = tl.make_block_ptr(
+                    PVWORK + (cta * RING + pring) * HEADS_PER_GROUP * D,
+                    (HEADS_PER_GROUP, D),
+                    (D, 1),
+                    (0, 0),
+                    (HEADS_PER_GROUP, D),
+                    (1, 0),
+                )
+                tl.store(pvdst, pv)
+                sync_block_set("cube", "vector", RING + pring, PIPE.PIPE_MTE2, PIPE.PIPE_MTE3)
+                sync_block_set("cube", "vector", 2 * RING + pring, PIPE.PIPE_FIX, PIPE.PIPE_MTE2)
+
+        current_rescale = tl.zeros((HEADS_PER_GROUP,), tl.float32)
+        current_sum = tl.zeros((HEADS_PER_GROUP,), tl.float32)
+        current_lse = tl.zeros((HEADS_PER_GROUP,), tl.float32)
+        with tle.scope(core_mode="vector"):
+            if tick < cta_tiles:
+                tbase = (cta * MAX_TILES + tick) * 6
+                end = tl.load(TILE_MAP + tbase + 3)
+                flags = tl.load(TILE_MAP + tbase + 5)
+                if (flags & 1) != 0:
+                    row_max = tl.full((HEADS_PER_GROUP,), -float("inf"), tl.float32)
+                    split_sum = tl.zeros((HEADS_PER_GROUP,), tl.float32)
+                sync_block_wait("cube", "vector", ring, PIPE.PIPE_FIX, PIPE.PIPE_MTE2)
+                sync_block_wait("cube", "vector", RING + ring, PIPE.PIPE_MTE2, PIPE.PIPE_MTE3)
+                sb = tl.make_block_ptr(
+                    SWORK + (cta * RING + ring) * HEADS_PER_GROUP * TILE,
+                    (HEADS_PER_GROUP, TILE),
+                    (TILE, 1),
+                    (0, 0),
+                    (HEADS_PER_GROUP, TILE),
+                    (1, 0),
+                )
+                scores = tl.load(sb) * scale
+                scores = tl.where(offs_t[None, :] < end, scores, -float("inf"))
+                tile_max = tl.max(scores, axis=1)
+                new_max = tl.maximum(row_max, tile_max)
+                rescale = tl.exp2(row_max - new_max)
+                p = tl.exp2(scores - new_max[:, None])
+                split_sum = split_sum * rescale + tl.sum(p, axis=1)
+                row_max = new_max
+                current_rescale = rescale
+                current_sum = split_sum
+                if (flags & 2) != 0:
+                    current_lse = row_max + tl.log2(split_sum)
+                pb = tl.make_block_ptr(
+                    PWORK + (cta * RING + ring) * HEADS_PER_GROUP * TILE,
+                    (HEADS_PER_GROUP, TILE),
+                    (TILE, 1),
+                    (0, 0),
+                    (HEADS_PER_GROUP, TILE),
+                    (1, 0),
+                )
+                tl.store(pb, p.to(tl.bfloat16))
+                sync_block_set("vector", "cube", ring, PIPE.PIPE_MTE2, PIPE.PIPE_FIX)
+                sync_block_set("vector", "cube", RING + ring, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)
+            if tick > 0:
+                ptbase = (cta * MAX_TILES + prev) * 6
+                pbatch = tl.load(TILE_MAP + ptbase + 0)
+                phkv = tl.load(TILE_MAP + ptbase + 1)
+                pchunk_id = tl.load(TILE_MAP + ptbase + 4)
+                pflags = tl.load(TILE_MAP + ptbase + 5)
+                if (pflags & 1) != 0:
+                    split_acc = tl.zeros((HEADS_PER_GROUP, D), tl.float32)
+                sync_block_wait("cube", "vector", 2 * RING + pring, PIPE.PIPE_FIX, PIPE.PIPE_MTE2)
+                pvsrc = tl.make_block_ptr(
+                    PVWORK + (cta * RING + pring) * HEADS_PER_GROUP * D,
+                    (HEADS_PER_GROUP, D),
+                    (D, 1),
+                    (0, 0),
+                    (HEADS_PER_GROUP, D),
+                    (1, 0),
+                )
+                pv = tl.load(pvsrc)
+                split_acc = split_acc * previous_rescale[:, None] + pv
+                sync_block_set("vector", "cube", 2 * RING + pring, PIPE.PIPE_MTE2, PIPE.PIPE_FIX)
+                if (pflags & 2) != 0:
+                    partial = split_acc / previous_sum[:, None]
+                    hq = phkv * HEADS_PER_GROUP + offs_h
+                    if (pflags & 4) != 0:
+                        tl.store(OUT + pbatch * O_SB + hq[:, None] * O_SH + offs_d[None, :], partial.to(tl.bfloat16))
+                    else:
+                        so_row = (pbatch * 20 + pchunk_id) * H_Q + hq
+                        tl.store(SPLIT_OUT + so_row[:, None] * D + offs_d[None, :], partial)
+                        tl.store(SPLIT_LSE + so_row, previous_lse)
+        previous_rescale = current_rescale
+        previous_sum = current_sum
+        previous_lse = current_lse
+
+    with tle.scope(core_mode="cube"):
+        for r in tl.static_range(RING):
+            sync_block_wait("vector", "cube", r, PIPE.PIPE_MTE2, PIPE.PIPE_FIX)
+            sync_block_wait("vector", "cube", 2 * RING + r, PIPE.PIPE_MTE2, PIPE.PIPE_FIX)
+    with tle.scope(core_mode="vector"):
+        for r in tl.static_range(RING):
+            sync_block_wait("cube", "vector", RING + r, PIPE.PIPE_MTE2, PIPE.PIPE_MTE3)
+
+
+@triton.jit
+def _bf16_mtp1_assign_bucket_kernel(
+    KV_LENS,
+    TASK_MAP,
+    REDUCE_PAIRS,
+    REDUCE_COUNT,
+    B: tl.constexpr,
+    H_KV: tl.constexpr,
+    NUM_CTAS: tl.constexpr,
+    MAX_TASKS: tl.constexpr,
+):
+    """Build 20-CTA balanced dynamic task map and compact reduce_pairs on device."""
+    if tl.program_id(0) != 0:
+        return
+    total_pages = 0
+    min_pages = 1 << 30
+    max_pages = 0
+    bi = 0
+    while bi < B:
+        l = tl.load(KV_LENS + bi)
+        p = (l + 63) // 64
+        total_pages += p
+        if p > 0:
+            if p < min_pages:
+                min_pages = p
+            if p > max_pages:
+                max_pages = p
+        bi += 1
+
+    if total_pages == 0:
+        tl.store(REDUCE_COUNT, 0)
+        cta = 0
+        while cta < NUM_CTAS:
+            tl.store(TASK_MAP + cta * MAX_TASKS * 6, -1)
+            cta += 1
+        return
+
+    task_overhead = 6 if min_pages < 16 else 0
+    avg_pages = (total_pages * H_KV + NUM_CTAS - 1) // NUM_CTAS
+    if avg_pages < 1:
+        avg_pages = 1
+    total_cost = 0
+    bi = 0
+    while bi < B:
+        l = tl.load(KV_LENS + bi)
+        p = (l + 63) // 64
+        if p > 0:
+            est_chunks = (p + avg_pages - 1) // avg_pages if task_overhead > 0 else 1
+            total_cost += p + task_overhead * est_chunks
+        bi += 1
+    total_pages_all = total_pages * H_KV
+    total_cost_all = total_cost * H_KV
+    rem_pages = total_pages_all
+    cost_per_cta = (total_cost_all + NUM_CTAS - 1) // NUM_CTAS
+    if cost_per_cta < 1:
+        cost_per_cta = 1
+
+    cta = 0
+    rem_cost = cost_per_cta
+    slot = 0
+    rp_idx = 0
+    h = 0
+    while h < H_KV:
+        bi = 0
+        while bi < B:
+            l = tl.load(KV_LENS + bi)
+            p_total = (l + 63) // 64
+            if p_total > 0:
+                advance = False
+                if (max_pages <= 16) & (total_pages_all <= 640):
+                    if (rem_cost < p_total + task_overhead) & (cta + 1 < NUM_CTAS):
+                        advance = True
+                elif task_overhead > 0:
+                    if (p_total + task_overhead <= cost_per_cta) & (rem_cost < p_total + task_overhead) & (cta + 1 < NUM_CTAS):
+                        if (rem_cost <= task_overhead) | (p_total <= 16):
+                            advance = True
+                if advance:
+                    if slot < MAX_TASKS:
+                        tl.store(TASK_MAP + (cta * MAX_TASKS + slot) * 6, -1)
+                    cta += 1
+                    if (max_pages > 16) & (task_overhead > 0):
+                        rem_ctas = NUM_CTAS - cta
+                        rem_cost = (rem_pages + rem_ctas - 1) // rem_ctas + task_overhead
+                    else:
+                        rem_cost = cost_per_cta
+                    slot = 0
+
+                p_left = p_total
+                first_p = 0
+                chunk = 0
+                while p_left > 0:
+                    if (rem_cost <= task_overhead) & (cta + 1 < NUM_CTAS):
+                        if slot < MAX_TASKS:
+                            tl.store(TASK_MAP + (cta * MAX_TASKS + slot) * 6, -1)
+                        cta += 1
+                        if (max_pages > 16) & (task_overhead > 0):
+                            rem_ctas = NUM_CTAS - cta
+                            rem_cost = (rem_pages + rem_ctas - 1) // rem_ctas + task_overhead
+                        else:
+                            rem_cost = cost_per_cta
+                        slot = 0
+                    avail = rem_cost - task_overhead
+                    if avail < 1:
+                        avail = 1
+                    take = p_left
+                    if cta < NUM_CTAS - 1:
+                        if avail < p_left:
+                            take = avail
+                    is_only = 1 if ((chunk == 0) & (take == p_left)) else 0
+                    if slot < MAX_TASKS - 1:
+                        base = (cta * MAX_TASKS + slot) * 6
+                        tl.store(TASK_MAP + base + 0, bi)
+                        tl.store(TASK_MAP + base + 1, h)
+                        tl.store(TASK_MAP + base + 2, first_p)
+                        tl.store(TASK_MAP + base + 3, take)
+                        tl.store(TASK_MAP + base + 4, chunk)
+                        tl.store(TASK_MAP + base + 5, is_only)
+                        slot += 1
+                    first_p += take
+                    p_left -= take
+                    rem_pages -= take
+                    rem_cost -= take + (task_overhead if chunk == 0 else 0)
+                    chunk += 1
+                if chunk > 1:
+                    rbase = rp_idx * 3
+                    tl.store(REDUCE_PAIRS + rbase + 0, bi)
+                    tl.store(REDUCE_PAIRS + rbase + 1, h)
+                    tl.store(REDUCE_PAIRS + rbase + 2, chunk)
+                    rp_idx += 1
+            bi += 1
+        h += 1
+
+    if slot < MAX_TASKS:
+        tl.store(TASK_MAP + (cta * MAX_TASKS + slot) * 6, -1)
+    cta += 1
+    while cta < NUM_CTAS:
+        tl.store(TASK_MAP + cta * MAX_TASKS * 6, -1)
+        cta += 1
+    tl.store(REDUCE_COUNT, rp_idx)
+
+
+@triton.jit
+def _bf16_mtp1_bucket_finalize_kernel(
+    SPLIT_OUT,
+    SPLIT_LSE,
+    REDUCE_PAIRS,
+    REDUCE_COUNT,
+    OUT,
+    HPG: tl.constexpr,
+    H_Q: tl.constexpr,
+    D: tl.constexpr,
+    O_SB: tl.constexpr,
+    O_SH: tl.constexpr,
+):
+    """Persistent merge for only the (batch, hkv) pairs with >1 chunk."""
+    n_rp = tl.load(REDUCE_COUNT)
+    if n_rp <= 0:
+        return
+    offs_h = tl.arange(0, HPG)
+    offs_d = tl.arange(0, D)
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0)
+    while pid < n_rp:
+        batch = tl.load(REDUCE_PAIRS + pid * 3 + 0)
+        hkv = tl.load(REDUCE_PAIRS + pid * 3 + 1)
+        nchunks = tl.load(REDUCE_PAIRS + pid * 3 + 2)
+        hq = hkv * HPG + offs_h
+        running_max = tl.full((HPG,), -float("inf"), tl.float32)
+        running_sum = tl.zeros((HPG,), tl.float32)
+        acc = tl.zeros((HPG, D), tl.float32)
+        for c in range(0, nchunks):
+            so_row = (batch * 20 + c) * H_Q + hq
+            lse = tl.load(SPLIT_LSE + so_row)
+            part = tl.load(SPLIT_OUT + so_row[:, None] * D + offs_d[None, :])
+            new_max = tl.maximum(running_max, lse)
+            w_old = tl.exp2(running_max - new_max)
+            w_new = tl.exp2(lse - new_max)
+            acc = acc * w_old[:, None] + part * w_new[:, None]
+            running_sum = running_sum * w_old + w_new
+            running_max = new_max
+        tl.store(OUT + batch * O_SB + hq[:, None] * O_SH + offs_d[None, :], (acc / running_sum[:, None]).to(tl.bfloat16))
+        pid += stride
 
 
 def _choose_pages_per_split(lengths, mtp: int) -> int:
@@ -1199,7 +2003,8 @@ def _prepare_ascend_bf16_workspace(
             device=inputs.q.device,
         ),
         gather_v=torch.empty(
-            (batch, hkv, max_splits, pages_per_split * 64, 128),
+            (1,) if (mtp == 1 and _supports_raw_decode(inputs) and _raw_toolchain_available())
+            else (batch, hkv, max_splits, pages_per_split * 64, 128),
             dtype=inputs.v_cache.dtype,
             device=inputs.q.device,
         ),
@@ -1237,7 +2042,30 @@ def _prepare_ascend_bf16_workspace(
 def prepare_ascend_bf16_mtp1_workspace(
     inputs, *, static_sched: bool = False,
 ) -> AscendBF16MTP1Workspace:
-    return _prepare_ascend_bf16_workspace(inputs, 1, static_sched=static_sched)
+    ws = _prepare_ascend_bf16_workspace(inputs, 1, static_sched=static_sched)
+    if _gather_pages is not None and _supports_raw_decode(inputs) and _raw_toolchain_available():
+        hkv = int(inputs.k_cache.shape[2])
+        hq = int(inputs.q.shape[1])
+        b = int(inputs.kv_lens.numel())
+        dev = inputs.q.device
+        max_tasks = b * hkv + 2
+        tmap = torch.empty((20, max_tasks, 6), dtype=torch.int32, device=dev)
+        rpairs = torch.empty((b * hkv, 3), dtype=torch.int32, device=dev)
+        rcount = torch.empty((1,), dtype=torch.int32, device=dev)
+        a_csts = (b, hkv, 20, max_tasks)
+        cached_launch(
+            _bf16_mtp1_assign_bucket_kernel,
+            (1,),
+            (inputs.kv_lens, tmap, rpairs, rcount),
+            a_csts,
+            {"num_warps": 1, "num_stages": 1},
+            cache_key=a_csts,
+        )
+        bsout = torch.empty((b, 20, hq, 128), dtype=torch.float32, device=dev)
+        bslse = torch.empty((b, 20, hq), dtype=torch.float32, device=dev)
+        has_multi = bool(int(rcount.item()) > 0)
+        ws._bucket_sched = (tmap, rpairs, rcount, max_tasks, bsout, bslse, has_multi)
+    return ws
 
 
 def prepare_ascend_bf16_mtp2_workspace(
@@ -1293,84 +2121,438 @@ def refresh_ascend_bf16_mtp1_task_map(
             raise ValueError("dynamic schedule capacity changed; rebuild the workspace")
         destination.copy_(source)
     workspace.full_producer_splits = bool(schedule["full_producer_splits"])
+    if hasattr(workspace, "_bucket_sched"):
+        tmap, rpairs, rcount, max_tasks, bsout, bslse, has_multi = workspace._bucket_sched
+        hkv = int(inputs.k_cache.shape[2])
+        b = int(inputs.kv_lens.numel())
+        a_csts = (b, hkv, 20, max_tasks)
+        cached_launch(
+            _bf16_mtp1_assign_bucket_kernel,
+            (1,),
+            (inputs.kv_lens, tmap, rpairs, rcount),
+            a_csts,
+            {"num_warps": 1, "num_stages": 1},
+            cache_key=a_csts,
+        )
+        if not has_multi:
+            workspace._bucket_sched = (tmap, rpairs, rcount, max_tasks, bsout, bslse, True)
+            if hasattr(workspace, "_mtp1_plan"):
+                delattr(workspace, "_mtp1_plan")
+
+
+_RAW_LAUNCH_OPTS = {
+    "num_warps": 4,
+    "num_stages": 1,
+    "enable_legacy_insert_load_store_for_mix_cv": True,
+}
+_MANUAL_CV_LAUNCH_OPTS = {
+    "multibuffer": False,
+    "num_stages": 1,
+    "disable_auto_inject_block_sync": True,
+    "use_bytecode": False,
+    "disable_auto_cv_work_space_manage": True,
+    "unit_flag": False,
+    "enable_auto_bind_sub_block": True,
+    "enable_hivm_auto_cv_balance": False,
+    "limit_auto_multi_buffer_only_for_local_buffer": False,
+}
+_FIN_LAUNCH_OPTS = {"num_warps": 4, "num_stages": 1}
+
+
+def _resolve_manual_cv_launcher(grid, r_vals, r_csts, r_key):
+    from triton.backends.ascend import compiler as backend_compiler
+
+    original = backend_compiler._parse_linalg_metadata
+
+    def compatible_parse(linalg, metadata):
+        text, meta = original(linalg, metadata)
+        if "_bf16_mtp1_bucket_manual_cv_kernel" in text:
+            text = re.sub(r"(bufferization\.to_tensor[^\n]*: memref<[^\n]+>) to tensor<[^\n>]+>", r"\1", text)
+        return text, meta
+
+    backend_compiler._parse_linalg_metadata = compatible_parse
+    try:
+        return resolve_launcher(
+            _bf16_mtp1_bucket_manual_cv_kernel,
+            grid,
+            r_vals,
+            r_csts,
+            _MANUAL_CV_LAUNCH_OPTS,
+            cache_key=r_key,
+        )
+    finally:
+        backend_compiler._parse_linalg_metadata = original
 
 
 def attention_decode_ascend_bf16_mtp1(
     inputs,
     workspace: AscendBF16MTP1Workspace,
 ) -> torch.Tensor:
+    cached_plan = getattr(workspace, "_mtp1_plan", None)
+    if cached_plan is not None:
+        (
+            cq,
+            ck,
+            cv,
+            cbids,
+            ckvl,
+            cfull,
+            producer_fn,
+            producer_grid,
+            raw_values,
+            raw_constants,
+            raw_key,
+            fin_spec,
+            r_resolved,
+            f_resolved,
+        ) = cached_plan
+        if (
+            inputs.q is cq
+            and inputs.k_cache is ck
+            and inputs.v_cache is cv
+            and inputs.block_ids is cbids
+            and inputs.kv_lens is ckvl
+            and workspace.full_producer_splits == cfull
+        ):
+            if r_resolved is not None and not _ENTER_CALLS and not _EXIT_CALLS:
+                r_launch, r_fn, r_packed, dev_idx = r_resolved
+                stream = _get_raw_stream(dev_idx)
+                r_launch(producer_grid[0], 1, 1, stream, r_fn, r_packed, None, None, None, *raw_values, *raw_constants)
+                if f_resolved is not None:
+                    f_launch, f_fn, f_packed, f_gx, f_vals, f_csts = f_resolved
+                    f_launch(f_gx, 1, 1, stream, f_fn, f_packed, None, None, None, *f_vals, *f_csts)
+                return workspace.out
+            cached_launch(
+                producer_fn,
+                producer_grid,
+                raw_values,
+                raw_constants,
+                _RAW_LAUNCH_OPTS,
+                cache_key=raw_key,
+            )
+            if fin_spec is not None:
+                fin_fn, fin_grid, fin_vals, fin_csts, fin_key = fin_spec
+                cached_launch(fin_fn, fin_grid, fin_vals, fin_csts, _FIN_LAUNCH_OPTS, cache_key=fin_key)
+            return workspace.out
+
     hq = int(inputs.q.shape[1])
     hkv = int(inputs.k_cache.shape[2])
     heads_per_group = hq // hkv
+    batch = inputs.batch
     producer_grid = (
         (workspace.num_producer_tasks,)
         if workspace.compact_producer
-        else (inputs.batch, hkv, workspace.max_splits)
+        else (batch, hkv, workspace.max_splits)
     )
-    _bf16_mtp_gather_v_kernel[producer_grid](
-        workspace.producer_task_map,
-        inputs.v_cache,
-        inputs.block_ids,
-        inputs.kv_lens,
-        workspace.gather_v,
-        BLOCK_SIZE=64,
-        D=128,
-        PAGES_PER_SPLIT=workspace.pages_per_split,
-        V_SBLOCK=inputs.v_cache.stride(0),
-        V_STOKEN=inputs.v_cache.stride(1),
-        V_SHEAD=inputs.v_cache.stride(2),
-        V_SD=inputs.v_cache.stride(3),
-        BID_SB=inputs.block_ids.stride(0),
-        GK_SB=workspace.gather_v.stride(0),
-        GK_SH=workspace.gather_v.stride(1),
-        GK_SP=workspace.gather_v.stride(2),
-        USE_TASK_MAP=workspace.compact_producer,
-        num_warps=4,
-        num_stages=1,
+    bsched = getattr(workspace, "_bucket_sched", None)
+    if bsched is not None and _gather_pages is not None and _supports_raw_decode(inputs) and _raw_toolchain_available():
+        tmap, rpairs, rcount, max_tasks, bsout, bslse, has_multi = bsched
+        zeros = _zero_page(inputs.q.device, inputs.q.dtype)
+        use_manual_cv = True
+        tile_tokens = RAW_TILE_TOKENS
+        if use_manual_cv:
+            tile_pages = tile_tokens // 64
+            max_tiles = int(inputs.block_ids.shape[1]) * hkv + max_tasks + 16
+            tile_sched = getattr(workspace, "_tile_sched", None)
+            if tile_sched is None or tile_sched[2] != max_tiles or tile_sched[3] != tile_pages:
+                dev = inputs.q.device
+                tile_map = torch.empty((20, max_tiles, 6), dtype=torch.int32, device=dev)
+                tile_counts = torch.empty((20,), dtype=torch.int32, device=dev)
+                fl_csts = (max_tasks, max_tiles, tile_pages)
+                cached_launch(
+                    _bf16_mtp1_flatten_tiles_kernel,
+                    (20,),
+                    (tmap, inputs.kv_lens, tile_map, tile_counts),
+                    fl_csts,
+                    {"num_warps": 1, "num_stages": 1},
+                    cache_key=fl_csts,
+                )
+                tile_sched = (tile_map, tile_counts, max_tiles, tile_pages)
+                workspace._tile_sched = tile_sched
+            tile_map, tile_counts, max_tiles, _ = tile_sched
+            r_csts = (
+                inputs.k_cache.shape[0] * 64,
+                inputs.block_ids.shape[1],
+                heads_per_group,
+                128,
+                tile_tokens,
+                max_tiles,
+                inputs.q.stride(0),
+                inputs.q.stride(1),
+                inputs.k_cache.stride(0),
+                inputs.k_cache.stride(1),
+                inputs.k_cache.stride(2),
+                inputs.v_cache.stride(0),
+                inputs.v_cache.stride(1),
+                inputs.v_cache.stride(2),
+                inputs.block_ids.stride(0),
+                hq,
+                workspace.out.stride(0),
+                workspace.out.stride(1),
+            )
+            r_key = ("mcv", r_csts, inputs.q.dtype)
+            cv_bufs = getattr(workspace, "_cv_ring_bufs", None)
+            if cv_bufs is None or cv_bufs[0].shape[3] != tile_tokens or cv_bufs[0].shape[2] != heads_per_group:
+                dev = inputs.q.device
+                cv_bufs = (
+                    torch.empty((20, 2, heads_per_group, tile_tokens), dtype=torch.float32, device=dev),
+                    torch.empty((20, 2, heads_per_group, tile_tokens), dtype=torch.bfloat16, device=dev),
+                    torch.empty((20, 2, heads_per_group, 128), dtype=torch.float32, device=dev),
+                )
+                workspace._cv_ring_bufs = cv_bufs
+            swork, pwork, pvwork = cv_bufs
+            r_vals = (
+                tile_map,
+                tile_counts,
+                inputs.q,
+                inputs.k_cache,
+                inputs.v_cache,
+                inputs.block_ids,
+                zeros,
+                bsout,
+                bslse,
+                workspace.out,
+                swork,
+                pwork,
+                pvwork,
+            )
+            producer_fn = _bf16_mtp1_bucket_manual_cv_kernel
+            r_resolved = _resolve_manual_cv_launcher((20,), r_vals, r_csts, r_key)
+        else:
+            r_csts = (
+                inputs.k_cache.shape[0] * 64,
+                inputs.block_ids.shape[1],
+                heads_per_group,
+                128,
+                tile_tokens,
+                max_tasks,
+                inputs.q.stride(0),
+                inputs.q.stride(1),
+                inputs.k_cache.stride(0),
+                inputs.k_cache.stride(1),
+                inputs.k_cache.stride(2),
+                inputs.v_cache.stride(0),
+                inputs.v_cache.stride(1),
+                inputs.v_cache.stride(2),
+                inputs.block_ids.stride(0),
+                hq,
+                workspace.out.stride(0),
+                workspace.out.stride(1),
+            )
+            r_key = (r_csts, inputs.q.dtype)
+            r_vals = (
+                tmap,
+                inputs.q,
+                inputs.k_cache,
+                inputs.v_cache,
+                inputs.block_ids,
+                inputs.kv_lens,
+                zeros,
+                bsout,
+                bslse,
+                workspace.out,
+            )
+            producer_fn = _bf16_mtp1_bucket_raw_kernel
+            r_resolved = resolve_launcher(producer_fn, (20,), r_vals, r_csts, _RAW_LAUNCH_OPTS, cache_key=r_key)
+        fin_spec = None
+        if has_multi:
+            fin_grid = (min(batch * hkv, 20),)
+            f_vals = (bsout, bslse, rpairs, rcount, workspace.out)
+            f_csts = (
+                heads_per_group,
+                hq,
+                128,
+                workspace.out.stride(0),
+                workspace.out.stride(1),
+            )
+            fin_spec = (_bf16_mtp1_bucket_finalize_kernel, fin_grid, f_vals, f_csts, (f_csts, inputs.q.dtype))
+        f_resolved = None
+        if fin_spec is not None:
+            fin_fn, fin_grid, fin_vals, fin_csts, fin_key = fin_spec
+            fr = resolve_launcher(fin_fn, fin_grid, fin_vals, fin_csts, _FIN_LAUNCH_OPTS, cache_key=fin_key)
+            if fr is not None:
+                f_resolved = (fr[0], fr[1], fr[2], fin_grid[0], fin_vals, fin_csts)
+        workspace._mtp1_plan = (
+            inputs.q,
+            inputs.k_cache,
+            inputs.v_cache,
+            inputs.block_ids,
+            inputs.kv_lens,
+            workspace.full_producer_splits,
+            producer_fn,
+            (20,),
+            r_vals,
+            r_csts,
+            r_key,
+            fin_spec,
+            r_resolved,
+            f_resolved,
+        )
+        return workspace.out
+
+    use_raw = (
+        _gather_pages is not None
+        and workspace.pages_per_split % 8 == 0
+        and _supports_raw_decode(inputs)
+        and _raw_toolchain_available()
     )
-    _bf16_mtp1_page_kernel[producer_grid](
-        workspace.producer_task_map,
-        inputs.q,
-        inputs.k_cache,
-        workspace.gather_v,
-        inputs.block_ids,
-        inputs.kv_lens,
-        workspace.split_out,
-        workspace.split_lse,
-        workspace.out,
-        HEADS_PER_GROUP=heads_per_group,
-        BLOCK_SIZE=64,
-        D=128,
-        PAGES_PER_SPLIT=workspace.pages_per_split,
-        PAGES_PER_DOT=PAGES_PER_DOT,
-        Q_SB=inputs.q.stride(0),
-        Q_SH=inputs.q.stride(1),
-        K_SBLOCK=inputs.k_cache.stride(0),
-        K_STOKEN=inputs.k_cache.stride(1),
-        K_SHEAD=inputs.k_cache.stride(2),
-        K_SD=inputs.k_cache.stride(3),
-        BID_SB=inputs.block_ids.stride(0),
-        GK_SB=workspace.gather_v.stride(0),
-        GK_SH=workspace.gather_v.stride(1),
-        GK_SP=workspace.gather_v.stride(2),
-        SO_SB=workspace.split_out.stride(0),
-        SO_SP=workspace.split_out.stride(1),
-        SO_SH=workspace.split_out.stride(2),
-        SL_SB=workspace.split_lse.stride(0),
-        SL_SP=workspace.split_lse.stride(1),
-        O_SB=workspace.out.stride(0),
-        O_SH=workspace.out.stride(1),
-        USE_TASK_MAP=workspace.compact_producer,
-        DIRECT_OUTPUT=workspace.max_splits == 1,
-        FULL_SPLITS=workspace.full_producer_splits,
-        # Use fewer warps for direct output than for split-output accumulation.
-        num_warps=4 if workspace.max_splits == 1 else 8,
-        num_stages=1,
-    )
+    if use_raw:
+        zeros = _zero_page(inputs.q.device, inputs.q.dtype)
+        raw_values = (
+            workspace.producer_task_map,
+            inputs.q,
+            inputs.k_cache,
+            inputs.v_cache,
+            inputs.block_ids,
+            inputs.kv_lens,
+            zeros,
+            workspace.split_out,
+            workspace.split_lse,
+            workspace.out,
+        )
+        raw_constants = (
+            inputs.k_cache.shape[0] * 64,
+            inputs.block_ids.shape[1],
+            heads_per_group,
+            128,
+            RAW_TILE_TOKENS,
+            workspace.pages_per_split // 8,
+            inputs.q.stride(0),
+            inputs.q.stride(1),
+            inputs.k_cache.stride(0),
+            inputs.k_cache.stride(1),
+            inputs.k_cache.stride(2),
+            inputs.v_cache.stride(0),
+            inputs.v_cache.stride(1),
+            inputs.v_cache.stride(2),
+            inputs.block_ids.stride(0),
+            workspace.split_out.stride(0),
+            workspace.split_out.stride(1),
+            workspace.split_out.stride(2),
+            workspace.split_lse.stride(0),
+            workspace.split_lse.stride(1),
+            workspace.out.stride(0),
+            workspace.out.stride(1),
+            workspace.compact_producer,
+            workspace.max_splits == 1,
+        )
+        raw_key = (raw_constants, inputs.q.dtype)
+        fin_spec = None
+        if workspace.max_splits > 1 and not workspace.hierarchical_reduction:
+            f_vals = (
+                workspace.split_out,
+                workspace.split_lse,
+                inputs.kv_lens,
+                workspace.out,
+            )
+            f_csts = (
+                heads_per_group,
+                64,
+                workspace.pages_per_split,
+                128,
+                workspace.split_out.stride(0),
+                workspace.split_out.stride(1),
+                workspace.split_out.stride(2),
+                workspace.split_lse.stride(0),
+                workspace.split_lse.stride(1),
+                workspace.out.stride(0),
+                workspace.out.stride(1),
+            )
+            fin_spec = (_bf16_mtp1_finalize_kernel, (batch, hkv), f_vals, f_csts, (f_csts, inputs.q.dtype))
+        if workspace.max_splits == 1 or fin_spec is not None:
+            workspace._mtp1_plan = (
+                inputs.q,
+                inputs.k_cache,
+                inputs.v_cache,
+                inputs.block_ids,
+                inputs.kv_lens,
+                workspace.full_producer_splits,
+                _bf16_mtp1_raw_kernel,
+                producer_grid,
+                raw_values,
+                raw_constants,
+                raw_key,
+                fin_spec,
+                None,
+                None,
+            )
+        cached_launch(
+            _bf16_mtp1_raw_kernel,
+            producer_grid,
+            raw_values,
+            raw_constants,
+            _RAW_LAUNCH_OPTS,
+            cache_key=raw_key,
+        )
+        if fin_spec is not None:
+            fin_fn, fin_grid, fin_vals, fin_csts, fin_key = fin_spec
+            cached_launch(fin_fn, fin_grid, fin_vals, fin_csts, _FIN_LAUNCH_OPTS, cache_key=fin_key)
+            return workspace.out
+    else:
+        _bf16_mtp_gather_v_kernel[producer_grid](
+            workspace.producer_task_map,
+            inputs.v_cache,
+            inputs.block_ids,
+            inputs.kv_lens,
+            workspace.gather_v,
+            BLOCK_SIZE=64,
+            D=128,
+            PAGES_PER_SPLIT=workspace.pages_per_split,
+            V_SBLOCK=inputs.v_cache.stride(0),
+            V_STOKEN=inputs.v_cache.stride(1),
+            V_SHEAD=inputs.v_cache.stride(2),
+            V_SD=inputs.v_cache.stride(3),
+            BID_SB=inputs.block_ids.stride(0),
+            GK_SB=workspace.gather_v.stride(0),
+            GK_SH=workspace.gather_v.stride(1),
+            GK_SP=workspace.gather_v.stride(2),
+            USE_TASK_MAP=workspace.compact_producer,
+            num_warps=4,
+            num_stages=1,
+        )
+        _bf16_mtp1_page_kernel[producer_grid](
+            workspace.producer_task_map,
+            inputs.q,
+            inputs.k_cache,
+            workspace.gather_v,
+            inputs.block_ids,
+            inputs.kv_lens,
+            workspace.split_out,
+            workspace.split_lse,
+            workspace.out,
+            HEADS_PER_GROUP=heads_per_group,
+            BLOCK_SIZE=64,
+            D=128,
+            PAGES_PER_SPLIT=workspace.pages_per_split,
+            PAGES_PER_DOT=PAGES_PER_DOT,
+            Q_SB=inputs.q.stride(0),
+            Q_SH=inputs.q.stride(1),
+            K_SBLOCK=inputs.k_cache.stride(0),
+            K_STOKEN=inputs.k_cache.stride(1),
+            K_SHEAD=inputs.k_cache.stride(2),
+            K_SD=inputs.k_cache.stride(3),
+            BID_SB=inputs.block_ids.stride(0),
+            GK_SB=workspace.gather_v.stride(0),
+            GK_SH=workspace.gather_v.stride(1),
+            GK_SP=workspace.gather_v.stride(2),
+            SO_SB=workspace.split_out.stride(0),
+            SO_SP=workspace.split_out.stride(1),
+            SO_SH=workspace.split_out.stride(2),
+            SL_SB=workspace.split_lse.stride(0),
+            SL_SP=workspace.split_lse.stride(1),
+            O_SB=workspace.out.stride(0),
+            O_SH=workspace.out.stride(1),
+            USE_TASK_MAP=workspace.compact_producer,
+            DIRECT_OUTPUT=workspace.max_splits == 1,
+            FULL_SPLITS=workspace.full_producer_splits,
+            # Use fewer warps for direct output than for split-output accumulation.
+            num_warps=4 if workspace.max_splits == 1 else 8,
+            num_stages=1,
+        )
     if workspace.max_splits == 1:
         pass
     elif workspace.hierarchical_reduction:
-        _bf16_mtp1_reduce_splits_kernel[(workspace.num_reduce_tasks,)](
+        r_vals = (
             workspace.reduce_task_map,
             workspace.split_out,
             workspace.split_lse,
@@ -1378,66 +2560,67 @@ def attention_decode_ascend_bf16_mtp1(
             workspace.reduced_out,
             workspace.reduced_lse,
             workspace.out,
-            HEADS_PER_GROUP=heads_per_group,
-            TOKENS_PER_SPLIT=64 * workspace.pages_per_split,
-            SPLITS_PER_REDUCTION=SPLITS_PER_REDUCTION,
-            D=128,
-            SO_SB=workspace.split_out.stride(0),
-            SO_SP=workspace.split_out.stride(1),
-            SO_SH=workspace.split_out.stride(2),
-            SL_SB=workspace.split_lse.stride(0),
-            SL_SP=workspace.split_lse.stride(1),
-            RO_SB=workspace.reduced_out.stride(0),
-            RO_SG=workspace.reduced_out.stride(1),
-            RO_SH=workspace.reduced_out.stride(2),
-            RL_SB=workspace.reduced_lse.stride(0),
-            RL_SG=workspace.reduced_lse.stride(1),
-            O_SB=workspace.out.stride(0),
-            O_SH=workspace.out.stride(1),
-            num_warps=4,
-            num_stages=1,
         )
-        _bf16_mtp1_finalize_groups_kernel[(workspace.num_final_tasks,)](
+        r_csts = (
+            heads_per_group,
+            64 * workspace.pages_per_split,
+            SPLITS_PER_REDUCTION,
+            128,
+            workspace.split_out.stride(0),
+            workspace.split_out.stride(1),
+            workspace.split_out.stride(2),
+            workspace.split_lse.stride(0),
+            workspace.split_lse.stride(1),
+            workspace.reduced_out.stride(0),
+            workspace.reduced_out.stride(1),
+            workspace.reduced_out.stride(2),
+            workspace.reduced_lse.stride(0),
+            workspace.reduced_lse.stride(1),
+            workspace.out.stride(0),
+            workspace.out.stride(1),
+        )
+        cached_launch(_bf16_mtp1_reduce_splits_kernel, (workspace.num_reduce_tasks,), r_vals, r_csts, {"num_warps": 4, "num_stages": 1})
+        f_vals = (
             workspace.final_task_map,
             workspace.reduced_out,
             workspace.reduced_lse,
             inputs.kv_lens,
             workspace.out,
-            HEADS_PER_GROUP=heads_per_group,
-            TOKENS_PER_GROUP=(
-                64 * workspace.pages_per_split * SPLITS_PER_REDUCTION
-            ),
-            D=128,
-            RO_SB=workspace.reduced_out.stride(0),
-            RO_SG=workspace.reduced_out.stride(1),
-            RO_SH=workspace.reduced_out.stride(2),
-            RL_SB=workspace.reduced_lse.stride(0),
-            RL_SG=workspace.reduced_lse.stride(1),
-            O_SB=workspace.out.stride(0),
-            O_SH=workspace.out.stride(1),
-            num_warps=4,
-            num_stages=1,
         )
+        f_csts = (
+            heads_per_group,
+            64 * workspace.pages_per_split * SPLITS_PER_REDUCTION,
+            128,
+            workspace.reduced_out.stride(0),
+            workspace.reduced_out.stride(1),
+            workspace.reduced_out.stride(2),
+            workspace.reduced_lse.stride(0),
+            workspace.reduced_lse.stride(1),
+            workspace.out.stride(0),
+            workspace.out.stride(1),
+        )
+        cached_launch(_bf16_mtp1_finalize_groups_kernel, (workspace.num_final_tasks,), f_vals, f_csts, {"num_warps": 4, "num_stages": 1})
     else:
-        _bf16_mtp1_finalize_kernel[(inputs.batch, hkv)](
+        f_vals = (
             workspace.split_out,
             workspace.split_lse,
             inputs.kv_lens,
             workspace.out,
-            HEADS_PER_GROUP=heads_per_group,
-            BLOCK_SIZE=64,
-            PAGES_PER_SPLIT=workspace.pages_per_split,
-            D=128,
-            SO_SB=workspace.split_out.stride(0),
-            SO_SP=workspace.split_out.stride(1),
-            SO_SH=workspace.split_out.stride(2),
-            SL_SB=workspace.split_lse.stride(0),
-            SL_SP=workspace.split_lse.stride(1),
-            O_SB=workspace.out.stride(0),
-            O_SH=workspace.out.stride(1),
-            num_warps=4,
-            num_stages=1,
         )
+        f_csts = (
+            heads_per_group,
+            64,
+            workspace.pages_per_split,
+            128,
+            workspace.split_out.stride(0),
+            workspace.split_out.stride(1),
+            workspace.split_out.stride(2),
+            workspace.split_lse.stride(0),
+            workspace.split_lse.stride(1),
+            workspace.out.stride(0),
+            workspace.out.stride(1),
+        )
+        cached_launch(_bf16_mtp1_finalize_kernel, (inputs.batch, hkv), f_vals, f_csts, {"num_warps": 4, "num_stages": 1})
     return workspace.out
 
 
@@ -1593,18 +2776,6 @@ def _attention_decode_ascend_bf16_mtp(
             num_warps=4 if workspace.max_splits == 1 else 8,
             num_stages=1,
         )
-    common = dict(
-        NUM_SEQ_Q=mtp,
-        H_Q=hq,
-        D=128,
-        SO_SB=workspace.split_out.stride(0),
-        SO_SP=workspace.split_out.stride(1),
-        SO_SR=workspace.split_out.stride(2),
-        SL_SB=workspace.split_lse.stride(0),
-        SL_SP=workspace.split_lse.stride(1),
-        O_SB=workspace.out.stride(0),
-        O_SH=workspace.out.stride(1),
-    )
     if workspace.hierarchical_reduction:
         _bf16_mtp_reduce_splits_kernel[(workspace.num_reduce_tasks * mtp,)](
             workspace.reduce_task_map,
@@ -1621,9 +2792,18 @@ def _attention_decode_ascend_bf16_mtp(
             RO_SR=workspace.reduced_out.stride(2),
             RL_SB=workspace.reduced_lse.stride(0),
             RL_SG=workspace.reduced_lse.stride(1),
+            NUM_SEQ_Q=mtp,
+            H_Q=hq,
+            D=128,
+            SO_SB=workspace.split_out.stride(0),
+            SO_SP=workspace.split_out.stride(1),
+            SO_SR=workspace.split_out.stride(2),
+            SL_SB=workspace.split_lse.stride(0),
+            SL_SP=workspace.split_lse.stride(1),
+            O_SB=workspace.out.stride(0),
+            O_SH=workspace.out.stride(1),
             num_warps=4,
             num_stages=1,
-            **common,
         )
         _bf16_mtp_finalize_groups_kernel[(workspace.num_final_tasks * mtp,)](
             workspace.final_task_map,
@@ -1639,11 +2819,11 @@ def _attention_decode_ascend_bf16_mtp(
             RO_SR=workspace.reduced_out.stride(2),
             RL_SB=workspace.reduced_lse.stride(0),
             RL_SG=workspace.reduced_lse.stride(1),
-            NUM_SEQ_Q=common["NUM_SEQ_Q"],
-            H_Q=common["H_Q"],
-            D=common["D"],
-            O_SB=common["O_SB"],
-            O_SH=common["O_SH"],
+            NUM_SEQ_Q=mtp,
+            H_Q=hq,
+            D=128,
+            O_SB=workspace.out.stride(0),
+            O_SH=workspace.out.stride(1),
             num_warps=4,
             num_stages=1,
         )
@@ -1655,9 +2835,18 @@ def _attention_decode_ascend_bf16_mtp(
             workspace.out,
             TOKENS_PER_SPLIT=64 * workspace.pages_per_split,
             MAX_SPLITS=SPLITS_PER_REDUCTION,
+            NUM_SEQ_Q=mtp,
+            H_Q=hq,
+            D=128,
+            SO_SB=workspace.split_out.stride(0),
+            SO_SP=workspace.split_out.stride(1),
+            SO_SR=workspace.split_out.stride(2),
+            SL_SB=workspace.split_lse.stride(0),
+            SL_SP=workspace.split_lse.stride(1),
+            O_SB=workspace.out.stride(0),
+            O_SH=workspace.out.stride(1),
             num_warps=4,
             num_stages=1,
-            **common,
         )
     return workspace.out
 

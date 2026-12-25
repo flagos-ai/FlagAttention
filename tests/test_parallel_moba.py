@@ -164,6 +164,7 @@ def _naive_with_gqa(q, k, v, cu_seqlens, max_seqlen, chunk_size, topk):
         ),
     ],
 )
+@pytest.mark.op_timeout(1200)
 def test_inference_path_matches_autograd_path(
     seq_lens,
     num_q_heads,

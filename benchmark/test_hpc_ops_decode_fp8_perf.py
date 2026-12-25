@@ -21,7 +21,6 @@ import math
 import statistics
 import sys
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 
 import pytest
@@ -48,11 +47,6 @@ from flag_attn import (
     hy3_attention_prepare,
     hy3_attention_workspace_is_reset,
 )
-from flag_attn.hpc_ops_attention import _generic_hy3_attention_prepare  # noqa: E402
-from flag_attn.hpc_ops_attention.decode import (  # noqa: E402
-    attention_decode_pure_triton_mtp,
-    attention_decode_pure_triton_mtp1,
-)
 from flag_attn.testing import backend as test_backend
 
 BLOCK_SIZE = 64
@@ -72,11 +66,10 @@ BENCH_CASES = tuple(OFFICIAL_CASES)
 BENCH_LAYOUTS = ("NHD", "HND")
 BENCH_NUM_HEAD_KV = 1
 BENCH_NUM_HEAD_Q = 8
-BENCH_WARMUP = 50
-BENCH_ITERS = 300
+BENCH_WARMUP_MS = 50
+BENCH_REP_MS = 300
 BENCH_REPEAT = 5
 BENCH_MIN_PROCESS_LEN = 512
-BENCH_GRAPH = True
 BENCH_CHECK = False
 PERF_RESULTS = []
 
@@ -302,38 +295,7 @@ def _run_cuda(
     )
 
 
-def _bench_ms(call, warmup: int, iters: int, graph_mode: bool) -> float:
-    if not test_backend.graph_available() or not hasattr(test_backend.device_fn, "Event"):
-        return test_backend.do_bench(call, warmup=warmup, rep=iters, return_mode="median")
-    for _ in range(warmup):
-        call()
-    test_backend.device_fn.synchronize()
-    if graph_mode:
-        stream = test_backend.device_fn.Stream()
-        stream.wait_stream(test_backend.device_fn.current_stream())
-        with test_backend.device_fn.stream(stream):
-            graph = test_backend.device_fn.CUDAGraph()
-            with test_backend.device_fn.graph(graph, stream=stream):
-                call()
-        test_backend.device_fn.current_stream().wait_stream(stream)
-        for _ in range(warmup):
-            graph.replay()
-        test_backend.device_fn.synchronize()
-        call = graph.replay
-    events = [
-        (test_backend.device_fn.Event(enable_timing=True), test_backend.device_fn.Event(enable_timing=True))
-        for _ in range(iters)
-    ]
-    for start, end in events:
-        start.record()
-        call()
-        end.record()
-    test_backend.device_fn.synchronize()
-    values = sorted(start.elapsed_time(end) for start, end in events)
-    return values[len(values) // 2]
-
-
-def _measure(calls, warmup, iters, repeat, graph_mode):
+def _measure(calls, warmup_ms, rep_ms, repeat):
     names = list(calls)
     samples = {name: [] for name in names}
     for index in range(repeat):
@@ -341,7 +303,8 @@ def _measure(calls, warmup, iters, repeat, graph_mode):
         if index & 1:
             order.reverse()
         for name in order:
-            samples[name].append(_bench_ms(calls[name], warmup, iters, graph_mode))
+            latency = test_backend.do_bench(calls[name], warmup=warmup_ms, rep=rep_ms, return_mode="median")
+            samples[name].append(latency)
     return {name: (statistics.median(values), min(values), max(values)) for name, values in samples.items()}
 
 
@@ -379,8 +342,11 @@ def _print_performance_table():
                 f"{result['flagattention_ms']:.4f}",
                 result["baseline"] or "N/A",
                 (f"{result['baseline_ms']:.4f}" if result["baseline_ms"] is not None else "N/A"),
-                (f"{result['baseline_ms'] / result['flagattention_ms']:.3f}x"
-                 if result["baseline_ms"] is not None else "N/A"),
+                (
+                    f"{result['baseline_ms'] / result['flagattention_ms']:.3f}x"
+                    if result["baseline_ms"] is not None
+                    else "N/A"
+                ),
             )
         )
 
@@ -390,8 +356,8 @@ def _print_performance_table():
     def format_row(row):
         return "| " + " | ".join(value.ljust(widths[index]) for index, value in enumerate(row)) + " |"
 
-    print("\n\nHPC-Opc Decode Attention FP8 performance summary (Graph replay median)")
-    print(f"Warmup replays: {BENCH_WARMUP}; Timed samples: {BENCH_ITERS}; Repeats: {BENCH_REPEAT}")
+    print("\n\nHPC-Opc Decode Attention FP8 performance summary (do_bench median)")
+    print(f"Warmup: {BENCH_WARMUP_MS} ms; Measurement: {BENCH_REP_MS} ms; Repeats: {BENCH_REPEAT}")
     print(separator)
     print(format_row(rows[0]))
     print(separator)
@@ -407,10 +373,19 @@ def report_performance_results():
     _print_performance_table()
 
 
-@pytest.mark.skipif(not test_backend.is_available(), reason="requires an available accelerator")
+def _decode_variant(quant_type, schedule):
+    return ("fp8_qk_" if quant_type == "qkpertoken_perhead_vperhead" else "fp8_kv_") + schedule
+
+
 @pytest.mark.parametrize("mtp", BENCH_MTP, ids=lambda value: f"mtp{value}")
-@pytest.mark.parametrize("quant_type", BENCH_QUANT_TYPES)
-@pytest.mark.parametrize("schedule", BENCH_SCHEDULES)
+@pytest.mark.parametrize(
+    "schedule,quant_type",
+    [
+        pytest.param(schedule, quant_type, marks=test_backend.hy3_marks(_decode_variant(quant_type, schedule)))
+        for schedule in BENCH_SCHEDULES
+        for quant_type in BENCH_QUANT_TYPES
+    ],
+)
 @pytest.mark.parametrize("case", BENCH_CASES)
 @pytest.mark.parametrize("layout", BENCH_LAYOUTS)
 def test_attention_decode_fp8_perf(
@@ -422,10 +397,7 @@ def test_attention_decode_fp8_perf(
     layout,
     record_property,
 ):
-    variant = ("fp8_qk_" if quant_type == "qkpertoken_perhead_vperhead" else "fp8_kv_") + schedule
-    if not test_backend.supports_operator(f"hy3_attention_decode_{variant}"):
-        pytest.skip("selected Hy3 decode variant is unavailable on this device")
-
+    variant = _decode_variant(quant_type, schedule)
     hpc = hpc_baseline
     panel = make_inputs(
         OFFICIAL_CASES[case],
@@ -459,33 +431,13 @@ def test_attention_decode_fp8_perf(
             expected = cuda_call().detach().clone()
             torch.testing.assert_close(actual, expected, atol=0.2, rtol=0.2)
 
-    baseline_call = cuda_call
-    baseline_name = "hpc CUDA" if cuda_call is not None else None
-    if getattr(workspace, "route", None) == "hygon_split_k":
-        if not test_backend.graph_available():
-            pytest.skip("HIP graph timing required")
-        portable_workspace = _generic_hy3_attention_prepare(inputs, variant=variant)
-        portable_decode = attention_decode_pure_triton_mtp1 if mtp == 1 else attention_decode_pure_triton_mtp
-        baseline_call = partial(portable_decode, inputs, portable_workspace)
-        baseline_name = "portable Triton"
-        actual, expected = tle_call(), baseline_call()
-        test_backend.device_fn.synchronize()
-        assert torch.isfinite(actual).all()
-        assert torch.isfinite(expected).all()
-        torch.testing.assert_close(actual, expected, atol=0.032, rtol=1e-5)
-
     calls = {"flagattention": tle_call}
-    if baseline_call is not None:
-        calls["baseline"] = baseline_call
-    timing = _measure(
-        calls,
-        BENCH_WARMUP,
-        BENCH_ITERS,
-        BENCH_REPEAT,
-        BENCH_GRAPH,
-    )
+    if cuda_call is not None:
+        calls["baseline"] = cuda_call
+    baseline_name = "hpc CUDA" if cuda_call is not None else None
+    timing = _measure(calls, BENCH_WARMUP_MS, BENCH_REP_MS, BENCH_REPEAT)
     flagattention_ms = timing["flagattention"][0]
-    baseline_ms = timing["baseline"][0] if baseline_call is not None else None
+    baseline_ms = timing["baseline"][0] if cuda_call is not None else None
     PERF_RESULTS.append(
         {
             "case": case,

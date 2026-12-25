@@ -249,13 +249,6 @@ def _pytorch_reference(panel: _Panel, num_seq_q: int) -> torch.Tensor:
     return output.reshape_as(panel.q)
 
 
-@pytest.mark.skipif(
-    not (
-        test_backend.supports_operator("hy3_attention_decode_bf16_static")
-        or test_backend.supports_operator("hy3_attention_decode_bf16_dynamic")
-    ),
-    reason="requires an available accelerator",
-)
 @pytest.mark.parametrize("num_batch", [1, 16, 200])
 @pytest.mark.parametrize("max_seq_kv", [1024, 4096])
 @pytest.mark.parametrize("block_size", [64])
@@ -271,7 +264,7 @@ def _pytorch_reference(panel: _Panel, num_seq_q: int) -> torch.Tensor:
             dynamic,
             mtp,
             id=f"{dynamic}-mtp{mtp}",
-            marks=pytest.mark.hy3_attention if dynamic and mtp == 1 else (),
+            marks=test_backend.hy3_marks("bf16_dynamic" if dynamic else "bf16_static", mtp=mtp),
         )
         for dynamic in (False, True)
         for mtp in SUPPORTED_TEST_MTP
@@ -292,9 +285,6 @@ def test_attn_bf16_sm90(
     use_dynamic_sched: bool,
     kvcache_shape: str,
 ):
-    variant = "bf16_dynamic" if use_dynamic_sched else "bf16_static"
-    if not test_backend.supports_operator(f"hy3_attention_decode_{variant}"):
-        pytest.skip("selected Hy3 decode variant is unavailable on this device")
     triton.set_allocator(
         lambda size, _align, _stream: torch.empty(
             size,

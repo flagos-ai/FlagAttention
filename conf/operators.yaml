@@ -296,7 +296,7 @@ ops:
     stages:
       - alpha: 'unreleased'
     tests:
-      - tests/flag_attn/test_moba.py
+      - tests/test_parallel_moba.py
     benchmark: benchmark/test_moba_perf.py
   - id: paged_attention
     description: Run paged KV-cache attention with automatic, explicit, and targeted split selection.

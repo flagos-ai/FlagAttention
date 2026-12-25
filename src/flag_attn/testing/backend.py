@@ -167,3 +167,31 @@ def skip_reason(name):
     if not has_specialization(name) and name in _CUDA_GENERIC_OPERATORS and device != "cuda":
         return f"{name}: generic implementation requires CUDA tensors; no {runtime.device.vendor_name} override is registered"
     return f"{name}: selected implementation does not support this device or configuration"
+
+
+def _hy3_skip_reason(variant):
+    if not is_available():
+        return f"{variant}: selected accelerator is unavailable"
+    prefill = variant == "prefill_fp8"
+    if (prefill or variant.startswith("fp8_")) and getattr(torch, "float8_e4m3fn", None) is None:
+        return f"{variant} requires torch.float8_e4m3fn"
+    # Explicit portable-kernel validation bypasses vendor dispatch.
+    if os.getenv("FLAG_ATTN_FORCE_GENERIC", "0").lower() in {"1", "true", "yes", "on"}:
+        return None
+    required = ("hy3_attention",) if prefill else ("hy3_attention_prepare", f"hy3_attention_decode_{variant}")
+    for name in required:
+        if not has_specialization(name):
+            return f"{name}: no implementation registered for {runtime.device.vendor_name}"
+    return None
+
+
+def hy3_marks(variant, *, mtp=None):
+    """Select the optest subset and skip unavailable variants before fixture setup."""
+    import pytest
+
+    in_optest = variant == "prefill_fp8" or (variant == "bf16_dynamic" and mtp == 1)
+    result = [pytest.mark.hy3_attention] if in_optest else []
+    reason = _hy3_skip_reason(variant)
+    if reason:
+        result.append(pytest.mark.skip(reason=reason))
+    return result
