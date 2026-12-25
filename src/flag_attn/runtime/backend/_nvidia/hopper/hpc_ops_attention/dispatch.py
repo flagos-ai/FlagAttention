@@ -3,6 +3,7 @@
 
 """Select Hopper kernels before launch and propagate compilation and runtime errors."""
 
+from functools import cache
 from importlib import import_module
 
 import torch
@@ -20,6 +21,34 @@ def _supports_hopper(device):
         and torch.cuda.get_device_capability(device) == (9, 0)
         and has_triton_tle(3, 6, 0, required_api=("device_mesh", "gpu.wgmma", "gpu.warp_specialize"))
     )
+
+
+@cache
+def _bf16_prefill_impl(device):
+    if _supports_hopper(device) and has_triton_tle(
+        3,
+        6,
+        0,
+        required_api=(
+            "gpu.alloc",
+            "gpu.alloc_barriers",
+            "gpu.barrier_arrive",
+            "gpu.barrier_wait",
+            "gpu.copy",
+            "gpu.wgmma_wait",
+        ),
+    ):
+        from .prefill.attention_prefill_bf16 import hopper_prefill
+
+        return hopper_prefill
+
+    from flag_attn.hpc_ops_attention.prefill.attention_prefill_bf16 import _triton_prefill
+
+    return _triton_prefill
+
+
+def hy3_attention_prefill_bf16(q, k, v, cu, lengths, max_q, pages, output):
+    return _bf16_prefill_impl(q.device)(q, k, v, cu, lengths, max_q, pages, output)
 
 
 def _decode_module(inputs, variant):

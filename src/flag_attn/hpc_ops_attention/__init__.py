@@ -76,6 +76,7 @@ def hy3_attention(
     *args,
     stage: Literal["prefill", "decode"] = "prefill",
     variant: Literal[
+        "bf16", "bf16_paged",
         "bf16_static", "bf16_dynamic", "fp8_qk_static", "fp8_qk_dynamic", "fp8_kv_static", "fp8_kv_dynamic"
     ]
     | None = None,
@@ -83,14 +84,18 @@ def hy3_attention(
 ):
     """Run Hy3 prefill or an explicitly selected decode implementation.
 
-    Prefill forwards the tensor/cache/scale arguments to
-    prefill.attention_with_kvcache_blocksparse_prefill_fp8; variant must
-    be omitted. Decode requires variant and forwards (inputs, workspace)
+    Prefill defaults to block-sparse FP8. Use variant="bf16" for packed
+    Q/K/V or "bf16_paged" for BF16 with a paged KV cache.
+    Decode requires variant and forwards (inputs, workspace)
     unchanged. qk denotes per-token Q/K with per-head V quantization;
     kv denotes per-token Q with per-tensor K/V quantization. Prepare the
     workspace with hy3_attention_prepare using the same variant before calling.
     """
     if stage == "prefill":
+        if variant == "bf16_paged":
+            return prefill.attention_with_kvcache_prefill_bf16(*args, **kwargs)
+        if variant == "bf16":
+            return prefill.attention_prefill_bf16(*args, **kwargs)
         if variant is not None:
             raise ValueError("Hy3 prefill does not accept a decode variant")
         return resolve_operator(
