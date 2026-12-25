@@ -15,275 +15,248 @@
 import torch
 import triton
 import triton.language as tl
-import triton.experimental.tle.language as tle
 
-from flag_attn.runtime import get_tuned_config
+from .ops.quantization import KEY_SCALE_BLOCK, QUERY_SCALE_BLOCK
+from .sage import device_properties, normalize_output
 
-
-
-def _prune_tile_configs(configs, named_args, **kwargs):
-    expected_warps = 4 if kwargs["HEAD_DIM"] == 64 else 8
-    return [config for config in configs if config.num_warps == expected_warps]
 
 @triton.jit
-def _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
-                    K_ptrs, K_scale_ptr, V_ptrs, stride_kn, stride_vn,
-                    start_m, mask_ptrs, stride_maskn, MASK_IS_BOOL: tl.constexpr,
-                    BLOCK_M: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_N: tl.constexpr,
-                    STAGE: tl.constexpr, offs_m: tl.constexpr, offs_n: tl.constexpr,
-                    ):
-    lo, hi = 0, kv_len
-    for start_n in range(lo, hi, BLOCK_N):
-        start_n = tl.multiple_of(start_n, BLOCK_N)
-        mask_block = None
-        skip = False
-        if mask_ptrs is not None:
-            if MASK_IS_BOOL:
-                mask_block = tl.load(mask_ptrs + start_n * stride_maskn, mask=(offs_m[:, None] < qo_len) & (offs_n[None, :] < kv_len - start_n), other=False)
-                if tl.max(mask_block) == 0:
-                    skip = True
-            else:
-                mask_block = tl.load(mask_ptrs + start_n * stride_maskn, mask=(offs_m[:, None] < qo_len) & (offs_n[None, :] < kv_len - start_n), other=-1.0e6)
-        if not skip:
-            k_mask = offs_n[None, :] < (kv_len - start_n)
-            k = tl.load(K_ptrs, mask=k_mask)
-            k_scale = tl.load(K_scale_ptr)
-
-            qk = tl.dot(q, k).to(tl.float32) * (q_scale * k_scale)
-
-            if mask_block is not None:
-                if MASK_IS_BOOL:
-                    qk = qk + tl.where(mask_block != 0, 0.0, -1.0e6)
-                else:
-                    qk = qk + mask_block
-            else:
-                qk += tl.where(k_mask, 0, -1.0e6)
-
-            m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk = qk - m_ij[:, None]
-            p = tl.math.exp2(qk)
-            l_ij = tl.sum(p, 1)
-
-            alpha = tl.math.exp2(m_i - m_ij)
-            l_i = l_i * alpha + l_ij
-
-            acc = acc * alpha[:, None]
-
-            v = tl.load(V_ptrs, mask = offs_n[:, None] < (kv_len - start_n))
-            p = p.to(tl.float16)
-
-            acc += tl.dot(p, v, out_dtype=tl.float16)
-            m_i = m_ij
-        K_ptrs += BLOCK_N * stride_kn
-        K_scale_ptr += 1
-        V_ptrs += BLOCK_N * stride_vn
-    return acc, l_i, m_i
-
-@triton.jit
-def _attn_fwd_inner_static(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
-                           K_ptrs, K_scale_ptr, V_ptrs, stride_kn, stride_vn,
-                           start_m, mask_ptrs, stride_maskn, MASK_IS_BOOL: tl.constexpr,
-                           BLOCK_M: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_N: tl.constexpr,
-                           STAGE: tl.constexpr, offs_m: tl.constexpr, offs_n: tl.constexpr,
-                           KV_BLOCKS: tl.constexpr, FULL_KV: tl.constexpr,
-                           K_SCALE_BLOCK: tl.constexpr,
-                           ):
-    for block_id in tl.static_range(0, KV_BLOCKS):
-        start_n = block_id * BLOCK_N
-        K_block_ptrs = K_ptrs + start_n * stride_kn
-        K_scale_block_ptr = K_scale_ptr + (block_id * BLOCK_N) // K_SCALE_BLOCK
-        V_block_ptrs = V_ptrs + start_n * stride_vn
-        mask_block = None
-        skip = False
-        if mask_ptrs is not None:
-            if MASK_IS_BOOL:
-                mask_block = tl.load(mask_ptrs + start_n * stride_maskn, mask=(offs_m[:, None] < qo_len) & (offs_n[None, :] < kv_len - start_n), other=False)
-                if tl.max(mask_block) == 0:
-                    skip = True
-            else:
-                mask_block = tl.load(mask_ptrs + start_n * stride_maskn, mask=(offs_m[:, None] < qo_len) & (offs_n[None, :] < kv_len - start_n), other=-1.0e6)
-        if not skip:
-            if FULL_KV:
-                k = tle.load(K_block_ptrs, is_async=True)
-            else:
-                k_mask = offs_n[None, :] < (kv_len - start_n)
-                k = tle.load(K_block_ptrs, mask=k_mask, other=0, is_async=True)
-            k_scale = tl.load(K_scale_block_ptr)
-
-            qk = tl.dot(q, k).to(tl.float32) * (q_scale * k_scale)
-
-            if mask_block is not None:
-                if MASK_IS_BOOL:
-                    qk = qk + tl.where(mask_block != 0, 0.0, -1.0e6)
-                else:
-                    qk = qk + mask_block
-            elif not FULL_KV:
-                qk += tl.where(k_mask, 0, -1.0e6)
-
-            m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk = qk - m_ij[:, None]
-            p = tl.math.exp2(qk)
-            l_ij = tl.sum(p, 1)
-
-            alpha = tl.math.exp2(m_i - m_ij)
-            l_i = l_i * alpha + l_ij
-
-            acc = acc * alpha[:, None]
-
-            if FULL_KV:
-                v = tle.load(V_block_ptrs, is_async=True)
-            else:
-                v = tle.load(
-                    V_block_ptrs,
-                    mask=offs_n[:, None] < (kv_len - start_n),
-                    other=0,
-                    is_async=True,
-                )
-            p = p.to(tl.float16)
-
-            acc += tl.dot(p, v, out_dtype=tl.float16)
-            m_i = m_ij
-    return acc, l_i, m_i
-
-@triton.autotune(
-    configs=get_tuned_config("sage_attention_fwd"),
-    key=["qo_len", "kv_len", "H", "HEAD_DIM", "num_kv_groups", "RETURN_LSE"],
-    prune_configs_by={"early_config_prune": _prune_tile_configs},
-    cache_results=True,
-)
-@triton.heuristics({
-    "KV_BLOCKS": lambda args: triton.cdiv(args["kv_len"], args["BLOCK_N"]),
-    "FULL_KV": lambda args: args["kv_len"] % args["BLOCK_N"] == 0,
-})
-@triton.jit
-def _attn_fwd(Q, K, V, Q_scale, K_scale, Out, mask, Lse,
-              stride_qz, stride_qh, stride_qn,
-              stride_kz, stride_kh, stride_kn,
-              stride_vz, stride_vh, stride_vn,
-              stride_oz, stride_oh, stride_on,
-              stride_maskz, stride_maskh, stride_maskm, stride_maskn,
-              qo_len, kv_len, H: tl.constexpr, num_kv_groups: tl.constexpr,
-              HEAD_DIM: tl.constexpr,
-              BLOCK_M: tl.constexpr,
-              BLOCK_N: tl.constexpr,
-              STAGE: tl.constexpr,
-              RETURN_LSE: tl.constexpr,
-              MASK_IS_BOOL: tl.constexpr,
-              STATIC_KV: tl.constexpr,
-              KV_BLOCKS: tl.constexpr,
-              FULL_KV: tl.constexpr,
-              Q_SCALE_BLOCK: tl.constexpr,
-              K_SCALE_BLOCK: tl.constexpr,
-              ):
-    start_m = tl.program_id(0)
-
-    off_z = tl.program_id(2).to(tl.int64)
-    off_h = tl.program_id(1).to(tl.int64)
-
-    q_scale_offset = (off_z * H + off_h) * tl.cdiv(qo_len, Q_SCALE_BLOCK)
-    k_scale_offset = (off_z * (H // num_kv_groups) + off_h // num_kv_groups) * tl.cdiv(kv_len, K_SCALE_BLOCK)
-
-    offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+def _attn_fwd(
+    Q,
+    K,
+    V,
+    Q_scale,
+    K_scale,
+    Out,
+    Mask,
+    Lse,
+    stride_qz,
+    stride_qh,
+    stride_qn,
+    stride_kz,
+    stride_kh,
+    stride_kn,
+    stride_vz,
+    stride_vh,
+    stride_vn,
+    stride_oz,
+    stride_oh,
+    stride_on,
+    stride_maskz,
+    stride_maskh,
+    stride_maskm,
+    stride_maskn,
+    qo_len,
+    kv_len,
+    num_tiles,
+    H: tl.constexpr,
+    GROUPS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    Q_SCALE_BLOCK: tl.constexpr,
+    BLOCKS_PER_GROUP: tl.constexpr,
+    FULL_KV: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
+    MASK_IS_BOOL: tl.constexpr,
+):
+    q_tiles = tl.cdiv(qo_len, BLOCK_M)
     offs_n = tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, HEAD_DIM)
-    Q_ptrs = Q + (off_z * stride_qz + off_h * stride_qh) + offs_m[:, None] * stride_qn + offs_k[None, :]
-    Q_scale_ptr = Q_scale + q_scale_offset + (start_m * BLOCK_M) // Q_SCALE_BLOCK
-    K_ptrs = K + (off_z * stride_kz + (off_h // num_kv_groups) * stride_kh) + offs_n[None, :] * stride_kn + offs_k[:, None]
-    K_scale_ptr = K_scale + k_scale_offset
-    V_ptrs = V + (off_z * stride_vz + (off_h // num_kv_groups) * stride_vh) + offs_n[:, None] * stride_vn + offs_k[None, :]
-    O_block_ptr = Out + (off_z * stride_oz + off_h * stride_oh) + offs_m[:, None] * stride_on + offs_k[None, :]
-    if mask is None:
-        mask_ptrs = None
-    else:
-        mask_ptrs = mask + (off_z * stride_maskz + off_h * stride_maskh) + offs_m[:, None] * stride_maskm + offs_n[None, :] * stride_maskn
+    offs_d = tl.arange(0, HEAD_DIM)
+    # Reuse the launch workspace across query tiles, including very long sequences.
+    for tile in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+        bh = (tile // q_tiles).to(tl.int64)
+        batch = bh // H
+        head = bh % H
+        kv_head = head // GROUPS
+        start_m = (tile % q_tiles) * BLOCK_M
+        offs_m = start_m + tl.arange(0, BLOCK_M)
+        q_base = Q + batch * stride_qz + head * stride_qh
+        k_base = K + batch * stride_kz + kv_head * stride_kh
+        v_base = V + batch * stride_vz + kv_head * stride_vh
+        q = tl.load(
+            q_base + offs_m[:, None] * stride_qn + offs_d[None, :],
+            mask=offs_m[:, None] < qo_len,
+            other=0,
+        )
+        q_scale = tl.load(Q_scale + bh * tl.cdiv(qo_len, Q_SCALE_BLOCK) + start_m // Q_SCALE_BLOCK)
+        k_scales = K_scale + (bh // GROUPS) * tl.cdiv(kv_len, BLOCK_N)
+        m_i = tl.full((BLOCK_M,), -float("inf"), tl.float32)
+        l_i = tl.zeros((BLOCK_M,), tl.float32)
+        acc = tl.zeros((BLOCK_M, HEAD_DIM), tl.float32)
 
-    m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
-    l_i = tl.zeros([BLOCK_M], dtype=tl.float32) + 1.0
-    acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+        # Run full groups first. Only the remaining keys need single-block steps.
+        split = kv_len - kv_len % (BLOCKS_PER_GROUP * BLOCK_N) if HAS_TAIL else kv_len
+        for phase in tl.static_range(2 if HAS_TAIL else 1):
+            lo = 0 if phase == 0 else split
+            hi = split if phase == 0 else kv_len
+            group_size = BLOCKS_PER_GROUP if phase == 0 else 1
+            for start_n in range(lo, hi, BLOCK_N * group_size):
+                scores = ()
+                values = ()
+                for j in tl.static_range(BLOCKS_PER_GROUP if phase == 0 else 1):
+                    start = start_n + j * BLOCK_N
+                    cols = start + offs_n
+                    k_ptrs = k_base + cols[None, :] * stride_kn + offs_d[:, None]
+                    v_ptrs = v_base + cols[:, None] * stride_vn + offs_d[None, :]
+                    k_scale = tl.load(k_scales + start // BLOCK_N)
+                    if FULL_KV or (HAS_TAIL and phase == 0):
+                        k = tl.load(k_ptrs)
+                        v = tl.load(v_ptrs)
+                    else:
+                        k = tl.load(k_ptrs, mask=cols[None, :] < kv_len, other=0)
+                        v = tl.load(v_ptrs, mask=cols[:, None] < kv_len, other=0)
+                    qk = tl.dot(q, k).to(tl.float32) * (q_scale * k_scale)
+                    if Mask is not None:
+                        mask_base = Mask + batch * stride_maskz + head * stride_maskh
+                        mask = tl.load(
+                            mask_base + offs_m[:, None] * stride_maskm + cols[None, :] * stride_maskn,
+                            mask=(offs_m[:, None] < qo_len) & (cols[None, :] < kv_len),
+                            other=0,
+                        )
+                        if MASK_IS_BOOL:
+                            qk = tl.where(mask != 0, qk, -float("inf"))
+                        else:
+                            qk += mask
+                    if not FULL_KV and (not HAS_TAIL or phase == 1):
+                        qk = tl.where(cols[None, :] < kv_len, qk, -float("inf"))
+                    scores += (qk,)
+                    values += (v,)
 
-    q = tl.load(Q_ptrs, mask = offs_m[:, None] < qo_len)
-    q_scale = tl.load(Q_scale_ptr)
-    if STATIC_KV:
-        acc, l_i, m_i = _attn_fwd_inner_static(acc, l_i, m_i, q, q_scale, qo_len, kv_len, K_ptrs, K_scale_ptr, V_ptrs, stride_kn, stride_vn,
-                                               start_m, mask_ptrs, stride_maskn, MASK_IS_BOOL,
-                                               BLOCK_M, HEAD_DIM, BLOCK_N,
-                                               4 - STAGE, offs_m, offs_n, KV_BLOCKS, FULL_KV,
-                                               K_SCALE_BLOCK
-                                               )
-    else:
-        acc, l_i, m_i = _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len, K_ptrs, K_scale_ptr, V_ptrs, stride_kn, stride_vn,
-                                        start_m, mask_ptrs, stride_maskn, MASK_IS_BOOL,
-                                        BLOCK_M, HEAD_DIM, BLOCK_N,
-                                        4 - STAGE, offs_m, offs_n
-                                        )
-    acc = acc / l_i[:, None]
-    tl.store(O_block_ptr, acc.to(Out.type.element_ty), mask = (offs_m[:, None] < qo_len))
+                m_new = m_i
+                for j in tl.static_range(len(scores)):
+                    m_new = tl.maximum(m_new, tl.max(scores[j], 1))
+                # A row may have no visible keys until a later block.
+                center = tl.where(m_new == -float("inf"), 0.0, m_new) if Mask is not None else m_new
+                alpha = tl.math.exp2(m_i - center)
 
-    if RETURN_LSE:
-        lse_ptrs = Lse + (off_z * qo_len * H + off_h * qo_len) + offs_m
-        l_i = tl.log2(l_i) + m_i
-        tl.store(lse_ptrs, l_i, mask = (offs_m < qo_len))
+                # Accumulate all PV products on Cube before updating the running output.
+                pv = tl.zeros((BLOCK_M, HEAD_DIM), tl.float32)
+                p_sum = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+                for j in tl.static_range(len(scores)):
+                    p = tl.math.exp2(scores[j] - center[:, None])
+                    p_sum += p
+                    pv = tl.dot(p.to(values[j].dtype), values[j], acc=pv)
+                l_i = l_i * alpha + tl.sum(p_sum, 1)
+                acc = acc * alpha[:, None] + pv
+                m_i = m_new
 
-def forward(q, k, v, q_scale, k_scale, tensor_layout="HND", attn_mask=None,
-            output_dtype=torch.float16, return_lse=False, maxnreg=None):
+        out = Out + batch * stride_oz + head * stride_oh + offs_m[:, None] * stride_on + offs_d[None, :]
+        denom = tl.where(l_i == 0.0, 1.0, l_i) if Mask is not None else l_i
+        result = normalize_output(acc, denom, V.type.element_ty == tl.float16 and Out.type.element_ty == tl.float16)
+        tl.store(out, result.to(Out.type.element_ty), mask=offs_m[:, None] < qo_len)
+        if Lse is not None:
+            tl.store(Lse + bh * qo_len + offs_m, tl.log2(l_i) + m_i, mask=offs_m < qo_len)
+
+
+def forward(
+    q,
+    k,
+    v,
+    q_scale,
+    k_scale,
+    tensor_layout="HND",
+    attn_mask=None,
+    output_dtype=torch.float16,
+    return_lse=False,
+    maxnreg=None,
+):
     if maxnreg is not None:
         if maxnreg <= 0:
             raise ValueError("maxnreg must be positive")
         raise NotImplementedError("maxnreg is not supported by the Ascend backend")
 
-    stage = 1
-
-    o = torch.empty(q.shape, dtype=output_dtype, device=q.device)
-
-    if tensor_layout == "HND":
-        b, h_qo, qo_len, head_dim = q.shape
-        _, h_kv, kv_len, _ = k.shape
-
-        stride_bz_q, stride_h_q, stride_seq_q = q.stride(0), q.stride(1), q.stride(2)
-        stride_bz_k, stride_h_k, stride_seq_k = k.stride(0), k.stride(1), k.stride(2)
-        stride_bz_v, stride_h_v, stride_seq_v = v.stride(0), v.stride(1), v.stride(2)
-        stride_bz_o, stride_h_o, stride_seq_o = o.stride(0), o.stride(1), o.stride(2)
-    elif tensor_layout == "NHD":
-        b, qo_len, h_qo, head_dim = q.shape
-        _, kv_len, h_kv, _ = k.shape
-
-        stride_bz_q, stride_h_q, stride_seq_q = q.stride(0), q.stride(2), q.stride(1)
-        stride_bz_k, stride_h_k, stride_seq_k = k.stride(0), k.stride(2), k.stride(1)
-        stride_bz_v, stride_h_v, stride_seq_v = v.stride(0), v.stride(2), v.stride(1)
-        stride_bz_o, stride_h_o, stride_seq_o = o.stride(0), o.stride(2), o.stride(1)
+    out = torch.empty(q.shape, dtype=output_dtype, device=q.device)
+    if tensor_layout == "NHD":
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        out_hnd = out.transpose(1, 2)
+    elif tensor_layout == "HND":
+        out_hnd = out
     else:
         raise ValueError(f"tensor_layout {tensor_layout} not supported")
 
+    batch, heads, qo_len, head_dim = q.shape
+    kv_heads, kv_len = k.shape[1:3]
+    if kv_heads == 0 or heads % kv_heads:
+        raise ValueError("The number of query heads must be a multiple of the number of KV heads")
     if attn_mask is not None:
-        stride_bz_mask, stride_h_mask, stride_m_mask, stride_n_mask = attn_mask.stride(0), attn_mask.stride(1), attn_mask.stride(2), attn_mask.stride(3)
-    else:
-        stride_bz_mask, stride_h_mask, stride_m_mask, stride_n_mask = 0, 0, 0, 0
+        attn_mask = attn_mask.expand(batch, heads, qo_len, kv_len)
+    lse = torch.empty((batch, heads, qo_len), dtype=torch.float32, device=q.device) if return_lse else None
+    if (
+        attn_mask is None
+        and tensor_layout == "HND"
+        and head_dim == 128
+        and qo_len % 256 == 0
+        and kv_len > 0
+        and kv_len % 1024 == 0
+        and q.dtype == k.dtype == torch.int8
+        and v.dtype == torch.float16
+        and q_scale.dtype == k_scale.dtype == torch.float32
+        and output_dtype in (torch.float16, torch.bfloat16)
+        and k.shape == v.shape == (batch, kv_heads, kv_len, head_dim)
+        and q_scale.shape == (batch, heads, qo_len // QUERY_SCALE_BLOCK)
+        and k_scale.shape == (batch, kv_heads, kv_len // KEY_SCALE_BLOCK)
+        and all(x.is_contiguous() and x.device == q.device for x in (q, k, v, q_scale, k_scale))
+    ):
+        props = device_properties(q.device)
+        if props is not None and batch * heads * (qo_len // 256) >= props.cube_core_num:
+            from .sage.paired import paired_forward
 
-    HEAD_DIM_K = head_dim
-    num_kv_groups = h_qo // h_kv
+            with torch.npu.device(q.device):
+                paired_forward(q, k, v, q_scale, k_scale, out, lse, props.cube_core_num)
+            return out, lse if return_lse else torch.empty(0, dtype=torch.float32, device="cpu")
 
-    if return_lse:
-        lse = torch.empty([b, h_qo, qo_len], dtype=torch.float32, device=q.device)
-    else:
-        lse = torch.empty([0], dtype=torch.float32, device='cpu')
+    # The fallback indexes the last axis and both scale arrays with unit stride.
+    if q.stride(-1) != 1:
+        q = q.contiguous()
+    if k.stride(-1) != 1:
+        k = k.contiguous()
+    if v.stride(-1) != 1:
+        v = v.contiguous()
+    mask_strides = attn_mask.stride() if attn_mask is not None else (0, 0, 0, 0)
+    # Leave UB space for the FP16 range check before storing a wide output tile.
+    guard_fp16 = v.dtype == output_dtype == torch.float16 and head_dim >= 128
+    block_m = 64 if qo_len <= 64 or attn_mask is not None or guard_fp16 else QUERY_SCALE_BLOCK
+    # Bound unrolling to four independent 64-key tiles to limit on-chip storage.
+    kv_blocks = 4 if attn_mask is None and head_dim <= 128 and kv_len >= 4 * KEY_SCALE_BLOCK else 1
+    num_tiles = batch * heads * triton.cdiv(qo_len, block_m)
+    cores = triton.runtime.driver.active.utils.get_device_properties(q.device.index)["num_aicore"]
+    # Amortize the larger Cube/Vector workspace over enough query tiles and KV groups.
+    workspace_slots = 8
+    kv_groups = kv_len // (kv_blocks * KEY_SCALE_BLOCK)
+    launch_options = {}
+    if kv_blocks > 1 and num_tiles >= cores * workspace_slots and kv_groups >= 2 * workspace_slots:
+        launch_options = {"set_workspace_multibuffer": workspace_slots, "tile_mix_vector_loop": 4}
 
-    def grid(meta):
-        return (triton.cdiv(qo_len, meta["BLOCK_M"]), h_qo, b)
-    # Keep static KV loads; long-sequence configs are pruned above.
-    static_kv = True
-    _attn_fwd[grid](
-        q, k, v, q_scale, k_scale, o, attn_mask, lse,
-        stride_bz_q, stride_h_q, stride_seq_q,
-        stride_bz_k, stride_h_k, stride_seq_k,
-        stride_bz_v, stride_h_v, stride_seq_v,
-        stride_bz_o, stride_h_o, stride_seq_o,
-        stride_bz_mask, stride_h_mask, stride_m_mask, stride_n_mask,
-        qo_len, kv_len,
-        h_qo, num_kv_groups,
-        HEAD_DIM=HEAD_DIM_K,
-        STAGE=stage, RETURN_LSE=return_lse, STATIC_KV=static_kv,
-        Q_SCALE_BLOCK=128, K_SCALE_BLOCK=64,
+    _attn_fwd[(min(num_tiles, cores),)](
+        q,
+        k,
+        v,
+        q_scale.contiguous(),
+        k_scale.contiguous(),
+        out_hnd,
+        attn_mask,
+        lse,
+        *q.stride()[:3],
+        *k.stride()[:3],
+        *v.stride()[:3],
+        *out_hnd.stride()[:3],
+        *mask_strides,
+        qo_len,
+        kv_len,
+        num_tiles,
+        H=heads,
+        GROUPS=heads // kv_heads,
+        HEAD_DIM=head_dim,
+        BLOCK_M=block_m,
+        BLOCK_N=KEY_SCALE_BLOCK,
+        Q_SCALE_BLOCK=QUERY_SCALE_BLOCK,
+        BLOCKS_PER_GROUP=kv_blocks,
+        FULL_KV=kv_len % KEY_SCALE_BLOCK == 0,
+        HAS_TAIL=kv_blocks > 1 and kv_len % (kv_blocks * KEY_SCALE_BLOCK) != 0,
         MASK_IS_BOOL=attn_mask is not None and attn_mask.dtype == torch.bool,
+        num_warps=4 if head_dim == 64 else 8,
+        num_stages=1,
+        **launch_options,
     )
-
-    return o, lse
+    return out, lse if return_lse else torch.empty(0, dtype=torch.float32, device="cpu")
