@@ -362,8 +362,10 @@ def _fwd_kernel(
     input_dtype = Q.dtype.element_ty
     # -- grid id --
     start_m = tl.program_id(0)
-    off_h = tl.program_id(1)
-    off_z = tl.program_id(2)
+    # Widen batch/head ids so stride-based base pointer offsets do not
+    # overflow signed 32-bit arithmetic.
+    off_h = tl.program_id(1).to(tl.int64)
+    off_z = tl.program_id(2).to(tl.int64)
 
     # scale sm_scale by log_2(e) and use
     # 2^x instead of exp in the loop because CSE and LICM
@@ -550,8 +552,10 @@ def _bwd_preprocess(
     BLOCK_M: tl.constexpr, D_HEAD: tl.constexpr,
     DIVISIBLE_M: tl.constexpr,
 ):
-    off_h = tl.program_id(1)
-    off_z = tl.program_id(2)
+    # Widen batch/head ids so stride-based base pointer offsets do not
+    # overflow signed 32-bit arithmetic.
+    off_h = tl.program_id(1).to(tl.int64)
+    off_z = tl.program_id(2).to(tl.int64)
     Out += off_z * stride_oz + off_h * stride_oh
     DO += off_z * stride_doz + off_h * stride_doh
     Delta += off_z * stride_dz + off_h * stride_dh
@@ -612,8 +616,10 @@ def _bwd_kv_kernel(
     input_dtype = Q.dtype.element_ty
     # -- grid id --
     start_n = tl.program_id(0)
-    off_h = tl.program_id(1)
-    off_z = tl.program_id(2)
+    # Widen batch/head ids so stride-based base pointer offsets do not
+    # overflow signed 32-bit arithmetic.
+    off_h = tl.program_id(1).to(tl.int64)
+    off_z = tl.program_id(2).to(tl.int64)
     log2e: tl.constexpr = 1.4426950408889634
     qk_scale = sm_scale * log2e
 
@@ -788,8 +794,10 @@ def _bwd_q_kernel(
     input_dtype = Q.dtype.element_ty
     # -- grid id --
     start_m = tl.program_id(0)
-    off_h = tl.program_id(1)
-    off_z = tl.program_id(2)
+    # Widen batch/head ids so stride-based base pointer offsets do not
+    # overflow signed 32-bit arithmetic.
+    off_h = tl.program_id(1).to(tl.int64)
+    off_z = tl.program_id(2).to(tl.int64)
 
     # scale sm_scale by log_2(e) and use
     # 2^x instead of exp in the loop because CSE and LICM
