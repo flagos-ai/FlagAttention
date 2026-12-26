@@ -51,6 +51,8 @@ _OPERATOR_EXPORTS = {
     "fused_recurrent_gka": (".gka.fused_recurrent", "fused_recurrent_gka"),
     "chunk_mesa_net": (".mesa_net.chunk", "chunk_mesa_net"),
     "mesa_net_decoding_one_step": (".mesa_net.decoding_one_step", "mesa_net_decoding_one_step"),
+    "chunk_triadic_gdn": (".triadic_gdn.chunk", "chunk_triadic_gdn"),
+    "fused_recurrent_triadic_gdn": (".triadic_gdn.fused_recurrent", "fused_recurrent_triadic_gdn"),
     "minimax_m3_index_topk": (".minimax_sparse_attention.index_topk", "minimax_m3_index_topk"),
     "minimax_m3_index_score": (".minimax_sparse_attention.index_topk", "minimax_m3_index_score"),
     "minimax_m3_index_decode_score": (".minimax_sparse_attention.index_topk", "minimax_m3_index_decode_score"),
