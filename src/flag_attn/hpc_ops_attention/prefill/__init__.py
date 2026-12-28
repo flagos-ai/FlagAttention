@@ -20,10 +20,13 @@ from .attention_blocksparse_prefill_fp8 import (
     attention_with_kvcache_blocksparse_prefill_fp8_tle,
     attention_with_kvcache_blocksparse_prefill_fp8_triton,
 )
+from .attention_prefill_bf16 import attention_prefill_bf16, attention_with_kvcache_prefill_bf16
 
 __all__ = [
+    "attention_prefill_bf16",
     "attention_with_kvcache_blocksparse_prefill_fp8",
     "attention_with_kvcache_blocksparse_prefill_fp8_hopper",
     "attention_with_kvcache_blocksparse_prefill_fp8_tle",
     "attention_with_kvcache_blocksparse_prefill_fp8_triton",
+    "attention_with_kvcache_prefill_bf16",
 ]

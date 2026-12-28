@@ -39,7 +39,7 @@ _OPERATOR_EXPORTS = {
         name: (".hopper.hpc_ops_attention.dispatch", name)
         for name in (
             "hy3_attention", "hy3_attention_prepare",
-            "hy3_attention_workspace_is_reset",
+            "hy3_attention_workspace_is_reset", "hy3_attention_prefill_bf16",
             "hy3_attention_decode_bf16_static", "hy3_attention_decode_bf16_dynamic",
             "hy3_attention_decode_fp8_qk_static", "hy3_attention_decode_fp8_qk_dynamic",
             "hy3_attention_decode_fp8_kv_static", "hy3_attention_decode_fp8_kv_dynamic",
