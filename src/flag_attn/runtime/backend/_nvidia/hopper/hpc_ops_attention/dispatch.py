@@ -3,6 +3,7 @@
 
 """Select Hopper kernels before launch and propagate compilation and runtime errors."""
 
+from functools import lru_cache
 from importlib import import_module
 
 import torch
@@ -101,6 +102,16 @@ def hy3_attention_decode_fp8_kv_dynamic(inputs, workspace):
     return _decode(inputs, workspace, "fp8_kv_dynamic")
 
 
+@lru_cache(maxsize=None)
+def _prefill_implementation(device):
+    # CUDA tensor devices carry an explicit index, even in a multi-GPU process.
+    if _supports_hopper(device):
+        return import_module(
+            f"{__package__}.prefill.attention_blocksparse_prefill_fp8"
+        ).attention_with_kvcache_blocksparse_prefill_fp8
+    return attention_with_kvcache_blocksparse_prefill_fp8_triton
+
+
 def hy3_attention(
     q,
     kcache,
@@ -118,11 +129,7 @@ def hy3_attention(
     *,
     sparsity_bucket=None,
 ):
-    implementation = attention_with_kvcache_blocksparse_prefill_fp8_triton
-    if _supports_hopper(q.device):
-        implementation = import_module(
-            f"{__package__}.prefill.attention_blocksparse_prefill_fp8"
-        ).attention_with_kvcache_blocksparse_prefill_fp8
+    implementation = _prefill_implementation(q.device)
     return implementation(
         q,
         kcache,
