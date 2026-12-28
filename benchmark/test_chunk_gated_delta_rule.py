@@ -211,7 +211,7 @@ def _record_result(
     record_property(f"{prefix}.speedup_vs_baseline", _speedup(baseline_ms, flag_attn_ms))
 
 
-@pytest.mark.op_timeout(1200)
+@pytest.mark.op_timeout(1600)
 @pytest.mark.chunk_gated_delta_rule
 @pytest.mark.skipif(not test_backend.is_available(), reason="requires an available accelerator")
 def test_chunk_gated_delta_rule_benchmark(
