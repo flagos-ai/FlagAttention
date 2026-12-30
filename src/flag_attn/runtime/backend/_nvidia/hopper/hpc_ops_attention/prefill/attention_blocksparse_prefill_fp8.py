@@ -12,7 +12,7 @@ import triton.language as tl
 
 from flag_attn.hpc_ops_attention.prefill.attention_blocksparse_prefill_fp8 import (
     _check_inputs,
-    _prepare_launch_context,
+    _normalize_sparsity_bucket,
     _quant_type_value,
     attention_with_kvcache_blocksparse_prefill_fp8_triton,
 )
@@ -543,56 +543,33 @@ def _attention_with_kvcache_blocksparse_prefill_fp8_hopper_impl(
 ) -> torch.Tensor:
     """Run the selected SM90 TLE-Struct/TMA implementation.
 
-    Capability checks are performed by the public selector before this
-    implementation is entered.
+    The selector checks the layout and inputs and normalizes quant_type.
+    Bind all tensors and TMA descriptors afresh, even for matching layouts.
     """
-    quant_type_value = _quant_type_value(quant_type)
-    _check_inputs(
-        q,
-        kcache,
-        vcache,
-        qscale,
-        kscale,
-        vscale,
-        cu_seqlens_q,
-        block_ids,
-        seqlens_kvcache,
-        max_seqlens_q,
-        quant_type_value,
-        block_mask,
-        output,
-    )
-
-    launch = _prepare_launch_context(
-        q,
-        kcache,
-        kscale,
-        block_ids,
-        max_seqlens_q,
-        quant_type_value,
-        block_mask,
-        output,
-        sparsity_bucket,
-    )
-    output = launch.output
-    kscale_kernel = launch.kscale
-    num_batch = launch.num_batch
-    num_head_q = launch.num_head_q
-    num_head_kv = launch.num_head_kv
-    page_size = launch.page_size
-    kv_layout = launch.kv_layout
-    if q.shape[0] == 0 or num_head_q == 0:
+    quant_type_value = quant_type
+    _normalize_sparsity_bucket(block_mask, sparsity_bucket)
+    if output is None:
+        output = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+    kscale_kernel = kscale.view(torch.float32) if quant_type_value == 0 and kscale.element_size() == 1 else kscale
+    num_batch, table_width = block_ids.shape
+    qrows, num_head_q, _ = q.shape
+    cache_pages, page_size, num_head_kv, _ = kcache.shape
+    kv_layout = kcache.stride(1) < kcache.stride(2)
+    has_mask = block_mask is not None
+    num_mask_kv_tiles = block_mask.shape[3] if has_mask else 0
+    max_kv_tokens = table_width * page_size
+    if qrows == 0 or num_head_q == 0:
         return output
-    if kcache.shape[0] == 0 or launch.max_kv_tokens == 0:
+    if cache_pages == 0 or max_kv_tokens == 0:
         return output.zero_()
 
-    num_q_tiles = triton.cdiv(max_seqlens_q, _BLOCK_M)
+    num_q_tiles = (max_seqlens_q + _BLOCK_M - 1) // _BLOCK_M
     total_tiles = num_q_tiles * num_head_q * num_batch
     capacity = 1
-    tiles = triton.cdiv(launch.max_kv_tokens, _BLOCK_N)
-    if launch.has_mask:
-        tiles = min(tiles, launch.num_mask_kv_tiles + 1)
-        capacity = triton.next_power_of_2(tiles)
+    tiles = (max_kv_tokens + _BLOCK_N - 1) // _BLOCK_N
+    if has_mask:
+        tiles = min(tiles, num_mask_kv_tiles + 1)
+        capacity = 1 << (tiles - 1).bit_length()
         if capacity > 16384:
             # Keep list storage at or below 64 KiB per CTA, including on oversized page tables.
             return attention_with_kvcache_blocksparse_prefill_fp8_triton(
@@ -616,8 +593,8 @@ def _attention_with_kvcache_blocksparse_prefill_fp8_hopper_impl(
         sm_count = torch.cuda.get_device_properties(q.device).multi_processor_count
         splits = _split_count(total_tiles, tiles, sm_count)
     if splits > 1:
-        partials = torch.empty((splits * q.shape[0], num_head_q, 128), device=q.device, dtype=torch.bfloat16)
-        lse = torch.empty((splits * q.shape[0], num_head_q), device=q.device, dtype=torch.float32)
+        partials = torch.empty((splits * qrows, num_head_q, 128), device=q.device, dtype=torch.bfloat16)
+        lse = torch.empty((splits * qrows, num_head_q), device=q.device, dtype=torch.float32)
     else:
         partials = output
         lse = vscale
@@ -628,7 +605,7 @@ def _attention_with_kvcache_blocksparse_prefill_fp8_hopper_impl(
     vscale = vscale.contiguous()
     desc_q = TensorDescriptor(
         q,
-        shape=[q.shape[0], num_head_q * _HEAD_DIM],
+        shape=[qrows, num_head_q * _HEAD_DIM],
         strides=[q.stride(0), 1],
         block_shape=[_BLOCK_M // 2, _HEAD_DIM],
     )
@@ -650,12 +627,12 @@ def _attention_with_kvcache_blocksparse_prefill_fp8_hopper_impl(
     )
     if kv_layout == 0:
         cache_desc_shape = [
-            kcache.shape[0] * page_size,
+            cache_pages * page_size,
             num_head_kv * _HEAD_DIM,
         ]
     else:
         cache_desc_shape = [
-            kcache.shape[0] * num_head_kv * page_size,
+            cache_pages * num_head_kv * page_size,
             _HEAD_DIM,
         ]
     desc_k = TensorDescriptor(
@@ -669,21 +646,15 @@ def _attention_with_kvcache_blocksparse_prefill_fp8_hopper_impl(
         desc_ks = TensorDescriptor(
             kscale_kernel,
             shape=[
-                kcache.shape[0] * scale_groups_per_page,
+                cache_pages * scale_groups_per_page,
                 num_head_kv * 32,
             ],
             strides=[kscale_kernel.stride(1), 1],
             block_shape=[scale_groups_per_page, 32],
         )
     else:
-        # The per-tensor specialization removes every use of this descriptor;
-        # supply a valid descriptor type so the kernel signature stays uniform.
-        desc_ks = TensorDescriptor(
-            kcache,
-            shape=cache_desc_shape,
-            strides=[kcache.stride(1), 1],
-            block_shape=[scale_groups_per_page, 32],
-        )
+        # TOKEN=False compiles out KS loads. Reuse the current K descriptor.
+        desc_ks = desc_k
 
     # Two slots leave space for K scales. Scalar K/V quantization has
     # enough room for a deeper ring without spilling the producer.
@@ -700,24 +671,24 @@ def _attention_with_kvcache_blocksparse_prefill_fp8_hopper_impl(
         cu_seqlens_q,
         block_ids,
         seqlens_kvcache,
-        launch.mask_arg,
+        block_mask if has_mask else q,
         partials,
         *block_ids.stride(),
-        *launch.mask_strides,
+        *(block_mask.stride() if has_mask else (0, 0, 0, 0)),
         row_stride,
         num_head_q,
         num_head_kv,
-        launch.num_mask_kv_tiles,
-        block_ids.shape[1],
-        kcache.shape[0],
+        num_mask_kv_tiles,
+        table_width,
+        cache_pages,
         num_q_tiles,
         total_tiles,
         lse,
-        q.shape[0],
+        qrows,
         PAGE=page_size,
-        HND=bool(kv_layout),
+        HND=kv_layout,
         TOKEN=quant_type_value == 0,
-        MASKED=launch.has_mask,
+        MASKED=has_mask,
         CAP=capacity,
         SPLITS=splits,
         STAGES=stages,
@@ -726,7 +697,7 @@ def _attention_with_kvcache_blocksparse_prefill_fp8_hopper_impl(
         num_stages=2,
     )
     if splits > 1:
-        rows = q.shape[0] * num_head_q
+        rows = qrows * num_head_q
         _merge_prefill[(rows,)](partials, lse, output, rows, splits, num_warps=1 if splits <= 8 else 2, num_stages=1)
     return output
 
@@ -850,40 +821,18 @@ def attention_with_kvcache_blocksparse_prefill_fp8_hopper(
     sparsity_bucket: int | None = None,
 ) -> torch.Tensor:
     """Select Hopper BSA when available, otherwise use portable Triton."""
-    if not _hopper_prefill_compatible(q, kcache, vcache, qscale, kscale, output, max_seqlens_q, quant_type):
-        return attention_with_kvcache_blocksparse_prefill_fp8_triton(
-            q,
-            kcache,
-            vcache,
-            qscale,
-            kscale,
-            vscale,
-            cu_seqlens_q,
-            block_ids,
-            seqlens_kvcache,
-            max_seqlens_q,
-            quant_type,
-            block_mask,
-            output,
-            sparsity_bucket=sparsity_bucket,
-        )
-    with torch.cuda.device(q.device):
-        return _attention_with_kvcache_blocksparse_prefill_fp8_hopper_impl(
-            q,
-            kcache,
-            vcache,
-            qscale,
-            kscale,
-            vscale,
-            cu_seqlens_q,
-            block_ids,
-            seqlens_kvcache,
-            max_seqlens_q,
-            quant_type,
-            block_mask,
-            output,
-            sparsity_bucket=sparsity_bucket,
-        )
+    quant = _quant_type_value(quant_type)
+    args = (
+        q, kcache, vcache, qscale, kscale, vscale, cu_seqlens_q, block_ids, seqlens_kvcache,
+        max_seqlens_q, quant, block_mask, output,
+    )
+    if not _hopper_prefill_compatible(q, kcache, vcache, qscale, kscale, output, max_seqlens_q, quant):
+        return attention_with_kvcache_blocksparse_prefill_fp8_triton(*args, sparsity_bucket=sparsity_bucket)
+    _check_inputs(*args)
+    if q.device.index == torch.cuda.current_device():
+        return _attention_with_kvcache_blocksparse_prefill_fp8_hopper_impl(*args, sparsity_bucket=sparsity_bucket)
+    with torch.cuda.device(q.device.index):
+        return _attention_with_kvcache_blocksparse_prefill_fp8_hopper_impl(*args, sparsity_bucket=sparsity_bucket)
 
 
 attention_with_kvcache_blocksparse_prefill_fp8_tle = attention_with_kvcache_blocksparse_prefill_fp8_hopper
