@@ -546,3 +546,19 @@ ops:
     tests:
       - tests/flag_attn/test_mesa_net.py
     benchmark: benchmark/test_mesa_net_benchmark.py
+  - id: chunk_precond_kda
+    description: Run chunked and recurrent Preconditioned KDA prefill, backward, and decode (with internal ATK preconditioner).
+    for:
+      - chunk_precond_kda
+      - fused_recurrent_precond_kda
+    labels:
+      - fused
+      - FLA
+      - NoCPU
+    kind:
+      - Attention
+    stages:
+      - alpha: 'unreleased'
+    tests:
+      - tests/flag_attn/test_precond_kda.py
+    benchmark: benchmark/test_precond_kda_benchmark.py
