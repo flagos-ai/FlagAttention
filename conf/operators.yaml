@@ -546,3 +546,19 @@ ops:
     tests:
       - tests/flag_attn/test_mesa_net.py
     benchmark: benchmark/test_mesa_net_benchmark.py
+  - id: chunk_cyfa
+    description: Run chunked and recurrent Cyclic Flow Attention (CyFA) prefill, backward, and decode.
+    for:
+      - chunk_cyfa
+      - fused_recurrent_cyfa
+    labels:
+      - fused
+      - FLA
+      - NoCPU
+    kind:
+      - Attention
+    stages:
+      - alpha: 'unreleased'
+    tests:
+      - tests/flag_attn/test_cyfa.py
+    benchmark: benchmark/test_cyfa_benchmark.py
