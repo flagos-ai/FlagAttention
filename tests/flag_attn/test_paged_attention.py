@@ -159,3 +159,27 @@ def test_paged_attention_by_case(
         max_seq_len,
         num_splits,
     )
+
+
+@pytest.mark.parametrize("num_splits", [1, 2, 0])
+def test_paged_attention_head_major(num_splits):
+    # With two splits, partition size 512 exercises both reducer stores.
+    device = test_backend.device
+    generator = torch.Generator(device="cpu").manual_seed(146)
+
+    def samples(*shape):
+        return torch.randn(*shape, generator=generator, device="cpu", dtype=torch.float32).to(
+            device=device, dtype=torch.float16
+        )
+
+    q = samples(8, 2, 64).transpose(0, 1)
+    assert not q.is_contiguous()
+    k = samples(76, 2, 16, 64)
+    v = samples(76, 2, 16, 64)
+    lengths = torch.tensor([600, 300], dtype=torch.int32, device=device)
+    tables = torch.arange(76, dtype=torch.int32, device=device).reshape(2, 38)
+    scale = 64**-0.5
+    expected = flag_attn.testing.paged_attention(q, k, v, tables, lengths, scale)
+    for query in (q, q.contiguous()):
+        out = flag_attn.paged_attention(query, k, v, lengths, tables, scale, 600, num_splits)
+        torch.testing.assert_close(out, expected, atol=2e-3, rtol=1e-5)
