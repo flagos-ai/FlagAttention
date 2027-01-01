@@ -17,7 +17,7 @@ name = "flag_attn"
 dynamic = ["version"]
 
 authors = [
-    { name = "Chen Feiyu", email = "iclementine@outlook.com" },
+    { name = "The FlagOS contributors" },
 ]
 
 description = "A collection of memory efficient attention operators implemented in triton language."
