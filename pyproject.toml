@@ -47,7 +47,7 @@ test = [
 ]
 
 ascend = [
-    "fla-core==0.6.1",
+    "fla-core==0.6.2",
     "einops==0.8.2",
 ]
 
