@@ -69,9 +69,9 @@ thead = [
 
 mthreads = [
     "mate==0.2.4; python_version == '3.10'",
-    "apache-tvm-ffi==0.1.9.post3+musa.1; python_version == '3.10'",
+    "apache-tvm-ffi==0.1.16; python_version == '3.10'",
     "mate==0.2.8.post2; python_version == '3.12'",
-    "apache-tvm-ffi==0.1.11.post1+musa.1; python_version == '3.12'",
+    "apache-tvm-ffi==0.1.16; python_version == '3.12'",
     "ml-dtypes==0.5.3; python_version == '3.12'",
 ]
 
