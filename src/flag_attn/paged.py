@@ -386,46 +386,50 @@ def _paged_attn_v2_reduce_kernel(
     context_len = tl.load(context_lens_ptr + seq_idx)
 
     num_partitions = tl.cdiv(context_len, PARTITION_SIZE)
+    # Pad the compute width, but keep the compact QUERY_GROUP_SIZE memory strides.
+    PADDED_QUERY_GROUP_SIZE: tl.constexpr = triton.next_power_of_2(QUERY_GROUP_SIZE)
+    group_offset = tl.arange(0, PADDED_QUERY_GROUP_SIZE)
+    group_mask = group_offset < QUERY_GROUP_SIZE
     group_head_offset = (
-        tl.arange(0, QUERY_GROUP_SIZE)[:, None] * HEAD_SIZE
+        group_offset[:, None] * HEAD_SIZE
         + tl.arange(0, HEAD_SIZE)[None, :]
     )
     if num_partitions == 1:
         tmp_out_offset = (
             seq_idx * NUM_KV_HEADS + kv_head_idx
         ) * max_num_partitions * QUERY_GROUP_SIZE * HEAD_SIZE + group_head_offset
-        tmp_out = tl.load(tmp_out_ptr + tmp_out_offset)
+        tmp_out = tl.load(tmp_out_ptr + tmp_out_offset, mask=group_mask[:, None], other=0.0)
 
         out_offset = (
             seq_idx * stride_o0
             + kv_head_idx * QUERY_GROUP_SIZE * stride_o1
             + group_head_offset * stride_o2
         )
-        tl.store(out_ptr + out_offset, tmp_out)
+        tl.store(out_ptr + out_offset, tmp_out, mask=group_mask[:, None])
         return
 
     # Get the global max logit.
     ml_offset = (
         (seq_idx * NUM_KV_HEADS + kv_head_idx) * max_num_partitions * QUERY_GROUP_SIZE
         + tl.arange(0, NUM_PARTITIONS)[:, None] * QUERY_GROUP_SIZE
-        + tl.arange(0, QUERY_GROUP_SIZE)[None, :]
+        + group_offset[None, :]
     )
 
-    mask = tl.arange(0, NUM_PARTITIONS)[:, None] < num_partitions
-    # m_i: [NUM_PARTITIONS, QUERY_GROUP_SIZE]
+    mask = (tl.arange(0, NUM_PARTITIONS)[:, None] < num_partitions) & group_mask[None, :]
+    # m_i: [NUM_PARTITIONS, PADDED_QUERY_GROUP_SIZE]
     m_i = tl.load(m_i_ptr + ml_offset, mask=mask, other=float("-inf"))
-    # m: [QUERY_GROUP_SIZE]
+    # m: [PADDED_QUERY_GROUP_SIZE]
     m = tl.max(m_i, axis=0)
 
     # Rescale the exp sums and compute the global sum.
-    # l_i: [NUM_PARTITIONS, QUERY_GROUP_SIZE]
+    # l_i: [NUM_PARTITIONS, PADDED_QUERY_GROUP_SIZE]
     l_i = tl.load(l_i_ptr + ml_offset, mask=mask, other=0.0)
     l_i *= tl.exp(m_i - m[None, :])
-    # l: [QUERY_GROUP_SIZE]
+    # l: [PADDED_QUERY_GROUP_SIZE]
     l = tl.sum(l_i, axis=0)
-    # r: [NUM_PARTITIONS, QUERY_GROUP_SIZE]
+    # r: [NUM_PARTITIONS, PADDED_QUERY_GROUP_SIZE]
     r = l_i / l[None, :]
-    r = tl.reshape(r, (NUM_PARTITIONS, QUERY_GROUP_SIZE, 1))
+    r = tl.reshape(r, (NUM_PARTITIONS, PADDED_QUERY_GROUP_SIZE, 1))
 
     tmp_out_offset = (
         (seq_idx * NUM_KV_HEADS + kv_head_idx)
@@ -433,12 +437,12 @@ def _paged_attn_v2_reduce_kernel(
         * QUERY_GROUP_SIZE
         * HEAD_SIZE
         + tl.arange(0, NUM_PARTITIONS)[:, None, None] * QUERY_GROUP_SIZE * HEAD_SIZE
-        + tl.arange(0, QUERY_GROUP_SIZE)[None, :, None] * HEAD_SIZE
+        + group_offset[None, :, None] * HEAD_SIZE
         + tl.arange(0, HEAD_SIZE)[None, None, :]
     )
-    # tmp_out: [NUM_PARTITIONS, QUERY_GROUP_SIZE, HEAD_SIZE]
+    # tmp_out: [NUM_PARTITIONS, PADDED_QUERY_GROUP_SIZE, HEAD_SIZE]
     tmp_out = tl.load(tmp_out_ptr + tmp_out_offset, mask=mask[:, :, None], other=0.0)
-    # out: [QUERY_GROUP_SIZE, HEAD_SIZE]
+    # out: [PADDED_QUERY_GROUP_SIZE, HEAD_SIZE]
     out = tl.sum((tmp_out * r).to(tl.float32), axis=0)
 
     out_offset = (
@@ -446,4 +450,4 @@ def _paged_attn_v2_reduce_kernel(
         + kv_head_idx * QUERY_GROUP_SIZE * stride_o1
         + group_head_offset * stride_o2
     )
-    tl.store(out_ptr + out_offset, out)
+    tl.store(out_ptr + out_offset, out, mask=group_mask[:, None])

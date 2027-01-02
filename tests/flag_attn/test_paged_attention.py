@@ -159,3 +159,41 @@ def test_paged_attention_by_case(
         max_seq_len,
         num_splits,
     )
+
+
+@pytest.mark.parametrize("query_group_size", [1, 2, 3, 4, 5, 7, 8], ids=lambda size: f"gqa{size}")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("head_size", [32, 64, 128], ids=lambda size: f"d{size}")
+@pytest.mark.parametrize("num_splits", [0, 1, 2, 3], ids=["auto", "unsplit", "split2", "split3"])
+def test_paged_attention_query_groups(query_group_size, dtype, head_size, num_splits):
+    # Exercise both the single-partition copy and multi-partition reduction paths
+    # in the same batch, including a partial final KV block and partition.
+    device = test_backend.device
+    generator = torch.Generator(device=device).manual_seed(0)
+    context_lens = torch.tensor([1, 255, 256, 257, 1024, 1100], dtype=torch.int32, device=device)
+    num_seqs = context_lens.numel()
+    num_kv_heads = 2
+    block_size = 16
+    max_context_len = 1100
+    num_blocks = 160
+    max_blocks_per_seq = (max_context_len + block_size - 1) // block_size
+    attn_scale = head_size**-0.5
+
+    query = torch.empty(num_seqs, num_kv_heads * query_group_size, head_size, dtype=dtype, device=device)
+    query.uniform_(-attn_scale, attn_scale, generator=generator)
+    key_cache = torch.empty(num_blocks, num_kv_heads, block_size, head_size, dtype=dtype, device=device)
+    key_cache.uniform_(-attn_scale, attn_scale, generator=generator)
+    value_cache = torch.empty_like(key_cache).uniform_(-attn_scale, attn_scale, generator=generator)
+    block_tables = torch.randint(
+        num_blocks, (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device, generator=generator
+    )
+
+    out = flag_attn.paged_attention(
+        query, key_cache, value_cache, context_lens, block_tables, attn_scale, max_context_len, num_splits
+    )
+    ref_out = flag_attn.testing.paged_attention(
+        query, key_cache, value_cache, block_tables, context_lens, attn_scale
+    )
+    assert out.shape == query.shape
+    assert out.dtype == dtype
+    torch.testing.assert_close(out, ref_out, atol=2e-3, rtol=1e-5)
