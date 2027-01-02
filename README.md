@@ -1,7 +1,7 @@
 # FlagAttention
 
 <p align="center">
-    <img src="./assets/logo/horizontal-blue.png" width="400" alt="FlagAttention">
+    <img src="https://raw.githubusercontent.com/flagos-ai/FlagAttention/main/assets/logo/horizontal-blue.png" width="400" alt="FlagAttention">
 </p>
 
 [中文版](./README_cn.md)
@@ -452,4 +452,4 @@ FlagAttention/
 
 FlagAttention is part of the FlagOS/FlagOpen open-source ecosystem. See [FlagOpen](https://flagopen.baai.ac.cn/) for more projects.
 
-[<img src="./assets/logo/baai-flagopen.jpeg" alt="BAAI FlagOpen">](https://flagopen.baai.ac.cn/)
+[<img src="https://raw.githubusercontent.com/flagos-ai/FlagAttention/main/assets/logo/baai-flagopen.jpeg" alt="BAAI FlagOpen">](https://flagopen.baai.ac.cn/)
