@@ -309,7 +309,7 @@ def _paged_attn_kernel(
 
         # qk: [PADDED_QUERY_GROUP_SIZE, KV_BLOCK_SIZE]
         if PADDED_QUERY_GROUP_SIZE == 1:
-            qk = tl.sum(q[:, None, :] * k[None, :, :], axis=2)
+            qk = tl.sum(q[:, None, :].to(tl.float32) * k[None, :, :].to(tl.float32), axis=2)
         else:
             qk = tl.dot(q, k.T, out_dtype=tl.float32)
 

@@ -159,3 +159,95 @@ def test_paged_attention_by_case(
         max_seq_len,
         num_splits,
     )
+
+
+@pytest.mark.parametrize("num_splits", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_paged_attention_mha_qk_fp32_accumulation(num_splits, dtype, device=test_backend.device):
+    num_seqs, num_heads, head_size, block_size, context_len = 1, 1, 128, 16, 32
+    num_blocks = context_len // block_size
+    attn_scale = head_size**-0.5
+
+    q = torch.zeros((num_seqs, num_heads, head_size), dtype=dtype, device=device)
+    k_cache = torch.zeros((num_blocks, num_heads, block_size, head_size), dtype=dtype, device=device)
+    v_cache = torch.zeros((num_blocks, num_heads, block_size, head_size), dtype=dtype, device=device)
+
+    # Outlier channel whose raw product/sum overflows FP16 (260*260=67600 > 65504)
+    # and loses precision in BF16 (256*256+16*16 rounds back to 65536).
+    if dtype == torch.float16:
+        q[0, 0, 0] = 260.0
+        k_cache[:, 0, :, 0] = 260.0
+        q[0, 0, 1] = 1.0
+        k_cache[0, 0, 0, 1] = 2.0
+    else:
+        q[0, 0, 0] = 256.0
+        k_cache[:, 0, :, 0] = 256.0
+        q[0, 0, 1] = 16.0
+        k_cache[0, 0, 0, 1] = 16.0
+
+    v_cache[0, 0, 0, 0] = 1.0
+    v_cache[0, 0, 1:, 0] = 0.25
+    v_cache[1, 0, :, 0] = 0.25
+
+    context_lens = torch.tensor([context_len], dtype=torch.int32, device=device)
+    block_tables = torch.arange(num_blocks, dtype=torch.int32, device=device).unsqueeze(0)
+
+    out = flag_attn.paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        context_lens,
+        block_tables,
+        attn_scale,
+        context_len,
+        num_splits=num_splits,
+    )
+    ref_out = flag_attn.testing.paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        block_tables,
+        context_lens,
+        attn_scale,
+    )
+    assert torch.isfinite(out).all()
+    assert torch.allclose(out, ref_out, atol=2e-3, rtol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("num_splits", [1, 2])
+def test_paged_attention_mha_regular_values(dtype, num_splits, device=test_backend.device):
+    gen = torch.Generator(device=device).manual_seed(0)
+    num_seqs, num_heads, head_size, block_size, context_len = 2, 4, 64, 16, 48
+    num_blocks = (context_len + block_size - 1) // block_size * num_seqs
+    attn_scale = head_size**-0.5
+
+    q = torch.empty((num_seqs, num_heads, head_size), dtype=dtype, device=device).uniform_(
+        -attn_scale, attn_scale, generator=gen
+    )
+    k_cache = torch.empty((num_blocks, num_heads, block_size, head_size), dtype=dtype, device=device).uniform_(
+        -attn_scale, attn_scale, generator=gen
+    )
+    v_cache = torch.empty_like(k_cache).uniform_(-attn_scale, attn_scale, generator=gen)
+    context_lens = torch.tensor([context_len, 23], dtype=torch.int32, device=device)
+    block_tables = torch.arange(num_blocks, dtype=torch.int32, device=device).view(num_seqs, -1)
+
+    out = flag_attn.paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        context_lens,
+        block_tables,
+        attn_scale,
+        context_len,
+        num_splits=num_splits,
+    )
+    ref_out = flag_attn.testing.paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        block_tables,
+        context_lens,
+        attn_scale,
+    )
+    assert torch.allclose(out, ref_out, atol=2e-3, rtol=1e-5)
